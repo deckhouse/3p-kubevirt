@@ -4,7 +4,10 @@ go_library(
     name = "go_default_library",
     srcs = [
         "datavolumes.go",
+        "hotplug.go",
         "lifecycle.go",
+        "migration_target.go",
+        "resourceclaim-hotplug.go",
         "storage.go",
         "vmi.go",
         "volume-hotplug.go",
@@ -13,6 +16,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/apimachinery/patch:go_default_library",
+        "//pkg/container-disk:go_default_library",
         "//pkg/controller:go_default_library",
         "//pkg/monitoring/metrics/common/vmisync:go_default_library",
         "//pkg/pointer:go_default_library",
@@ -20,6 +24,7 @@ go_library(
         "//pkg/storage/types:go_default_library",
         "//pkg/storage/velero:go_default_library",
         "//pkg/util:go_default_library",
+        "//pkg/util/affinity:go_default_library",
         "//pkg/util/hardware:go_default_library",
         "//pkg/util/migrations:go_default_library",
         "//pkg/util/trace:go_default_library",
@@ -38,6 +43,7 @@ go_library(
         "//vendor/k8s.io/apimachinery/pkg/api/errors:go_default_library",
         "//vendor/k8s.io/apimachinery/pkg/api/resource:go_default_library",
         "//vendor/k8s.io/apimachinery/pkg/apis/meta/v1:go_default_library",
+        "//vendor/k8s.io/apimachinery/pkg/labels:go_default_library",
         "//vendor/k8s.io/apimachinery/pkg/types:go_default_library",
         "//vendor/k8s.io/apimachinery/pkg/util/strategicpatch:go_default_library",
         "//vendor/k8s.io/apimachinery/pkg/util/validation/field:go_default_library",
@@ -45,6 +51,7 @@ go_library(
         "//vendor/k8s.io/client-go/tools/cache:go_default_library",
         "//vendor/k8s.io/client-go/tools/record:go_default_library",
         "//vendor/k8s.io/client-go/util/workqueue:go_default_library",
+        "//vendor/k8s.io/utils/ptr:go_default_library",
         "//vendor/k8s.io/utils/trace:go_default_library",
         "//vendor/kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1:go_default_library",
     ],
@@ -53,6 +60,8 @@ go_library(
 go_test(
     name = "go_default_test",
     srcs = [
+        "migration_target_bench_test.go",
+        "resourceclaim-hotplug_test.go",
         "vmi_suite_test.go",
         "vmi_test.go",
     ],

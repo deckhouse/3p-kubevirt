@@ -20,6 +20,7 @@
 package vmi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,16 +36,22 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	k8sfield "k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 	"k8s.io/utils/trace"
 
-	virtv1 "kubevirt.io/api/core/v1"
 	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
+	virtv1 "kubevirt.io/api/core/v1"
+
+	"kubevirt.io/kubevirt/pkg/util/affinity"
+
 	"k8s.io/apimachinery/pkg/api/equality"
+
 	"kubevirt.io/client-go/log"
 
 	"kubevirt.io/kubevirt/pkg/apimachinery/patch"
@@ -86,6 +93,12 @@ func (c *Controller) sync(vmi *virtv1.VirtualMachineInstance, pod *k8sv1.Pod, da
 	if err := c.deleteOrphanedAttachmentPods(vmi); err != nil {
 		log.Log.Reason(err).Errorf("failed to delete orphaned attachment pods %s: %v", key, err)
 		// do not return; just log the error
+	}
+	if err := c.deleteErrorPods(context.Background(), vmi, 3); err != nil {
+		return common.NewSyncError(fmt.Errorf("failed to delete error pods: %v", err), controller.FailedDeletePodReason), pod
+	}
+	if err := c.deleteSucceededPods(vmi); err != nil {
+		return common.NewSyncError(fmt.Errorf("failed to delete succeeded pods: %v", err), controller.FailedDeletePodReason), pod
 	}
 
 	dataVolumesReady, isWaitForFirstConsumer, syncErr := c.areDataVolumesReady(vmi, dataVolumes)
@@ -228,15 +241,16 @@ func (c *Controller) sync(vmi *virtv1.VirtualMachineInstance, pod *k8sv1.Pod, da
 		}
 		pod = patchedPod
 
+		hotplugResourceClaims := controller.GetHotplugResourceClaims(vmi)
 		hotplugVolumes := storagetypes.GetHotplugVolumes(vmi, pod)
 		hotplugAttachmentPods, err := controller.AttachmentPods(pod, c.podIndexer)
 		if err != nil {
 			return common.NewSyncError(fmt.Errorf("failed to get attachment pods: %v", err), controller.FailedHotplugSyncReason), pod
 		}
 
-		if pod.DeletionTimestamp == nil && needsHandleHotplug(hotplugVolumes, hotplugAttachmentPods) {
+		if pod.DeletionTimestamp == nil && needsHandleVolumeOrResourceClaimHotplug(hotplugVolumes, hotplugResourceClaims, hotplugAttachmentPods) {
 			var hotplugSyncErr common.SyncError
-			hotplugSyncErr = c.handleHotplugVolumes(hotplugVolumes, hotplugAttachmentPods, vmi, pod, dataVolumes)
+			hotplugSyncErr = c.handleHotplugs(hotplugVolumes, hotplugResourceClaims, hotplugAttachmentPods, vmi, pod, dataVolumes)
 			if hotplugSyncErr != nil {
 				if hotplugSyncErr.Reason() == controller.MissingAttachmentPodReason {
 					// We are missing an essential hotplug pod. Delete all pods associated with the VMI.
@@ -250,6 +264,89 @@ func (c *Controller) sync(vmi *virtv1.VirtualMachineInstance, pod *k8sv1.Pod, da
 		}
 	}
 	return nil, pod
+}
+
+func getAge(obj v1.Object) time.Duration {
+	return time.Since(obj.GetCreationTimestamp().Time).Truncate(time.Second)
+}
+
+func (c *Controller) deleteErrorPods(ctx context.Context, vmi *virtv1.VirtualMachineInstance, keepCount int) error {
+	pods, err := c.listPodsFromNamespace(vmi.GetNamespace())
+	if err != nil {
+		return fmt.Errorf("failed to list pods from namespace %s: %v", vmi.GetNamespace(), err)
+	}
+	var errorPods []*k8sv1.Pod
+	for _, pod := range pods {
+		if !v1.IsControlledBy(pod, vmi) {
+			continue
+		}
+		if pod.Status.Phase != k8sv1.PodFailed || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if !isVirtLauncherPod(pod) {
+			continue
+		}
+		errorPods = append(errorPods, pod)
+	}
+	if len(errorPods) <= keepCount {
+		return nil
+	}
+	slices.SortFunc(errorPods, func(a, b *k8sv1.Pod) int {
+		return cmp.Compare(getAge(a), getAge(b))
+	})
+
+	for _, pod := range errorPods[keepCount:] {
+		err = c.clientset.CoreV1().Pods(vmi.GetNamespace()).Delete(ctx, pod.GetName(), v1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)})
+		if err != nil {
+			return fmt.Errorf("failed to delete pod %s: %v", pod.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// deleteSucceededPods removes source pods left behind by completed live migrations:
+// pvc-protection releases a PVC only when every referencing pod object is deleted
+// (a terminal phase is not enough), so a leftover pod pins the old backend-storage
+// PVC in Terminating.
+func (c *Controller) deleteSucceededPods(vmi *virtv1.VirtualMachineInstance) error {
+	// During scheduling/handoff phases a succeeded pod belongs to virt-handler's
+	// normal VMI finalization and must not be touched.
+	if !vmi.IsRunning() || vmi.Status.NodeName == "" {
+		return nil
+	}
+	// A failing migration may leave a succeeded target pod on another node while
+	// the migration object still needs it to conclude the abort.
+	activeMigration, err := migrations.ActiveMigrationExistsForVMI(c.migrationIndexer, vmi)
+	if err != nil || activeMigration {
+		return err
+	}
+	pods, err := c.listPodsFromNamespace(vmi.GetNamespace())
+	if err != nil {
+		return fmt.Errorf("failed to list pods from namespace %s: %v", vmi.GetNamespace(), err)
+	}
+	vmiKey := controller.VirtualMachineInstanceKey(vmi)
+	for _, pod := range pods {
+		if !v1.IsControlledBy(pod, vmi) || !isVirtLauncherPod(pod) {
+			continue
+		}
+		if pod.Status.Phase != k8sv1.PodSucceeded || pod.DeletionTimestamp != nil {
+			continue
+		}
+		// A succeeded pod on the VMI's node is the VMI shutting down, not a leftover.
+		if pod.Spec.NodeName == "" || pod.Spec.NodeName == vmi.Status.NodeName {
+			continue
+		}
+		if err = c.deletePod(vmiKey, pod, v1.DeleteOptions{}); err != nil {
+			c.recorder.Eventf(vmi, k8sv1.EventTypeWarning, controller.FailedDeletePodReason, "Failed to delete finished virtual machine pod %s", pod.Name)
+			return err
+		}
+		c.recorder.Eventf(vmi, k8sv1.EventTypeNormal, controller.SuccessfulDeletePodReason, "Deleted finished virtual machine pod %s", pod.Name)
+	}
+	return nil
+}
+
+func isVirtLauncherPod(pod *k8sv1.Pod) bool {
+	return pod.Labels[virtv1.AppLabel] == "virt-launcher"
 }
 
 // updateStatus handles the VMI's lifecycle status updates.
@@ -287,7 +384,7 @@ func (c *Controller) updateStatus(vmi *virtv1.VirtualMachineInstance, pod *k8sv1
 	if vmiPodExists {
 		var foundImage string
 		for _, container := range pod.Spec.Containers {
-			if container.Name == "compute" {
+			if strings.HasSuffix(container.Name, "compute") {
 				foundImage = container.Image
 				break
 			}
@@ -499,7 +596,7 @@ func (c *Controller) updateStatus(vmi *virtv1.VirtualMachineInstance, pod *k8sv1
 			log.Log.Errorf("failed to update the interface status: %v", err)
 		}
 
-		if c.requireCPUHotplug(vmiCopy) {
+		if c.requireCPUHotplug(vmiCopy, pod) {
 			syncHotplugCondition(vmiCopy, virtv1.VirtualMachineInstanceVCPUChange)
 		}
 
@@ -509,6 +606,14 @@ func (c *Controller) updateStatus(vmi *virtv1.VirtualMachineInstance, pod *k8sv1
 
 		if c.requireVolumesUpdate(vmiCopy) {
 			c.syncVolumesUpdate(vmiCopy)
+		}
+
+		if err := c.syncNodePlacementCondition(vmiCopy, pod); err != nil {
+			return fmt.Errorf("failed to update condition %s", virtv1.VirtualMachineInstanceNodePlacementNotMatched)
+		}
+
+		if err := c.syncMigrationTargetAvailableCondition(vmiCopy); err != nil {
+			return fmt.Errorf("failed to update condition %s: %w", virtv1.VirtualMachineInstanceMigrationTargetAvailable, err)
 		}
 
 		c.syncMigrationRequiredCondition(vmiCopy, pod)
@@ -622,6 +727,195 @@ func (c *Controller) addTopologyHints(vmi *virtv1.VirtualMachineInstance, vmiCop
 		}
 	}
 	return nil
+}
+
+func (c *Controller) syncNodePlacementCondition(vmi *virtv1.VirtualMachineInstance, pod *k8sv1.Pod) error {
+	status := k8sv1.ConditionFalse
+	// isChangedNodePlacement compares the node selector and the node affinity and nothing else, so
+	// the placement alone is rendered instead of the whole manifest.
+	templatePod := services.RenderPodPlacement(c.clusterConfig, vmi)
+	if c.isChangedNodePlacement(pod, templatePod) {
+		node, err := c.getNode(pod.Spec.NodeName)
+		if err != nil {
+			return fmt.Errorf("failed to verify if NodePlacement update is matched: %w", err)
+		}
+
+		// Exclude kubevirt.io/schedulable from the matching: it is managed by virt-handler and
+		// reflects the readiness of the node, not the node placement rules of the VirtualMachine.
+		delete(templatePod.Spec.NodeSelector, virtv1.NodeSchedulable)
+
+		matched, err := nodeAffinityIsMatched(node, templatePod)
+		if err != nil {
+			return fmt.Errorf("failed to verify if NodePlacement update is matched: %w", err)
+		}
+		if !matched {
+			status = k8sv1.ConditionTrue
+		}
+	}
+	c.syncNodePlacementNotMatchedCondition(vmi, status)
+	return nil
+}
+
+// getNode returns the node with the given name from the node cache.
+func (c *Controller) getNode(name string) (*k8sv1.Node, error) {
+	obj, exists, err := c.nodeIndexer.GetByKey(name)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("not found node %s", name)
+	}
+	node, ok := obj.(*k8sv1.Node)
+	if !ok {
+		return nil, fmt.Errorf("unexpected object type %T in the node cache", obj)
+	}
+	return node, nil
+}
+
+// isChangedNodePlacement reports whether the node placement rules of the VirtualMachineInstance
+// have been changed after its Pod had been scheduled.
+//
+// Only the node level rules are compared. Pod affinity rules are always
+// requiredDuringSchedulingIgnoredDuringExecution, so Pods scheduled to the same node afterwards
+// must not affect an already running VirtualMachineInstance.
+func (c *Controller) isChangedNodePlacement(pod, templatePod *k8sv1.Pod) bool {
+	if pod == nil || templatePod == nil {
+		return false
+	}
+
+	return !equality.Semantic.DeepEqual(nodeSelectorOf(pod), nodeSelectorOf(templatePod)) ||
+		!equality.Semantic.DeepEqual(nodeAffinityOf(pod), nodeAffinityOf(templatePod))
+}
+
+// nodeSelectorOf returns the node selector of the Pod without kubevirt.io/schedulable: it is added
+// by the cluster for scheduling and should not affect the NodePlacement condition.
+func nodeSelectorOf(pod *k8sv1.Pod) map[string]string {
+	nodeSelector := maps.Clone(pod.Spec.NodeSelector)
+	delete(nodeSelector, virtv1.NodeSchedulable)
+	if len(nodeSelector) == 0 {
+		return nil
+	}
+	return nodeSelector
+}
+
+func nodeAffinityOf(pod *k8sv1.Pod) *k8sv1.NodeAffinity {
+	if pod.Spec.Affinity == nil {
+		return nil
+	}
+	return pod.Spec.Affinity.NodeAffinity
+}
+
+// nodeAffinityIsMatched reports whether the node satisfies the required node selector and the
+// required node affinity of the template Pod.
+func nodeAffinityIsMatched(node *k8sv1.Node, templatePod *k8sv1.Pod) (bool, error) {
+	if node == nil || templatePod == nil {
+		return false, fmt.Errorf("node or templatePod must not be nil")
+	}
+
+	requiredNodeSelectorAndAffinity := affinity.GetRequiredNodeAffinity(templatePod)
+	match, err := requiredNodeSelectorAndAffinity.Match(node)
+	if err != nil {
+		return false, fmt.Errorf("failed to match required node selector and affinity: %w", err)
+	}
+	return match, nil
+}
+
+// podAffinityIsMatched reports whether the Pods running on the node satisfy the required Pod
+// affinity and the required Pod anti-affinity of the template Pod. Pods with the given UIDs are
+// not taken into account.
+func (c *Controller) podAffinityIsMatched(nodeName string, templatePod *k8sv1.Pod, excludeUIDs ...types.UID) (bool, error) {
+	if templatePod == nil {
+		return false, fmt.Errorf("templatePod must not be nil")
+	}
+
+	podAffinityTerms, err := affinity.GetAffinityTerms(templatePod, affinity.GetPodAffinityTerms(templatePod.Spec.Affinity))
+	if err != nil {
+		return false, err
+	}
+	podAntiAffinityTerms, err := affinity.GetAffinityTerms(templatePod, affinity.GetPodAntiAffinityTerms(templatePod.Spec.Affinity))
+	if err != nil {
+		return false, err
+	}
+	if len(podAffinityTerms) == 0 && len(podAntiAffinityTerms) == 0 {
+		return true, nil
+	}
+
+	pods, err := c.listPodsByNode(nodeName)
+	if err != nil {
+		return false, err
+	}
+
+	podNamespaces := make(map[string]struct{})
+	for _, p := range pods {
+		podNamespaces[p.GetNamespace()] = struct{}{}
+	}
+	allNamespaces := c.namespaceIndexer.List()
+	namespaceLabels := make(map[string]labels.Set, len(podNamespaces))
+	for _, o := range allNamespaces {
+		ns, ok := o.(*k8sv1.Namespace)
+		if !ok {
+			continue
+		}
+		if _, ok := podNamespaces[ns.GetName()]; ok {
+			namespaceLabels[ns.GetName()] = ns.GetLabels()
+		}
+	}
+
+	excluded := make(map[types.UID]struct{}, len(excludeUIDs))
+	for _, uid := range excludeUIDs {
+		excluded[uid] = struct{}{}
+	}
+
+	// The Pod affinity is satisfied when at least one Pod on the node matches its terms. When no
+	// terms are defined, there is nothing to satisfy.
+	podMatchedByPodAffinityFound := len(podAffinityTerms) == 0
+
+	for _, p := range pods {
+		if _, ok := excluded[p.GetUID()]; ok {
+			continue
+		}
+		if p.Status.Phase == k8sv1.PodSucceeded || p.Status.Phase == k8sv1.PodFailed {
+			continue
+		}
+		nsLabels := namespaceLabels[p.GetNamespace()]
+
+		// If at least one matches the podAffinity, then node placement is suitable.
+		if !podMatchedByPodAffinityFound && affinity.MatchPodAffinityTerms(podAffinityTerms, p, nsLabels) {
+			podMatchedByPodAffinityFound = true
+		}
+		// If at least one matches the podAntiAffinity, then node placement is not suitable. return false
+		if affinity.MatchPodAntiAffinityTerms(podAntiAffinityTerms, p, nsLabels) {
+			return false, nil
+		}
+	}
+
+	return podMatchedByPodAffinityFound, nil
+}
+
+// listPodsByNode takes a node and returns all Pods from the pod cache which run on this node
+func (c *Controller) listPodsByNode(node string) ([]*k8sv1.Pod, error) {
+	objs, err := c.allPodIndexer.ByIndex("node", node)
+	if err != nil {
+		return nil, err
+	}
+	pods := make([]*k8sv1.Pod, 0, len(objs))
+	for _, obj := range objs {
+		pod, ok := obj.(*k8sv1.Pod)
+		if ok {
+			pods = append(pods, pod)
+		}
+	}
+	return pods, nil
+}
+
+func (c *Controller) syncNodePlacementNotMatchedCondition(vmi *virtv1.VirtualMachineInstance, status k8sv1.ConditionStatus) {
+	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
+	condition := virtv1.VirtualMachineInstanceCondition{
+		Type:               virtv1.VirtualMachineInstanceNodePlacementNotMatched,
+		Status:             status,
+		LastTransitionTime: v1.Now(),
+	}
+	vmiConditions.UpdateCondition(vmi, &condition)
 }
 
 // prepareVMIPatch generates a patch set for updating the VMI status.
@@ -1143,10 +1437,20 @@ func (c *Controller) waitForFirstConsumerTemporaryPods(vmi *virtv1.VirtualMachin
 	return temporaryPods, nil
 }
 
-func (c *Controller) requireCPUHotplug(vmi *virtv1.VirtualMachineInstance) bool {
+func (c *Controller) requireCPUHotplug(vmi *virtv1.VirtualMachineInstance, pod *k8sv1.Pod) bool {
 	if vmi.Status.CurrentCPUTopology == nil || vmi.Spec.Domain.CPU == nil || vmi.Spec.Domain.CPU.MaxSockets == 0 {
 		return false
 	}
+
+	// 'requireCPUHotplug' is not only tells if hotplug is required, it also
+	// answers a question  "Is live migration applicable to apply changes?".
+	// From this point of view, change in cpu fraction value is enough to return true.
+	vmiFraction, hasVMIFraction := vmi.GetAnnotations()[virtv1.CPUResourcesRequestsFraction]
+	podFraction, hasPodFraction := pod.GetAnnotations()[virtv1.CPUResourcesRequestsFraction]
+	if hasVMIFraction && hasPodFraction && vmiFraction != podFraction {
+		return true
+	}
+
 	cpuTopoLogyFromStatus := &virtv1.CPU{
 		Cores:   vmi.Status.CurrentCPUTopology.Cores,
 		Sockets: vmi.Status.CurrentCPUTopology.Sockets,

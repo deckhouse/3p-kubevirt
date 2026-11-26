@@ -39,9 +39,13 @@ import (
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sfield "k8s.io/apimachinery/pkg/util/validation/field"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	backupv1 "kubevirt.io/api/backup/v1alpha1"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+
 	clone "kubevirt.io/api/clone/v1beta1"
 	v1 "kubevirt.io/api/core/v1"
 	exportv1 "kubevirt.io/api/export/v1"
@@ -49,7 +53,6 @@ import (
 	migrationsv1 "kubevirt.io/api/migrations/v1alpha1"
 	snapshotv1 "kubevirt.io/api/snapshot/v1beta1"
 	"kubevirt.io/client-go/kubecli"
-	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	"kubevirt.io/kubevirt/pkg/controller"
 	instancetypecontroller "kubevirt.io/kubevirt/pkg/instancetype/controller/vm"
@@ -104,6 +107,7 @@ var _ = Describe("Application", func() {
 		pdbInformer, _ := testutils.NewFakeInformerFor(&policyv1.PodDisruptionBudget{})
 		migrationPolicyInformer, _ := testutils.NewFakeInformerFor(&migrationsv1.MigrationPolicy{})
 		podInformer, _ := testutils.NewFakeInformerFor(&k8sv1.Pod{})
+		nsInformer, _ := testutils.NewFakeInformerFor(&k8sv1.Namespace{})
 		resourceQuotaInformer, _ := testutils.NewFakeInformerFor(&k8sv1.ResourceQuota{})
 		pvcInformer, _ := testutils.NewFakeInformerFor(&k8sv1.PersistentVolumeClaim{})
 		namespaceInformer, _ := testutils.NewFakeInformerFor(&k8sv1.Namespace{})
@@ -155,7 +159,7 @@ var _ = Describe("Application", func() {
 			cdiConfigInformer,
 			kvInformer,
 			config,
-			topology.NewTopologyHinter(&cache.FakeCustomStore{}, &cache.FakeCustomStore{}, nil),
+			topology.NewTopologyHinter(&cache.FakeCustomStore{}, &cache.FakeCustomStore{}, nil, nil),
 			nil,
 			nil,
 			func(_ *v1.VirtualMachineInstance, _ *k8sv1.Pod) error { return nil },
@@ -165,6 +169,10 @@ var _ = Describe("Application", func() {
 			stubMigrationEvaluator{},
 			[]string{},
 			[]string{},
+			podInformer,
+			nsInformer,
+			nodeInformer,
+			resourceQuotaInformer,
 		)
 		app.rsController, _ = replicaset.NewController(vmiInformer, rsInformer, recorder, virtClient, uint(10))
 		app.vmController, _ = vm.NewController(vmiInformer,
@@ -213,7 +221,8 @@ var _ = Describe("Application", func() {
 			CRDInformer:               crdInformer,
 			DVInformer:                dvInformer,
 			Recorder:                  recorder,
-			ResyncPeriod:              60 * time.Second,
+			// The specified resyncPeriod 1m0s is invalid because this shared informer doesn't support resyncing.
+			// ResyncPeriod:              60 * time.Second,
 		}
 		_ = app.snapshotController.Init()
 		app.restoreController = &snapshot.VMRestoreController{
@@ -316,6 +325,12 @@ var _ = Describe("Application", func() {
 			var reInitTriggered bool
 
 			app := VirtControllerApp{}
+
+			virtClient := kubecli.NewMockKubevirtClient(gomock.NewController(GinkgoT()))
+			virtClient.EXPECT().DiscoveryClient().Return(&fakediscovery.FakeDiscovery{Fake: &k8stesting.Fake{
+				Resources: []*metav1.APIResourceList{{GroupVersion: "resource.k8s.io/v1"}},
+			}}).AnyTimes()
+			app.clientSet = virtClient
 
 			clusterConfig, crdInformer, _ := testutils.NewFakeClusterConfigUsingKVConfig(&v1.KubeVirtConfiguration{})
 			app.clusterConfig = clusterConfig

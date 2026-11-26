@@ -119,7 +119,7 @@ var _ = Describe("Migration watcher", func() {
 
 	expectAttachmentPodCreation := func(namespace, migrationUid string) {
 		pods, err := kubeClient.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{
-			LabelSelector: fmt.Sprintf("%s=%s,%s=%s", v1.MigrationJobLabel, migrationUid, v1.AppLabel, "hotplug-disk"),
+			LabelSelector: fmt.Sprintf("%s=%s,%s=%s", v1.MigrationJobLabel, migrationUid, v1.AppLabel, "d8v-hotplug-disk"),
 		})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(pods.Items).To(HaveLen(1))
@@ -140,6 +140,12 @@ var _ = Describe("Migration watcher", func() {
 		updatedVMIM, err := virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(namespace).Get(context.Background(), name, metav1.GetOptions{})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(updatedVMIM.Status.Phase).To(BeEquivalentTo(v1.MigrationScheduling))
+	}
+
+	expectMigrationScheduledState := func(namespace, name string) {
+		updatedVMIM, err := virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(namespace).Get(context.Background(), name, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(updatedVMIM.Status.Phase).To(BeEquivalentTo(v1.MigrationScheduled))
 	}
 
 	expectMigrationPreparingTargetState := func(namespace, name string) {
@@ -196,12 +202,11 @@ var _ = Describe("Migration watcher", func() {
 		Expect(updatedVMI.Labels).To(SatisfyAll(matchers...))
 	}
 
-	expectVirtualMachineInstanceMigrationConfiguration := func(namespace, name string, expectedConfiguration *v1.VMIMConfigurationOptions) {
+	expectVirtualMachineInstanceMigrationConfigurationIsEmpty := func(namespace, name string) {
 		updatedVMI, err := virtClientset.KubevirtV1().VirtualMachineInstances(namespace).Get(context.Background(), name, metav1.GetOptions{})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(updatedVMI.Status.MigrationState).ToNot(BeNil())
-		Expect(updatedVMI.Status.MigrationState.VMIMConfigurationOptions).ToNot(BeNil())
-		Expect(*updatedVMI.Status.MigrationState.VMIMConfigurationOptions).To(BeComparableTo(*expectedConfiguration))
+		Expect(updatedVMI.Status.MigrationState.VMIMConfigurationOptions).To(BeNil(), "Should not add migrationConfiguration when external configuration is enabled")
 	}
 
 	expectMigrationCondition := func(namespace, name string, conditionType v1.VirtualMachineInstanceMigrationConditionType) {
@@ -393,7 +398,7 @@ var _ = Describe("Migration watcher", func() {
 			migration.Status.Phase = v1.MigrationScheduled
 			targetPod.Spec.NodeName = "node01"
 			targetPod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{
-				Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+				Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 			}}
 
 			addMigration(migration)
@@ -411,7 +416,7 @@ var _ = Describe("Migration watcher", func() {
 				"SourceNode":             Equal("node02"),
 				"MigrationUID":           Equal(types.UID("testmigration")),
 			})))
-			expectVirtualMachineInstanceMigrationConfiguration(vmi.Namespace, vmi.Name, getMigrationConfig())
+			expectVirtualMachineInstanceMigrationConfigurationIsEmpty(vmi.Namespace, vmi.Name)
 			expectVirtualMachineInstanceLabels(vmi.Namespace, vmi.Name, HaveKeyWithValue(v1.MigrationTargetNodeNameLabel, "node01"))
 			testutils.ExpectEvent(recorder, virtcontroller.SuccessfulHandOverPodReason)
 		})
@@ -466,7 +471,7 @@ var _ = Describe("Migration watcher", func() {
 					})
 
 				targetPod.Spec.Containers = append(targetPod.Spec.Containers, k8sv1.Container{
-					Name: "compute",
+					Name: "d8v-compute",
 					Resources: k8sv1.ResourceRequirements{
 						Requests: k8sv1.ResourceList{
 							k8sv1.ResourceCPU: resource.MustParse("4"),
@@ -477,7 +482,7 @@ var _ = Describe("Migration watcher", func() {
 					},
 				})
 				targetPod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{
-					Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+					Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 				}}
 
 				addMigration(migration)
@@ -494,7 +499,7 @@ var _ = Describe("Migration watcher", func() {
 					"SourceNode":   Equal("node02"),
 					"MigrationUID": Equal(types.UID("testmigration")),
 				})))
-				expectVirtualMachineInstanceMigrationConfiguration(vmi.Namespace, vmi.Name, getMigrationConfig())
+				expectVirtualMachineInstanceMigrationConfigurationIsEmpty(vmi.Namespace, vmi.Name)
 				expectVirtualMachineInstanceLabels(vmi.Namespace, vmi.Name, HaveKeyWithValue(v1.MigrationTargetNodeNameLabel, "node01"), HaveKeyWithValue(v1.VirtualMachinePodCPULimitsLabel, "4"))
 			})
 		})
@@ -516,7 +521,7 @@ var _ = Describe("Migration watcher", func() {
 					})
 
 				targetPod.Spec.Containers = append(targetPod.Spec.Containers, k8sv1.Container{
-					Name: "compute",
+					Name: "d8v-compute",
 					Resources: k8sv1.ResourceRequirements{
 						Requests: k8sv1.ResourceList{
 							k8sv1.ResourceMemory: resource.MustParse("150Mi"),
@@ -524,7 +529,7 @@ var _ = Describe("Migration watcher", func() {
 					},
 				})
 				targetPod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{
-					Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+					Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 				}}
 
 				if hugepages != nil {
@@ -546,7 +551,7 @@ var _ = Describe("Migration watcher", func() {
 					"SourceNode":   Equal("node02"),
 					"MigrationUID": Equal(types.UID("testmigration")),
 				})))
-				expectVirtualMachineInstanceMigrationConfiguration(vmi.Namespace, vmi.Name, getMigrationConfig())
+				expectVirtualMachineInstanceMigrationConfigurationIsEmpty(vmi.Namespace, vmi.Name)
 				expectVirtualMachineInstanceLabels(vmi.Namespace, vmi.Name,
 					HaveKeyWithValue(v1.MigrationTargetNodeNameLabel, "node01"),
 					HaveKeyWithValue(v1.VirtualMachinePodMemoryRequestsLabel, expectedRequests),
@@ -593,10 +598,189 @@ var _ = Describe("Migration watcher", func() {
 		})
 	})
 
+	Context("Migration of a VMI with backend storage", func() {
+		const sourceStatePVC = "persistent-state-for-testvmi-source"
+		const targetStatePVC = "persistent-state-for-testvmi-target"
+
+		newBackendStorageVMI := func() *v1.VirtualMachineInstance {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			vmi.Spec.Domain.Firmware = &v1.Firmware{
+				Bootloader: &v1.Bootloader{
+					EFI: &v1.EFI{SecureBoot: pointer.P(true), Persistent: pointer.P(true)},
+				},
+			}
+			vmi.Status.VolumeStatus = []v1.VolumeStatus{{
+				Name:                      backendstorage.PVCPrefix + "-" + vmi.Name,
+				PersistentVolumeClaimInfo: &v1.PersistentVolumeClaimInfo{ClaimName: sourceStatePVC},
+			}}
+			return vmi
+		}
+
+		newStatePVC := func(name string, labels map[string]string) *k8sv1.PersistentVolumeClaim {
+			return &k8sv1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: k8sv1.NamespaceDefault, Labels: labels},
+			}
+		}
+
+		addPVC := func(pvc *k8sv1.PersistentVolumeClaim) {
+			ExpectWithOffset(1, controller.pvcStore.Add(pvc)).To(Succeed())
+			_, err := kubeClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Create(context.Background(), pvc, metav1.CreateOptions{})
+			ExpectWithOffset(1, err).ToNot(HaveOccurred())
+		}
+
+		expectRecordedPVCNames := func(namespace, name, source, target string) {
+			updatedVMIM, err := virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(namespace).Get(context.Background(), name, metav1.GetOptions{})
+			ExpectWithOffset(1, err).ToNot(HaveOccurred())
+			ExpectWithOffset(1, updatedVMIM.Status.MigrationState).ToNot(BeNil())
+			ExpectWithOffset(1, updatedVMIM.Status.MigrationState.SourcePersistentStatePVCName).To(Equal(source))
+			ExpectWithOffset(1, updatedVMIM.Status.MigrationState.TargetPersistentStatePVCName).To(Equal(target))
+		}
+
+		It("should record the PVC names without mutating the cached migration", func() {
+			vmi := newBackendStorageVMI()
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationPending)
+
+			addNode(newNode(vmi.Status.NodeName))
+			addPVC(newStatePVC(targetStatePVC, map[string]string{v1.MigrationNameLabel: migration.Name}))
+			addPVC(newStatePVC(sourceStatePVC, map[string]string{backendstorage.PVCPrefix: vmi.Name}))
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+
+			sanityExecute()
+
+			testutils.ExpectEvents(recorder, virtcontroller.SuccessfulCreatePodReason)
+			expectRecordedPVCNames(migration.Namespace, migration.Name, sourceStatePVC, targetStatePVC)
+		})
+
+		It("should record the PVC names once the target pod already exists", func() {
+			vmi := newBackendStorageVMI()
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduling)
+
+			addPVC(newStatePVC(targetStatePVC, map[string]string{v1.MigrationNameLabel: migration.Name}))
+			addPVC(newStatePVC(sourceStatePVC, map[string]string{backendstorage.PVCPrefix: vmi.Name}))
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+			addPod(newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodPending))
+
+			sanityExecute()
+
+			expectRecordedPVCNames(migration.Namespace, migration.Name, sourceStatePVC, targetStatePVC)
+		})
+
+		It("should not overwrite PVC names that are already recorded", func() {
+			vmi := newBackendStorageVMI()
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduling)
+			migration.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				SourcePersistentStatePVCName: "recorded-source",
+				TargetPersistentStatePVCName: "recorded-target",
+			}
+			Expect(controller.pvcStore.Add(newStatePVC(targetStatePVC, map[string]string{v1.MigrationNameLabel: migration.Name}))).To(Succeed())
+			Expect(controller.pvcStore.Add(newStatePVC(sourceStatePVC, map[string]string{backendstorage.PVCPrefix: vmi.Name}))).To(Succeed())
+
+			controller.resolveBackendStoragePVCNames(migration, vmi)
+
+			Expect(migration.Status.MigrationState.SourcePersistentStatePVCName).To(Equal("recorded-source"))
+			Expect(migration.Status.MigrationState.TargetPersistentStatePVCName).To(Equal("recorded-target"))
+		})
+
+		It("should do nothing for a VMI without backend storage", func() {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduling)
+			Expect(controller.pvcStore.Add(newStatePVC(sourceStatePVC, map[string]string{backendstorage.PVCPrefix: vmi.Name}))).To(Succeed())
+
+			controller.resolveBackendStoragePVCNames(migration, vmi)
+
+			Expect(migration.Status.MigrationState).To(BeNil())
+		})
+
+		It("should do nothing on a decentralized source", func() {
+			vmi := newBackendStorageVMI()
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduling)
+			migration.Spec.SendTo = &v1.VirtualMachineInstanceMigrationSource{MigrationID: "some-id"}
+			Expect(migration.IsLocalOrDecentralizedTarget()).To(BeFalse())
+			Expect(controller.pvcStore.Add(newStatePVC(targetStatePVC, map[string]string{v1.MigrationNameLabel: migration.Name}))).To(Succeed())
+			Expect(controller.pvcStore.Add(newStatePVC(sourceStatePVC, map[string]string{backendstorage.PVCPrefix: vmi.Name}))).To(Succeed())
+
+			controller.resolveBackendStoragePVCNames(migration, vmi)
+
+			Expect(migration.Status.MigrationState).To(BeNil())
+		})
+
+		It("records source backend storage after a completed decentralized receive", func() {
+			vmi := newBackendStorageVMI()
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				Completed: true,
+				SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						SyncAddress: pointer.P("source:9185"),
+					},
+				},
+				TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						SyncAddress: pointer.P("target:9185"),
+					},
+				},
+			}
+			Expect(vmi.IsDecentralizedMigration()).To(BeTrue())
+			Expect(vmi.IsMigrationSource()).To(BeFalse())
+			migration := newMigration("next-migration", vmi.Name, v1.MigrationPending)
+			addPVC(newStatePVC(targetStatePVC, map[string]string{v1.MigrationNameLabel: migration.Name}))
+			Expect(controller.handleBackendStorage(migration, vmi)).To(Succeed())
+			Expect(migration.Status.MigrationState.SourcePersistentStatePVCName).To(Equal(sourceStatePVC))
+			Expect(migration.Status.MigrationState.TargetPersistentStatePVCName).To(Equal(targetStatePVC))
+		})
+
+		It("should leave the source PVC name empty on a decentralized target", func() {
+			// No VMI status yet: the decision must come from the migration spec, since the
+			// status arrives asynchronously from the synchronization controller.
+			vmi := newBackendStorageVMI()
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduling)
+			migration.Spec.Receive = &v1.VirtualMachineInstanceMigrationTarget{MigrationID: "some-id"}
+			Expect(vmi.IsDecentralizedMigration()).To(BeFalse(), "status not synchronized yet")
+			Expect(migration.IsLocalOrDecentralizedTarget()).To(BeTrue())
+			Expect(controller.pvcStore.Add(newStatePVC(targetStatePVC, map[string]string{v1.MigrationNameLabel: migration.Name}))).To(Succeed())
+			Expect(controller.pvcStore.Add(newStatePVC(sourceStatePVC, map[string]string{backendstorage.PVCPrefix: vmi.Name}))).To(Succeed())
+
+			controller.resolveBackendStoragePVCNames(migration, vmi)
+
+			Expect(migration.Status.MigrationState.SourcePersistentStatePVCName).To(BeEmpty())
+			Expect(migration.Status.MigrationState.TargetPersistentStatePVCName).To(Equal(targetStatePVC))
+		})
+	})
+
+	DescribeTable("applies quota exclusion only to a target in the source cluster", func(receive bool) {
+		vmi := newVirtualMachine("quota-vmi", v1.Running)
+		addNode(newNode(vmi.Status.NodeName))
+		vmi.Status.SelinuxContext = "system_u:system_r:container_t:s0:c1,c2"
+		migration := newMigration("quota-migration", vmi.Name, v1.MigrationPending)
+		if receive {
+			migration.Spec.Receive = &v1.VirtualMachineInstanceMigrationTarget{MigrationID: "peer-receive"}
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						SelinuxContext: vmi.Status.SelinuxContext,
+					},
+				},
+			}
+		}
+		Expect(controller.createTargetPod(migration, vmi, newSourcePodForVirtualMachine(vmi))).To(Succeed())
+		pods, err := kubeClient.CoreV1().Pods(vmi.Namespace).List(context.Background(), metav1.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pods.Items).To(HaveLen(1))
+		testutils.ExpectEvent(recorder, virtcontroller.SuccessfulCreatePodReason)
+		if receive {
+			Expect(pods.Items[0].Labels).NotTo(HaveKey(v1.ResourceQuotaExclusionLabel))
+		} else {
+			Expect(pods.Items[0].Labels).To(HaveKeyWithValue(v1.ResourceQuotaExclusionLabel, "true"))
+		}
+	}, Entry("local migration", false), Entry("cross-cluster receive", true))
+
 	Context("Migration object in pending state", func() {
 		const defaultMaxOutboundMigrationsPerNode = 2
 
-		It("should patch VMI with nonroot user", func() {
+		It("should not change VMI RuntimeUser during migration", func() {
 			vmi := newVirtualMachine("testvmi", v1.Running)
 			delete(vmi.Annotations, v1.DeprecatedNonRootVMIAnnotation)
 			vmi.Status.RuntimeUser = 0
@@ -613,8 +797,8 @@ var _ = Describe("Migration watcher", func() {
 			expectPodCreation(vmi.Namespace, vmi.UID, migration.UID, 1, 0, 0)
 			updatedVMI, err := virtClientset.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
 			Expect(err).ToNot(HaveOccurred())
-			Expect(updatedVMI.Status.RuntimeUser).To(Equal(uint64(107)))
-			Expect(updatedVMI.Annotations).To(HaveKeyWithValue(v1.DeprecatedNonRootVMIAnnotation, "true"))
+			Expect(updatedVMI.Status.RuntimeUser).To(Equal(uint64(0)))
+			Expect(updatedVMI.Annotations).NotTo(HaveKey(v1.DeprecatedNonRootVMIAnnotation))
 		})
 
 		It("should create target pod", func() {
@@ -1041,7 +1225,9 @@ var _ = Describe("Migration watcher", func() {
 			addPod(newSourcePodForVirtualMachine(vmi))
 			addPod(targetPod)
 
-			sanityExecute()
+			// Note: Using controller.Execute() instead of sanityExecute() because
+			// handlePendingPodTimeout modifies the migration object in indexer directly
+			controller.Execute()
 
 			if phase != v1.MigrationScheduled {
 				testutils.ExpectEvent(recorder, virtcontroller.MigrationTargetPodUnschedulable)
@@ -1077,7 +1263,9 @@ var _ = Describe("Migration watcher", func() {
 			addPod(newSourcePodForVirtualMachine(vmi))
 			addPod(targetPod)
 
-			sanityExecute()
+			// Note: Using controller.Execute() instead of sanityExecute() because
+			// handlePendingPodTimeout modifies the migration object in indexer directly
+			controller.Execute()
 
 			if shouldTimeout {
 				testutils.ExpectEvent(recorder, virtcontroller.SuccessfulDeletePodReason)
@@ -1680,17 +1868,17 @@ var _ = Describe("Migration watcher", func() {
 				"SourceNode":   Equal("node02"),
 				"MigrationUID": Equal(types.UID("testmigration")),
 			})))
-			expectVirtualMachineInstanceMigrationConfiguration(vmi.Namespace, vmi.Name, getMigrationConfig())
+			expectVirtualMachineInstanceMigrationConfigurationIsEmpty(vmi.Namespace, vmi.Name)
 			expectVirtualMachineInstanceLabels(vmi.Namespace, vmi.Name, HaveKeyWithValue(v1.MigrationTargetNodeNameLabel, "node01"))
 		},
 			Entry("with running compute container and no infra container",
 				[]k8sv1.ContainerStatus{{
-					Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+					Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 				}},
 			),
 			Entry("with running compute container and no ready istio-proxy container",
 				[]k8sv1.ContainerStatus{{
-					Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+					Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 				}, {Name: "istio-proxy", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}}, Ready: false}},
 			),
 		)
@@ -1713,73 +1901,14 @@ var _ = Describe("Migration watcher", func() {
 			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, BeNil())
 		},
 			Entry("with not ready infra container and not ready compute container",
-				[]k8sv1.ContainerStatus{{Name: "compute", Ready: false}, {Name: "kubevirt-infra", Ready: false}},
+				[]k8sv1.ContainerStatus{{Name: "d8v-compute", Ready: false}, {Name: "kubevirt-infra", Ready: false}},
 			),
 			Entry("with not ready compute container and no infra container",
-				[]k8sv1.ContainerStatus{{Name: "compute", Ready: false}},
+				[]k8sv1.ContainerStatus{{Name: "d8v-compute", Ready: false}},
 			),
 		)
 
-		Context("target pod annotations generation", func() {
-			const (
-				key1   = "key1"
-				value1 = "value1"
-				key2   = "key2"
-				value2 = "value2"
-			)
-
-			It("should patch target pod annotations when network annotations generator returns custom annotations", func() {
-				vmi := newVirtualMachine("testvmi", v1.Running)
-
-				migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduled)
-				targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning)
-
-				controller.netAnnotationsGenerator = stubNetworkAnnotationsGenerator{
-					annotations: map[string]string{key1: value1, key2: value2},
-				}
-
-				addMigration(migration)
-				addVirtualMachineInstance(vmi)
-				addPod(newSourcePodForVirtualMachine(vmi))
-				addPod(targetPod)
-
-				sanityExecute()
-
-				updatedPod, err := kubeClient.CoreV1().Pods(targetPod.Namespace).Get(context.Background(), targetPod.Name, metav1.GetOptions{})
-				Expect(err).ToNot(HaveOccurred())
-
-				Expect(updatedPod.Annotations).To(HaveKeyWithValue(key1, value1))
-				Expect(updatedPod.Annotations).To(HaveKeyWithValue(key2, value2))
-
-				testutils.ExpectEvent(recorder, virtcontroller.SuccessfulHandOverPodReason)
-			})
-
-			It("should not patch target pod annotations when network annotations generator returns empty map", func() {
-				vmi := newVirtualMachine("testvmi", v1.Running)
-
-				migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduled)
-				targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning)
-
-				controller.netAnnotationsGenerator = stubNetworkAnnotationsGenerator{annotations: map[string]string{}}
-
-				addMigration(migration)
-				addVirtualMachineInstance(vmi)
-				addPod(newSourcePodForVirtualMachine(vmi))
-				addPod(targetPod)
-
-				sanityExecute()
-
-				updatedPod, err := kubeClient.CoreV1().Pods(targetPod.Namespace).Get(context.Background(), targetPod.Name, metav1.GetOptions{})
-				Expect(err).ToNot(HaveOccurred())
-
-				Expect(updatedPod.Annotations).ToNot(HaveKey(key1))
-				Expect(updatedPod.Annotations).ToNot(HaveKey(key2))
-
-				testutils.ExpectEvent(recorder, virtcontroller.SuccessfulHandOverPodReason)
-			})
-		})
-
-		It("should hand pod over to target virt-handler with migration config", func() {
+		It("should hand pod over to target virt-handler without migration config", func() {
 			vmi := newVirtualMachine("testvmi", v1.Running)
 			addNodeNameToVMI(vmi, "node02")
 			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduled)
@@ -1787,7 +1916,7 @@ var _ = Describe("Migration watcher", func() {
 			targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning)
 			targetPod.Spec.NodeName = "node01"
 			targetPod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{
-				Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+				Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 			}}
 
 			addMigration(migration)
@@ -1804,7 +1933,7 @@ var _ = Describe("Migration watcher", func() {
 				"SourceNode":   Equal("node02"),
 				"MigrationUID": Equal(types.UID("testmigration")),
 			})))
-			expectVirtualMachineInstanceMigrationConfiguration(vmi.Namespace, vmi.Name, getMigrationConfig())
+			expectVirtualMachineInstanceMigrationConfigurationIsEmpty(vmi.Namespace, vmi.Name)
 			expectVirtualMachineInstanceLabels(vmi.Namespace, vmi.Name, HaveKeyWithValue(v1.MigrationTargetNodeNameLabel, "node01"))
 		})
 
@@ -1818,7 +1947,7 @@ var _ = Describe("Migration watcher", func() {
 			targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning)
 			targetPod.Spec.NodeName = "node01"
 			targetPod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{
-				Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+				Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 			}}
 
 			addMigration(migration)
@@ -1835,7 +1964,7 @@ var _ = Describe("Migration watcher", func() {
 				"SourceNode":   Equal("node02"),
 				"MigrationUID": Equal(types.UID("testmigration")),
 			})))
-			expectVirtualMachineInstanceMigrationConfiguration(vmi.Namespace, vmi.Name, getMigrationConfig())
+			expectVirtualMachineInstanceMigrationConfigurationIsEmpty(vmi.Namespace, vmi.Name)
 			expectVirtualMachineInstanceLabels(vmi.Namespace, vmi.Name, HaveKeyWithValue(v1.MigrationTargetNodeNameLabel, "node01"))
 		})
 
@@ -1886,11 +2015,11 @@ var _ = Describe("Migration watcher", func() {
 				"SourceNode":   Equal("node02"),
 				"MigrationUID": Equal(types.UID("testmigration")),
 			})))
-			expectVirtualMachineInstanceMigrationConfiguration(vmi.Namespace, vmi.Name, getMigrationConfig())
+			expectVirtualMachineInstanceMigrationConfigurationIsEmpty(vmi.Namespace, vmi.Name)
 			expectVirtualMachineInstanceLabels(vmi.Namespace, vmi.Name, HaveKeyWithValue(v1.MigrationTargetNodeNameLabel, "node01"))
 		})
 
-		It("should transition to preparing target phase", func() {
+		It("should not transition to preparing target phase without filled migrationConfiguration", func() {
 			vmi := newVirtualMachine("testvmi", v1.Running)
 			addNodeNameToVMI(vmi, "node02")
 			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduled)
@@ -1910,6 +2039,32 @@ var _ = Describe("Migration watcher", func() {
 			addPod(targetPod)
 
 			sanityExecute()
+
+			expectMigrationScheduledState(migration.Namespace, migration.Name)
+		})
+
+		It("should transition to preparing target phase on filled migrationConfiguration", func() {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, "node02")
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduled)
+			targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning)
+			targetPod.Spec.NodeName = "node01"
+
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID: migration.UID,
+				TargetNode:   "node01",
+				SourceNode:   "node02",
+				TargetPod:    targetPod.Name,
+				// Emulate external migration configuration.
+				VMIMConfigurationOptions: getMigrationConfig(),
+			}
+			vmi.Labels[v1.MigrationTargetNodeNameLabel] = "node01"
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+			addPod(targetPod)
+
+			controller.Execute()
 
 			expectMigrationPreparingTargetState(migration.Namespace, migration.Name)
 		})
@@ -1959,6 +2114,63 @@ var _ = Describe("Migration watcher", func() {
 			sanityExecute()
 
 			expectMigrationRunningState(migration.Namespace, migration.Name)
+		})
+
+		It("should propagate migration state to the migration object while migration is running", func() {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, "node02")
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationRunning)
+			targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodPending)
+			targetPod.Spec.NodeName = "node01"
+
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID:      migration.UID,
+				TargetNode:        "node01",
+				SourceNode:        "node02",
+				TargetNodeAddress: "10.10.10.10:1234",
+				StartTimestamp:    pointer.P(metav1.Now()),
+			}
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+			addPod(targetPod)
+
+			sanityExecute()
+
+			expectMigrationRunningState(migration.Namespace, migration.Name)
+			expectMigrationStateUpdated(migration.Namespace, migration.Name, vmi.Status.MigrationState)
+		})
+
+		It("should propagate migration transfer counters to the migration object while migration is running", func() {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, "node02")
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationRunning)
+			targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodPending)
+			targetPod.Spec.NodeName = "node01"
+
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID:      migration.UID,
+				TargetNode:        "node01",
+				SourceNode:        "node02",
+				TargetNodeAddress: "10.10.10.10:1234",
+				StartTimestamp:    pointer.P(metav1.Now()),
+				TransferStatus: &v1.VirtualMachineInstanceMigrationTransferStatus{
+					DataTotalBytes:       pointer.P[uint64](1024),
+					DataProcessedBytes:   pointer.P[uint64](768),
+					DataRemainingBytes:   pointer.P[uint64](256),
+					Iteration:            pointer.P[uint32](10),
+					AutoConvergeThrottle: pointer.P[uint32](50),
+				},
+			}
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+			addPod(targetPod)
+
+			sanityExecute()
+
+			expectMigrationRunningState(migration.Namespace, migration.Name)
+			expectMigrationStateUpdated(migration.Namespace, migration.Name, vmi.Status.MigrationState)
 		})
 
 		It("should transition to completed phase", func() {
@@ -2088,6 +2300,13 @@ var _ = Describe("Migration watcher", func() {
 				EndTimestamp:      pointer.P(metav1.Now()),
 				Failed:            false,
 				Completed:         true,
+				TransferStatus: &v1.VirtualMachineInstanceMigrationTransferStatus{
+					DataTotalBytes:       pointer.P[uint64](1024),
+					DataProcessedBytes:   pointer.P[uint64](768),
+					DataRemainingBytes:   pointer.P[uint64](256),
+					Iteration:            pointer.P[uint32](10),
+					AutoConvergeThrottle: pointer.P[uint32](50),
+				},
 			}
 			addMigration(migration)
 			addVirtualMachineInstance(vmi)
@@ -2108,6 +2327,30 @@ var _ = Describe("Migration watcher", func() {
 
 			_, err := virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(migration.Namespace).Get(context.Background(), migration.Name, metav1.GetOptions{})
 			Expect(err).To(MatchError(k8serrors.IsNotFound, "IsNotFound"))
+		})
+
+		It("should fail and remove the finalizer when deleted after the VMI is gone", func() {
+			migration := newMigration("testmigration", "somevmi", v1.MigrationScheduled)
+			migration.DeletionTimestamp = pointer.P(metav1.Now())
+			migration.Finalizers = append(migration.Finalizers, v1.VirtualMachineInstanceMigrationFinalizer)
+			addMigration(migration)
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectMigrationFailedState(migration.Namespace, migration.Name)
+
+			// The next pass observes the final phase and sheds the finalizer.
+			updated, err := virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(migration.Namespace).Get(context.Background(), migration.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(controller.migrationIndexer.Update(updated)).To(Succeed())
+			key, err := virtcontroller.KeyFunc(updated)
+			Expect(err).ToNot(HaveOccurred())
+			controller.Queue.Add(key)
+
+			sanityExecute()
+
+			expectMigrationFinalizerRemoved(migration.Namespace, migration.Name)
 		})
 
 		It("should abort the migration", func() {
@@ -2265,6 +2508,54 @@ var _ = Describe("Migration watcher", func() {
 			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
 		})
 
+		It("should drop the migrated volumes of a VMI whose decentralized migration failed", func() {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, "node02")
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationFailed)
+			migration.Spec.SendTo = &v1.VirtualMachineInstanceMigrationSource{MigrationID: "mid", ConnectURL: "10.0.0.2:9185"}
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID: migration.UID,
+				Failed:       true,
+				SourceState:  &v1.VirtualMachineInstanceMigrationSourceState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: migration.UID}},
+				TargetState:  &v1.VirtualMachineInstanceMigrationTargetState{},
+			}
+			vmi.Status.MigratedVolumes = []v1.StorageMigratedVolumeInfo{{VolumeName: "vd-d1", SourcePVCInfo: &v1.PersistentVolumeClaimInfo{ClaimName: "pvc"}, DestinationPVCInfo: &v1.PersistentVolumeClaimInfo{ClaimName: "pvc"}}}
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+
+			sanityExecute()
+
+			updated, err := virtClientset.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated.Status.MigratedVolumes).To(BeEmpty())
+		})
+
+		It("should keep the running pod of a VMI that arrived by a decentralized migration when its local target pod fails", func() {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, "node02")
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationTargetReady)
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID: migration.UID,
+				TargetNode:   "node01",
+				SourceNode:   "node02",
+				SourceState:  &v1.VirtualMachineInstanceMigrationSourceState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{SyncAddress: pointer.P("10.0.0.1:9185")}},
+				TargetState:  &v1.VirtualMachineInstanceMigrationTargetState{},
+			}
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+			targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodFailed)
+			targetPod.Spec.NodeName = "node01"
+			addPod(targetPod)
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectMigrationFailedState(migration.Namespace, migration.Name)
+		})
+
 		DescribeTable("with CPU mode which is", func(toDefineHostModelCPU bool) {
 			const nodeName = "testNode"
 
@@ -2397,6 +2688,7 @@ var _ = Describe("Migration watcher", func() {
 		})
 
 		DescribeTable("should override cluster-wide migration configurations when", func(defineMigrationPolicy func(*migrationsv1.MigrationPolicySpec), testResolvedConfig func(*v1.VMIMConfigurationOptions)) {
+			Skip("MigrationPolicy overrides of the cluster-wide migration configuration is disabled in favor of external migration configuration")
 			By("Initialize VMI and migration")
 			vmi = newVirtualMachine("testvmi", v1.Running)
 			migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduled)
@@ -2404,7 +2696,7 @@ var _ = Describe("Migration watcher", func() {
 			targetPod = newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning)
 			targetPod.Spec.NodeName = "node01"
 			targetPod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{
-				Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+				Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 			}}
 
 			By("Defining migration policy, matching it to vmi to posting it into the cluster")
@@ -2590,7 +2882,9 @@ var _ = Describe("Migration watcher", func() {
 			addPod(newSourcePodForVirtualMachine(vmi))
 			addPod(targetPod)
 
-			sanityExecute()
+			// Note: Using controller.Execute() instead of sanityExecute() because
+			// handlePendingPodTimeout modifies the migration object in indexer directly
+			controller.Execute()
 
 			testutils.ExpectEvent(recorder, virtcontroller.NoSuitableNodesForHostModelMigration)
 			testutils.ExpectEvent(recorder, virtcontroller.MigrationTargetPodUnschedulable)
@@ -2698,6 +2992,305 @@ var _ = Describe("Migration watcher", func() {
 		})
 	})
 
+	Context("Migration from another cluster whose target VMI shut down", func() {
+		It("should report the failure in the migration state for the source cluster", func() {
+			vmi := newVirtualMachine("testvmi", v1.Failed)
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationPending)
+			migration.Spec.Receive = &v1.VirtualMachineInstanceMigrationTarget{MigrationID: "some-id"}
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				SourceState: &v1.VirtualMachineInstanceMigrationSourceState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: "source-uid"}},
+				TargetState: &v1.VirtualMachineInstanceMigrationTargetState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: migration.UID}},
+			}
+
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectMigrationFailedState(migration.Namespace, migration.Name)
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"Failed":    BeTrue(),
+				"Completed": BeTrue(),
+			})))
+		})
+	})
+
+	Context("Migration to another cluster canceled before it starts", func() {
+		DescribeTable("should fail the migration instead of waiting for an abort", func(phase v1.VirtualMachineInstanceMigrationPhase) {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			migration := newMigration("testmigration", vmi.Name, phase)
+			migration.Spec.SendTo = &v1.VirtualMachineInstanceMigrationSource{MigrationID: "some-id", ConnectURL: "10.0.0.1:9185"}
+			migration.DeletionTimestamp = pointer.P(metav1.Now())
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID:             migration.UID,
+				VMIMConfigurationOptions: &v1.VMIMConfigurationOptions{},
+				SourceState:              &v1.VirtualMachineInstanceMigrationSourceState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: migration.UID}},
+				TargetState:              &v1.VirtualMachineInstanceMigrationTargetState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: "target-uid"}},
+			}
+			Expect(controller.isMigrationHandedOff(migration, vmi)).To(BeTrue(), "the synchronization makes the migration look handed off")
+
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectMigrationFailedState(migration.Namespace, migration.Name)
+		},
+			Entry("while pending", v1.MigrationPending),
+			Entry("while waiting for the target", v1.MigrationScheduling),
+		)
+	})
+
+	Context("Migration deleted after the hand-off to virt-handler", func() {
+		var vmi *v1.VirtualMachineInstance
+		var migration *v1.VirtualMachineInstanceMigration
+
+		handOff := func(phase v1.VirtualMachineInstanceMigrationPhase, startTimestamp *metav1.Time) {
+			migration = newMigration("testmigration", vmi.Name, phase)
+			migration.DeletionTimestamp = pointer.P(metav1.Now())
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID:   migration.UID,
+				TargetNode:     "node01",
+				SourceNode:     "node02",
+				StartTimestamp: startTimestamp,
+			}
+			controller.addHandOffKey(virtcontroller.MigrationKey(migration))
+			Expect(controller.isMigrationHandedOff(migration, vmi)).To(BeTrue(), "this test assumes the migration was handed off")
+
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+			addPod(newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning))
+		}
+
+		BeforeEach(func() {
+			vmi = newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, "node02")
+		})
+
+		// Without this the phases keep progressing and the abort is only issued in
+		// MigrationRunning, which virt-handler reaches by starting the migration first.
+		DescribeTable("should finalize the migration on the VMI before it can start", func(phase v1.VirtualMachineInstanceMigrationPhase) {
+			handOff(phase, nil)
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"MigrationUID": Equal(migration.UID),
+				"Failed":       BeTrue(),
+				"Completed":    BeTrue(),
+			})))
+		},
+			Entry("while preparing the target", v1.MigrationPreparingTarget),
+			Entry("once the target is ready", v1.MigrationTargetReady),
+		)
+
+		DescribeTable("should request an abort once the migration has started", func(phase v1.VirtualMachineInstanceMigrationPhase) {
+			handOff(phase, pointer.P(metav1.Now()))
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.SuccessfulAbortMigrationReason)
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"MigrationUID":   Equal(migration.UID),
+				"AbortRequested": BeTrue(),
+				"Failed":         BeFalse(),
+			})))
+		},
+			Entry("while preparing the target", v1.MigrationPreparingTarget),
+			Entry("once the target is ready", v1.MigrationTargetReady),
+		)
+	})
+
+	Context("Failed migration whose target pod is gone", func() {
+		var vmi *v1.VirtualMachineInstance
+		var migration *v1.VirtualMachineInstanceMigration
+
+		BeforeEach(func() {
+			vmi = newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, "node02")
+			migration = newMigration("testmigration", vmi.Name, v1.MigrationFailed)
+		})
+
+		It("should fail the migration state it owns", func() {
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{MigrationUID: migration.UID, SourceNode: "node02"}
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"MigrationUID": Equal(migration.UID),
+				"Failed":       BeTrue(),
+				"Completed":    BeTrue(),
+			})))
+		})
+
+		It("should leave the migration state of the next migration alone", func() {
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{MigrationUID: "next-migration", SourceNode: "node02"}
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+
+			sanityExecute()
+
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"MigrationUID":   Equal(types.UID("next-migration")),
+				"Failed":         BeFalse(),
+				"Completed":      BeFalse(),
+				"StartTimestamp": BeNil(),
+			})))
+		})
+	})
+
+	Context("Migration with a canceled volume migration", func() {
+		var vmi *v1.VirtualMachineInstance
+		var migration *v1.VirtualMachineInstanceMigration
+
+		expectVolumesChangeCondition := func(namespace, name string, matcher gomegaTypes.GomegaMatcher) {
+			updatedVMI, err := virtClientset.KubevirtV1().VirtualMachineInstances(namespace).Get(context.Background(), name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(virtcontroller.NewVirtualMachineInstanceConditionManager().
+				GetCondition(updatedVMI, v1.VirtualMachineInstanceVolumesChange)).To(matcher)
+		}
+
+		cancelVolumeMigration := func(transitionTime metav1.Time) {
+			vmi.Status.Conditions = append(vmi.Status.Conditions, v1.VirtualMachineInstanceCondition{
+				Type:               v1.VirtualMachineInstanceVolumesChange,
+				Status:             k8sv1.ConditionFalse,
+				Reason:             v1.VirtualMachineInstanceReasonVolumesChangeCancellation,
+				LastTransitionTime: transitionTime,
+			})
+		}
+
+		addAll := func() {
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+			addPod(newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning))
+		}
+
+		BeforeEach(func() {
+			vmi = newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, "node02")
+			migration = newMigration("testmigration", vmi.Name, v1.MigrationTargetReady)
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID: migration.UID,
+				TargetNode:   "node01",
+				SourceNode:   "node02",
+			}
+		})
+
+		// The cancellation clears vmi.status.migratedVolumes, so a migration that still
+		// starts copies no disk and lands the guest on the destination PVCs, empty.
+		It("should fail the migration and clear the cancellation marker", func() {
+			cancelVolumeMigration(metav1.NewTime(migration.CreationTimestamp.Add(time.Second)))
+			addAll()
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectMigrationFailedState(migration.Namespace, migration.Name)
+			expectMigrationCondition(migration.Namespace, migration.Name, v1.VirtualMachineInstanceMigrationFailed)
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"Failed":    BeTrue(),
+				"Completed": BeTrue(),
+			})))
+			// The marker is otherwise only cleared by a successful finalization, which a
+			// canceled migration never reaches, and would block every later migration.
+			expectVolumesChangeCondition(vmi.Namespace, vmi.Name, BeNil())
+		})
+
+		// The job stays in flight while virt-handler unwinds the migration, as with a
+		// deleted one: failing it now leaves the target pod behind a final job and makes
+		// the next migration of this VMI wait on a job nobody tracks anymore.
+		It("should request an abort and keep the migration in flight when it has already started", func() {
+			migration.Status.Phase = v1.MigrationRunning
+			vmi.Status.MigrationState.StartTimestamp = pointer.P(metav1.Now())
+			cancelVolumeMigration(metav1.NewTime(migration.CreationTimestamp.Add(time.Second)))
+			addAll()
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"AbortRequested": BeTrue(),
+				"Failed":         BeFalse(),
+			})))
+			expectVolumesChangeCondition(vmi.Namespace, vmi.Name, BeNil())
+			updatedVMIM, err := virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(migration.Namespace).Get(
+				context.Background(), migration.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(updatedVMIM.Status.Phase).To(Equal(v1.MigrationRunning))
+			expectMigrationCondition(migration.Namespace, migration.Name, v1.VirtualMachineInstanceMigrationAbortRequested)
+		})
+
+		It("should fail the migration once the source reports the abort", func() {
+			migration.Status.Phase = v1.MigrationRunning
+			now := metav1.Now()
+			vmi.Status.MigrationState.StartTimestamp = pointer.P(now)
+			vmi.Status.MigrationState.EndTimestamp = pointer.P(now)
+			vmi.Status.MigrationState.AbortRequested = true
+			vmi.Status.MigrationState.AbortStatus = v1.MigrationAbortSucceeded
+			vmi.Status.MigrationState.Failed = true
+			vmi.Status.MigrationState.Completed = true
+			addAll()
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			expectMigrationFailedState(migration.Namespace, migration.Name)
+			expectMigrationCondition(migration.Namespace, migration.Name, v1.VirtualMachineInstanceMigrationFailed)
+		})
+
+		// A marker predating the migration belongs to an earlier volume migration.
+		It("should ignore a cancellation that predates the migration", func() {
+			cancelVolumeMigration(metav1.NewTime(migration.CreationTimestamp.Add(-time.Minute)))
+			addAll()
+
+			sanityExecute()
+
+			updatedVMIM, err := virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(migration.Namespace).Get(
+				context.Background(), migration.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(updatedVMIM.Status.Phase).ToNot(BeEquivalentTo(v1.MigrationFailed))
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"Failed": BeFalse(),
+			})))
+		})
+
+		// Otherwise virt-handler refuses to start this migration too: it has no way to
+		// tell a marker of its own from one left behind by an earlier volume migration.
+		It("should drop a stale marker when handing the migration off", func() {
+			migration = newMigration("testmigration", vmi.Name, v1.MigrationScheduled)
+			vmi.Status.MigrationState = nil
+			cancelVolumeMigration(metav1.NewTime(migration.CreationTimestamp.Add(-time.Minute)))
+			addAll()
+
+			sanityExecute()
+
+			testutils.ExpectEvent(recorder, virtcontroller.SuccessfulHandOverPodReason)
+			expectVolumesChangeCondition(vmi.Namespace, vmi.Name, BeNil())
+		})
+
+		DescribeTable("dropStaleVolumeMigrationCancellation", func(offset time.Duration, matcher gomegaTypes.GomegaMatcher) {
+			cancelVolumeMigration(metav1.NewTime(migration.CreationTimestamp.Add(offset)))
+
+			dropStaleVolumeMigrationCancellation(migration, vmi)
+
+			Expect(virtcontroller.NewVirtualMachineInstanceConditionManager().
+				GetCondition(vmi, v1.VirtualMachineInstanceVolumesChange)).To(matcher)
+		},
+			Entry("drops a marker predating the migration", -time.Minute, BeNil()),
+			Entry("keeps a marker issued for this migration", time.Second, Not(BeNil())),
+		)
+	})
+
 	Context("Migration backoff", func() {
 		var vmi *v1.VirtualMachineInstance
 
@@ -2792,7 +3385,7 @@ var _ = Describe("Migration watcher", func() {
 	})
 
 	Context("Migration target SELinux level", func() {
-		expectTargetPodWithSELinuxLevel := func(namespace string, uid types.UID, migrationUid types.UID, level string) {
+		expectTargetPodWithSELinuxLevel := func(namespace string, uid, migrationUid types.UID, level string) {
 			pods, err := kubeClient.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{
 				LabelSelector: fmt.Sprintf("%s=%s,%s=%s", v1.MigrationJobLabel, string(migrationUid), v1.CreatedByLabel, string(uid)),
 			})
@@ -3240,6 +3833,353 @@ var _ = Describe("Migration watcher", func() {
 			Expect(conditionManager.HasCondition(migration, v1.VirtualMachineInstanceDecentralizedMigrationBlocked)).To(BeFalse(), "Condition should not be set when VMI does not have the condition")
 		})
 	})
+
+	Context("active migration slots", func() {
+		const (
+			nodeA = "node-a"
+			nodeB = "node-b"
+			nodeC = "node-c"
+		)
+
+		// addPreparedMigration adds a migration in the TargetReady phase and its VMI handed off
+		// from sourceNode to targetNode.
+		addPreparedMigration := func(name, sourceNode, targetNode string, permitted bool) (*v1.VirtualMachineInstanceMigration, *v1.VirtualMachineInstance) {
+			vmi := newVirtualMachine(name+"-vmi", v1.Running)
+			vmi.Status.NodeName = sourceNode
+			migration := newMigration(name, vmi.Name, v1.MigrationTargetReady)
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID:             migration.UID,
+				SourceNode:               sourceNode,
+				TargetNode:               targetNode,
+				TransferPermitRequired:   true,
+				TransferPermitted:        permitted,
+				VMIMConfigurationOptions: &v1.VMIMConfigurationOptions{},
+			}
+			addVirtualMachineInstance(vmi)
+			Expect(controller.migrationIndexer.Add(migration)).To(Succeed())
+			return migration, vmi
+		}
+
+		isPermitted := func(vmi *v1.VirtualMachineInstance) bool {
+			updated, err := virtClientset.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			return updated.Status.MigrationState.TransferPermitted
+		}
+
+		permit := func(migration *v1.VirtualMachineInstanceMigration, vmi *v1.VirtualMachineInstance) {
+			key, err := virtcontroller.KeyFunc(migration)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(controller.handleTransferPermission(key, migration, vmi)).To(Succeed())
+		}
+
+		setActiveLimits := func(cfg v1.MigrationConfiguration) {
+			setConfig(&v1.KubeVirtConfiguration{MigrationConfiguration: &cfg})
+		}
+
+		DescribeTable("requires a permit at the handoff only with an active limit configured",
+			func(cfg *v1.MigrationConfiguration, required bool) {
+				if cfg != nil {
+					setActiveLimits(*cfg)
+				}
+				vmi := newVirtualMachine("testvmi", v1.Running)
+				addNodeNameToVMI(vmi, nodeA)
+				migration := newMigration("testmigration", vmi.Name, v1.MigrationScheduled)
+				addVirtualMachineInstance(vmi)
+				targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodRunning)
+				targetPod.Spec.NodeName = nodeB
+
+				Expect(controller.handleTargetPodHandoff(migration, vmi, targetPod)).To(Succeed())
+				testutils.ExpectEvent(recorder, virtcontroller.SuccessfulHandOverPodReason)
+
+				expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+					"TransferPermitRequired": Equal(required),
+				})))
+			},
+			Entry("without limits", nil, false),
+			Entry("with an active limit", &v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))}, true),
+		)
+
+		It("leaves a migration handed off without a permit requirement alone", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			migration, vmi := addPreparedMigration("unlimited", nodeA, nodeB, false)
+			vmi.Status.MigrationState.TransferPermitRequired = false
+			Expect(controller.vmiStore.Update(vmi)).To(Succeed())
+
+			permit(migration, vmi)
+
+			Expect(isPermitted(vmi)).To(BeFalse())
+			Expect(controller.pendingPermits.has(migration.UID)).To(BeFalse())
+		})
+
+		It("permits a migration right away once the active limits are removed", func() {
+			addPreparedMigration("busy", nodeA, nodeB, true)
+			migration, vmi := addPreparedMigration("waiting", nodeA, nodeC, false)
+
+			permit(migration, vmi)
+
+			Expect(isPermitted(vmi)).To(BeTrue())
+		})
+
+		DescribeTable("holds a migration that does not fit an active limit",
+			func(cfg v1.MigrationConfiguration, busySource, busyTarget, source, target string) {
+				setActiveLimits(cfg)
+				addPreparedMigration("busy", busySource, busyTarget, true)
+				migration, vmi := addPreparedMigration("waiting", source, target, false)
+
+				permit(migration, vmi)
+
+				Expect(isPermitted(vmi)).To(BeFalse())
+			},
+			Entry("outbound slot of the source taken", v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))}, nodeA, nodeB, nodeA, nodeC),
+			Entry("inbound slot of the target taken", v1.MigrationConfiguration{ActiveInboundMigrationsPerNode: pointer.P(uint32(1))}, nodeA, nodeB, nodeC, nodeB),
+			Entry("shared budget of the source taken by an incoming migration", v1.MigrationConfiguration{ActiveMigrationsPerNode: pointer.P(uint32(1))}, nodeB, nodeA, nodeA, nodeC),
+			Entry("shared budget of the target taken by an outgoing migration", v1.MigrationConfiguration{ActiveMigrationsPerNode: pointer.P(uint32(1))}, nodeB, nodeA, nodeC, nodeB),
+			Entry("cluster limit taken", v1.MigrationConfiguration{ActiveMigrationsPerCluster: pointer.P(uint32(1))}, nodeA, nodeB, nodeC, nodeA),
+		)
+
+		DescribeTable("permits a migration that fits the active limits",
+			func(cfg v1.MigrationConfiguration, busySource, busyTarget, source, target string) {
+				setActiveLimits(cfg)
+				addPreparedMigration("busy", busySource, busyTarget, true)
+				migration, vmi := addPreparedMigration("waiting", source, target, false)
+
+				permit(migration, vmi)
+
+				Expect(isPermitted(vmi)).To(BeTrue())
+			},
+			Entry("another source with the outbound limit", v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))}, nodeA, nodeB, nodeC, nodeB),
+			Entry("another target with the inbound limit", v1.MigrationConfiguration{ActiveInboundMigrationsPerNode: pointer.P(uint32(1))}, nodeA, nodeB, nodeA, nodeC),
+			Entry("a node sending and receiving with separate limits", v1.MigrationConfiguration{
+				ActiveOutboundMigrationsPerNode: pointer.P(uint32(1)),
+				ActiveInboundMigrationsPerNode:  pointer.P(uint32(1)),
+			}, nodeA, nodeB, nodeB, nodeC),
+			Entry("a shared budget of two", v1.MigrationConfiguration{ActiveMigrationsPerNode: pointer.P(uint32(2))}, nodeA, nodeB, nodeB, nodeA),
+		)
+
+		It("does not permit a migration before its migration configuration is filled", func() {
+			migration, vmi := addPreparedMigration("waiting", nodeA, nodeB, false)
+			vmi.Status.MigrationState.VMIMConfigurationOptions = nil
+			Expect(controller.vmiStore.Update(vmi)).To(Succeed())
+
+			permit(migration, vmi)
+
+			Expect(isPermitted(vmi)).To(BeFalse())
+		})
+
+		It("counts a migration that transfers without a permit", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			_, started := addPreparedMigration("started", nodeA, nodeB, false)
+			started.Status.MigrationState.StartTimestamp = pointer.P(metav1.Now())
+			Expect(controller.vmiStore.Update(started)).To(Succeed())
+			migration, vmi := addPreparedMigration("waiting", nodeA, nodeC, false)
+
+			permit(migration, vmi)
+
+			Expect(isPermitted(vmi)).To(BeFalse())
+		})
+
+		It("fails a migration waiting for a slot once its target pod goes down", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			addNodeNameToVMI(vmi, nodeA)
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationTargetReady)
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID:                   migration.UID,
+				SourceNode:                     nodeA,
+				TargetNode:                     nodeB,
+				TargetDirectMigrationNodePorts: map[string]int{"49152": 12132},
+				VMIMConfigurationOptions:       &v1.VMIMConfigurationOptions{},
+				TransferPermitRequired:         true,
+			}
+			addMigration(migration)
+			addVirtualMachineInstance(vmi)
+			addPod(newSourcePodForVirtualMachine(vmi))
+			targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodFailed)
+			targetPod.Spec.NodeName = nodeB
+			addPod(targetPod)
+
+			sanityExecute()
+
+			expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+				"Failed":            BeTrue(),
+				"Completed":         BeTrue(),
+				"TransferPermitted": BeFalse(),
+			})))
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+			testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+		})
+
+		It("wakes the migrations waiting for a slot once a migration finishes", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			running, _ := addPreparedMigration("running", nodeA, nodeB, true)
+			running.Status.Phase = v1.MigrationRunning
+			waiting, _ := addPreparedMigration("waiting", nodeA, nodeC, false)
+			finished := running.DeepCopy()
+			finished.Status.Phase = v1.MigrationSucceeded
+
+			controller.updateMigration(running, finished)
+
+			waitingKey, err := virtcontroller.KeyFunc(waiting)
+			Expect(err).ToNot(HaveOccurred())
+			var queued []string
+			for controller.Queue.Len() > 0 {
+				key, _ := controller.Queue.Get()
+				controller.Queue.Done(key)
+				queued = append(queued, key)
+			}
+			Expect(queued).To(ContainElement(waitingKey))
+		})
+
+		It("does not wake a migration that shares no node with the finished one", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			running, _ := addPreparedMigration("running", nodeA, nodeB, true)
+			running.Status.Phase = v1.MigrationRunning
+			addPreparedMigration("unrelated", nodeC, "node-d", false)
+			finished := running.DeepCopy()
+			finished.Status.Phase = v1.MigrationSucceeded
+
+			controller.updateMigration(running, finished)
+
+			Expect(controller.Queue.Len()).To(Equal(1), "only the finished migration itself is enqueued")
+		})
+
+		It("does not wake anything when a long finished migration is deleted", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			finished, _ := addPreparedMigration("finished", nodeA, nodeB, true)
+			finished.Status.Phase = v1.MigrationSucceeded
+			addPreparedMigration("waiting", nodeA, nodeC, false)
+
+			controller.deleteMigration(finished)
+
+			Expect(controller.Queue.Len()).To(Equal(1), "only the deleted migration itself is enqueued")
+		})
+
+		It("forgets the permit of a migration once it finishes", func() {
+			migration, vmi := addPreparedMigration("permitted", nodeA, nodeB, false)
+			permit(migration, vmi)
+			Expect(controller.pendingPermits.has(migration.UID)).To(BeTrue())
+			finished := migration.DeepCopy()
+			finished.Status.Phase = v1.MigrationFailed
+
+			controller.updateMigration(migration, finished)
+
+			Expect(controller.pendingPermits.has(migration.UID)).To(BeFalse())
+		})
+
+		It("does not report a wait for the migration it has just permitted", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			migration, vmi := addPreparedMigration("permitted", nodeA, nodeB, false)
+			permit(migration, vmi)
+
+			migrationCopy := migration.DeepCopy()
+			controller.reconcileActiveLimitCondition(virtcontroller.NewVirtualMachineInstanceMigrationConditionManager(), migrationCopy, vmi)
+
+			Expect(migrationCopy.Status.Conditions).To(BeEmpty())
+		})
+
+		It("does not count a finished migration", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			finished, _ := addPreparedMigration("finished", nodeA, nodeB, true)
+			finished.Status.Phase = v1.MigrationSucceeded
+			Expect(controller.migrationIndexer.Update(finished)).To(Succeed())
+			migration, vmi := addPreparedMigration("waiting", nodeA, nodeC, false)
+
+			permit(migration, vmi)
+
+			Expect(isPermitted(vmi)).To(BeTrue())
+		})
+
+		It("counts a permit not yet seen in the informer", func() {
+			setActiveLimits(v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))})
+			first, firstVMI := addPreparedMigration("first", nodeA, nodeB, false)
+			second, secondVMI := addPreparedMigration("second", nodeA, nodeC, false)
+
+			permit(first, firstVMI)
+			permit(second, secondVMI)
+
+			Expect(isPermitted(firstVMI)).To(BeTrue())
+			Expect(isPermitted(secondVMI)).To(BeFalse())
+		})
+
+		It("reports which active limit holds the migration", func() {
+			cfg := v1.MigrationConfiguration{ActiveInboundMigrationsPerNode: pointer.P(uint32(1))}
+			load := activeMigrationLoad{outbound: map[string]int{nodeA: 1}, inbound: map[string]int{nodeB: 1}, cluster: 1}
+
+			reason, message := activeLimitReasonAndMessage(&cfg, load, nodeC, nodeB)
+
+			Expect(reason).To(Equal(v1.VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonActiveInboundNode))
+			Expect(message).To(ContainSubstring(nodeB))
+		})
+	})
+	DescribeTable("preserves successful completion when the target pod later fails", func(decentralized bool) {
+		vmi := newVirtualMachine("testvmi", v1.Running)
+		addNodeNameToVMI(vmi, "node02")
+		migration := newMigration("testmigration", vmi.Name, v1.MigrationFailed)
+		past := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			MigrationUID: migration.UID, SourceNode: "node02", TargetNode: "node01",
+			StartTimestamp: &past, EndTimestamp: &past, Completed: true,
+		}
+		if decentralized {
+			migration.Spec.Receive = &v1.VirtualMachineInstanceMigrationTarget{MigrationID: "remote-migration"}
+			vmi.Status.MigrationState.VMIMConfigurationOptions = &v1.VMIMConfigurationOptions{}
+			vmi.Status.MigrationState.SourceState = &v1.VirtualMachineInstanceMigrationSourceState{
+				VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: "remote-migration"},
+			}
+			vmi.Status.MigrationState.TargetState = &v1.VirtualMachineInstanceMigrationTargetState{
+				VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: migration.UID},
+			}
+		}
+		addMigration(migration)
+		addVirtualMachineInstance(vmi)
+		addPod(newSourcePodForVirtualMachine(vmi))
+		targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodFailed)
+		targetPod.Spec.NodeName = "node01"
+		addPod(targetPod)
+		sanityExecute()
+		expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+			"StartTimestamp": Equal(&past), "EndTimestamp": Equal(&past),
+			"Completed": BeTrue(), "Failed": BeFalse(), "FailureReason": BeEmpty(),
+		})))
+	}, Entry("within one cluster", false), Entry("on a decentralized target", true))
+
+	DescribeTable("finalizes failed target migration without replacing its timestamps", func(alreadyEnded bool) {
+		vmi := newVirtualMachine("testvmi", v1.Running)
+		addNodeNameToVMI(vmi, "node02")
+		migration := newMigration("testmigration", vmi.Name, v1.MigrationFailed)
+
+		pastTime := metav1.NewTime(time.Now().Add(-30 * time.Second).Truncate(time.Second))
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			MigrationUID:   migration.UID,
+			TargetNode:     "node01",
+			SourceNode:     "node02",
+			StartTimestamp: &pastTime,
+		}
+		expectedEnd := Not(BeNil())
+		if alreadyEnded {
+			vmi.Status.MigrationState.EndTimestamp = &pastTime
+			expectedEnd = Equal(&pastTime)
+		}
+		addMigration(migration)
+		addVirtualMachineInstance(vmi)
+		addPod(newSourcePodForVirtualMachine(vmi))
+		targetPod := newTargetPodForVirtualMachine(vmi, migration, k8sv1.PodFailed)
+		targetPod.Spec.NodeName = "node01"
+		addPod(targetPod)
+
+		sanityExecute()
+
+		expectVirtualMachineInstanceMigrationState(vmi.Namespace, vmi.Name, PointTo(MatchFields(IgnoreExtras, Fields{
+			"StartTimestamp": Equal(&pastTime),
+			"EndTimestamp":   expectedEnd,
+			"Completed":      BeTrue(),
+			"Failed":         BeTrue(),
+		})))
+		testutils.ExpectEvent(recorder, virtcontroller.FailedMigrationReason)
+	},
+		Entry("before domain completion", false),
+		Entry("after domain completion raced with failure", true),
+	)
 })
 
 func newMigration(name string, vmiName string, phase v1.VirtualMachineInstanceMigrationPhase) *v1.VirtualMachineInstanceMigration {
@@ -3406,7 +4346,7 @@ func newAttachmentPodForVirtualMachine(ownerPod *k8sv1.Pod, migration *v1.Virtua
 			Namespace: ownerPod.Namespace,
 			UID:       "test-uid",
 			Labels: map[string]string{
-				v1.AppLabel:          "hotplug-disk",
+				v1.AppLabel:          "d8v-hotplug-disk",
 				v1.MigrationJobLabel: string(migration.UID),
 			},
 			Annotations: map[string]string{
@@ -3570,3 +4510,54 @@ type stubNetworkAnnotationsGenerator struct {
 func (s stubNetworkAnnotationsGenerator) GenerateFromActivePod(_ *v1.VirtualMachineInstance, _ *k8sv1.Pod) map[string]string {
 	return s.annotations
 }
+
+var _ = Describe("initializeMigrateSourceState", func() {
+	controller := &Controller{}
+	newMigrationTo := func(uid types.UID) *v1.VirtualMachineInstanceMigration {
+		return &v1.VirtualMachineInstanceMigration{
+			ObjectMeta: metav1.ObjectMeta{UID: uid},
+			Spec: v1.VirtualMachineInstanceMigrationSpec{
+				SendTo: &v1.VirtualMachineInstanceMigrationSource{MigrationID: string(uid), ConnectURL: "10.0.0.2:9185"},
+			},
+		}
+	}
+	failedState := func(uid types.UID) *v1.VirtualMachineInstanceMigrationState {
+		return &v1.VirtualMachineInstanceMigrationState{
+			MigrationUID: uid,
+			Failed:       true,
+			EndTimestamp: pointer.P(metav1.Now()),
+			SourceState:  &v1.VirtualMachineInstanceMigrationSourceState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: uid}},
+			TargetState:  &v1.VirtualMachineInstanceMigrationTargetState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{MigrationUID: "old-target"}},
+		}
+	}
+
+	It("starts a migration afresh after an aborted one", func() {
+		vmi := &v1.VirtualMachineInstance{}
+		vmi.Status.MigrationState = failedState("aborted")
+
+		controller.initializeMigrateSourceState(newMigrationTo("next"), vmi)
+
+		Expect(vmi.Status.MigrationState.Failed).To(BeFalse())
+		Expect(vmi.Status.MigrationState.EndTimestamp).To(BeNil())
+		Expect(vmi.Status.MigrationState.SourceState.MigrationUID).To(Equal(types.UID("next")))
+		Expect(vmi.Status.MigrationState.TargetState.MigrationUID).To(BeEmpty())
+		Expect(*vmi.Status.MigrationState.TargetState.SyncAddress).To(Equal("10.0.0.2:9185"))
+	})
+
+	It("uses the annotated address before the original ConnectURL", func() {
+		migration := newMigrationTo("source-migration")
+		migration.Annotations = map[string]string{v1.MigrationPeerSyncAddressAnnotation: "new-address:9185"}
+		vmi := &v1.VirtualMachineInstance{}
+		controller.initializeMigrateSourceState(migration, vmi)
+		Expect(vmi.Status.MigrationState.TargetState.SyncAddress).To(PointTo(Equal("new-address:9185")))
+	})
+
+	It("keeps the failure of the migration itself", func() {
+		vmi := &v1.VirtualMachineInstance{}
+		vmi.Status.MigrationState = failedState("same")
+
+		controller.initializeMigrateSourceState(newMigrationTo("same"), vmi)
+
+		Expect(vmi.Status.MigrationState.Failed).To(BeTrue())
+	})
+})

@@ -45,6 +45,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/cache"
+
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/api"
 	"kubevirt.io/client-go/kubecli"
@@ -229,7 +230,7 @@ var _ = Describe("Template", func() {
 
 		Context("DRA network resource claims", func() {
 			const (
-				computeContainerName = "compute"
+				computeContainerName = "d8v-compute"
 				vmiName              = "testvmi"
 			)
 
@@ -267,8 +268,8 @@ var _ = Describe("Template", func() {
 		Context("Use emulation", func() {
 			const (
 				testNamespace        = "default"
-				computeContainerName = "compute"
-				kvmResource          = "devices.kubevirt.io/kvm"
+				computeContainerName = "d8v-compute"
+				kvmResource          = "devices.virtualization.deckhouse.io/kvm"
 				allowEmulationOption = "--allow-emulation"
 			)
 
@@ -357,6 +358,9 @@ var _ = Describe("Template", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(pod.Spec.SecurityContext.SeccompProfile).To(BeNil())
+			for _, ctr := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+				Expect(ctr.SecurityContext.SeccompProfile).To(BeNil(), "container %s", ctr.Name)
+			}
 		})
 
 		It("should set seccomp profile when configured", func() {
@@ -379,7 +383,9 @@ var _ = Describe("Template", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(pod.Spec.SecurityContext.SeccompProfile).To(BeEquivalentTo(expectedProfile))
-
+			for _, ctr := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+				Expect(ctr.SecurityContext.SeccompProfile).To(BeEquivalentTo(expectedProfile), "container %s", ctr.Name)
+			}
 		})
 
 		Context("with NonRoot feature-gate", func() {
@@ -479,7 +485,7 @@ var _ = Describe("Template", func() {
 				Entry("and contain default container for logging and exec",
 					map[string]string{},
 					map[string]string{
-						"kubectl.kubernetes.io/default-container": "compute",
+						"kubectl.kubernetes.io/default-container": "d8v-compute",
 					},
 				),
 			)
@@ -561,13 +567,14 @@ var _ = Describe("Template", func() {
 					v1.CreatedByLabel:                    "1234",
 					v1.DeprecatedVirtualMachineNameLabel: "testvmi",
 					v1.VirtualMachineInstanceIDLabel:     "testvmi",
+					v1.HeritageLabel:                     v1.HeritageValue,
 				}))
 				Expect(pod.ObjectMeta.Annotations).To(And(
 					HaveKeyWithValue(v1.DomainAnnotation, "testvmi"),
 					HaveKeyWithValue("test", "shouldBeInPod"),
 					HaveKeyWithValue(hooks.HookSidecarListAnnotationName, `[{"image": "some-image:v1", "imagePullPolicy": "IfNotPresent"}]`),
 					HaveKeyWithValue("kubevirt.io/migrationTransportUnix", "true"),
-					HaveKeyWithValue("kubectl.kubernetes.io/default-container", "compute"),
+					HaveKeyWithValue("kubectl.kubernetes.io/default-container", "d8v-compute"),
 					HaveKeyWithValue("descheduler.alpha.kubernetes.io/request-evict-only", ""),
 					HaveKey(v1.MemoryOverheadAnnotationBytes),
 				))
@@ -579,13 +586,13 @@ var _ = Describe("Template", func() {
 					Controller:         &trueVar,
 					BlockOwnerDeletion: &trueVar,
 				}}))
-				Expect(pod.ObjectMeta.GenerateName).To(Equal("virt-launcher-testvmi-"))
+				Expect(pod.ObjectMeta.GenerateName).To(Equal("d8v-vm-testvmi-"))
 				Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
 					v1.NodeSchedulable:    "true",
 					k8sv1.LabelArchStable: arch,
 				}))
 
-				Expect(pod.Spec.Containers[0].Command).To(Equal([]string{"/usr/bin/virt-launcher-monitor",
+				Expect(pod.Spec.Containers[0].Command).To(Equal([]string{"/usr/bin/tini", "--", "/usr/bin/virt-launcher-monitor",
 					"--qemu-timeout", validateAndExtractQemuTimeoutArg(pod.Spec.Containers[0].Command),
 					"--name", "testvmi",
 					"--uid", "1234",
@@ -733,7 +740,7 @@ var _ = Describe("Template", func() {
 				pod, err := svc.RenderLaunchManifest(&vmi)
 				Expect(err).ToNot(HaveOccurred())
 				for _, c := range pod.Spec.Containers {
-					if c.Name != "compute" {
+					if c.Name != "d8v-compute" {
 						if enableWorkaround {
 							Expect(c.SecurityContext.SELinuxOptions.Level).To(Equal("s0"), "failed on "+c.Name)
 						} else {
@@ -1180,14 +1187,15 @@ var _ = Describe("Template", func() {
 					v1.CreatedByLabel:                    "1234",
 					v1.DeprecatedVirtualMachineNameLabel: "testvmi",
 					v1.VirtualMachineInstanceIDLabel:     "testvmi",
+					v1.HeritageLabel:                     v1.HeritageValue,
 				}))
-				Expect(pod.ObjectMeta.GenerateName).To(Equal("virt-launcher-testvmi-"))
+				Expect(pod.ObjectMeta.GenerateName).To(Equal("d8v-vm-testvmi-"))
 				Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
 					k8sv1.LabelHostname:   "master",
 					v1.NodeSchedulable:    "true",
 					k8sv1.LabelArchStable: arch,
 				}))
-				Expect(pod.Spec.Containers[0].Command).To(Equal([]string{"/usr/bin/virt-launcher-monitor",
+				Expect(pod.Spec.Containers[0].Command).To(Equal([]string{"/usr/bin/tini", "--", "/usr/bin/virt-launcher-monitor",
 					"--qemu-timeout", validateAndExtractQemuTimeoutArg(pod.Spec.Containers[0].Command),
 					"--name", "testvmi",
 					"--uid", "1234",
@@ -2129,6 +2137,7 @@ var _ = Describe("Template", func() {
 						v1.CreatedByLabel:                    "1234",
 						v1.DeprecatedVirtualMachineNameLabel: "testvmi",
 						v1.VirtualMachineInstanceIDLabel:     "testvmi",
+						v1.HeritageLabel:                     v1.HeritageValue,
 					},
 				))
 			})
@@ -2303,6 +2312,48 @@ var _ = Describe("Template", func() {
 			},
 				Entry("on amd64", "amd64", 362),
 				Entry("on arm64", "arm64", 497),
+			)
+			DescribeTable("should set lower cpu requests if cpu fraction annotation is present", func(sockets, fraction int, expectRequests string) {
+				config, kvStore, svc = configFactory(defaultArch)
+
+				By("Creating a VMI")
+				vmi := v1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "testvmi",
+						Namespace: "default",
+						UID:       "1234",
+						Annotations: map[string]string{
+							v1.CPUResourcesRequestsFraction: fmt.Sprintf("%d", fraction),
+						},
+					},
+					Spec: v1.VirtualMachineInstanceSpec{
+						Domain: v1.DomainSpec{
+							CPU: &v1.CPU{
+								Cores:      1,
+								Sockets:    uint32(sockets),
+								MaxSockets: 16,
+							},
+							Memory: &v1.Memory{
+								Guest: pointer.P(resource.MustParse("1Gi")),
+							},
+						},
+					},
+				}
+
+				By("Checking how much memory the pod requests by default")
+				pod, err := svc.RenderLaunchManifest(&vmi)
+				Expect(err).ToNot(HaveOccurred())
+
+				Expect(pod.Spec.Containers[0].Resources.Limits.Cpu().String()).To(Equal(fmt.Sprintf("%d", sockets)))
+				Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().String()).To(Equal(expectRequests))
+			},
+				Entry("10% of 10 cores", 10, 10, "1"),
+				Entry("25% of 1 core", 1, 25, "250m"),
+				Entry("40% of 3 cores", 3, 40, "1200m"),
+				Entry("treat negative fraction as 100%", 4, -40, "4"),
+				Entry("treat 0 fraction as 100%", 4, 0, "4"),
+				Entry("treat >100 fraction as 100%", 4, 101, "4"),
+				Entry("treat huge fraction as 100%", 4, 10001, "4"),
 			)
 
 			DescribeTable("should check autoattachGraphicsDevicse", func(arch string, autoAttach *bool, memory int) {
@@ -2626,7 +2677,7 @@ var _ = Describe("Template", func() {
 				Expect(hugepagesRequest.ToDec().ScaledValue(resource.Mega)).To(Equal(int64(64)))
 				Expect(hugepagesLimit.ToDec().ScaledValue(resource.Mega)).To(Equal(int64(64)))
 
-				Expect(pod.Spec.Volumes).To(HaveLen(9))
+				Expect(pod.Spec.Volumes).To(HaveLen(17))
 				Expect(pod.Spec.Volumes).To(
 					ContainElements(
 						k8sv1.Volume{
@@ -2641,7 +2692,7 @@ var _ = Describe("Template", func() {
 								EmptyDir: &k8sv1.EmptyDirVolumeSource{},
 							}}))
 
-				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(8))
+				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(16))
 				Expect(pod.Spec.Containers[0].VolumeMounts).To(
 					ContainElements(
 						k8sv1.VolumeMount{
@@ -2706,7 +2757,7 @@ var _ = Describe("Template", func() {
 				Expect(hugepagesRequest.ToDec().ScaledValue(resource.Mega)).To(Equal(int64(64)))
 				Expect(hugepagesLimit.ToDec().ScaledValue(resource.Mega)).To(Equal(int64(64)))
 
-				Expect(pod.Spec.Volumes).To(HaveLen(9))
+				Expect(pod.Spec.Volumes).To(HaveLen(17))
 				Expect(pod.Spec.Volumes).To(
 					ContainElements(
 						k8sv1.Volume{
@@ -2721,7 +2772,7 @@ var _ = Describe("Template", func() {
 								EmptyDir: &k8sv1.EmptyDirVolumeSource{},
 							}}))
 
-				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(8))
+				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(16))
 				Expect(pod.Spec.Containers[0].VolumeMounts).To(
 					ContainElements(
 						k8sv1.VolumeMount{
@@ -2777,11 +2828,11 @@ var _ = Describe("Template", func() {
 				Expect(pod.Spec.Containers[0].VolumeDevices).To(BeEmpty(), "No devices in manifest for 1st container")
 
 				Expect(pod.Spec.Containers[0].VolumeMounts).ToNot(BeEmpty(), "Some mounts in manifest for 1st container")
-				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(7), "7 mounts in manifest for 1st container")
-				Expect(pod.Spec.Containers[0].VolumeMounts[6].Name).To(Equal(volumeName), "1st mount in manifest for 1st container has correct name")
+				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(15), "15 mounts in manifest for 1st container")
+				Expect(pod.Spec.Containers[0].VolumeMounts[14].Name).To(Equal(volumeName), "1st mount in manifest for 1st container has correct name")
 
 				Expect(pod.Spec.Volumes).ToNot(BeEmpty(), "Found some volumes in manifest")
-				Expect(pod.Spec.Volumes).To(HaveLen(8), "Found 8 volumes in manifest")
+				Expect(pod.Spec.Volumes).To(HaveLen(16), "Found 16 volumes in manifest")
 				Expect(pod.Spec.Volumes).To(
 					ContainElement(
 						k8sv1.Volume{
@@ -2850,10 +2901,10 @@ var _ = Describe("Template", func() {
 				Expect(pod.Spec.Containers[0].VolumeDevices[1].Name).To(Equal(ephemeralVolumeName), "Found device for 1st container with correct name")
 
 				Expect(pod.Spec.Containers[0].VolumeMounts).ToNot(BeEmpty(), "Found some mounts in manifest for 1st container")
-				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(6), "Found 6 mounts in manifest for 1st container")
+				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(14), "Found 14 mounts in manifest for 1st container")
 
 				Expect(pod.Spec.Volumes).ToNot(BeEmpty(), "Found some volumes in manifest")
-				Expect(pod.Spec.Volumes).To(HaveLen(9), "Found 9 volumes in manifest")
+				Expect(pod.Spec.Volumes).To(HaveLen(17), "Found 17 volumes in manifest")
 				Expect(pod.Spec.Volumes).To(
 					ContainElement(
 						k8sv1.Volume{
@@ -2946,7 +2997,7 @@ var _ = Describe("Template", func() {
 				pod, err := svc.RenderLaunchManifest(&vmi)
 				Expect(err).ToNot(HaveOccurred())
 
-				Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+				Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 				volumeMountNames := make([]string, len(pod.Spec.Containers[0].VolumeMounts))
 				for _, volumeMount := range pod.Spec.Containers[0].VolumeMounts {
 					volumeMountNames = append(volumeMountNames, volumeMount.Name)
@@ -3043,7 +3094,7 @@ var _ = Describe("Template", func() {
 				pod, err := svc.RenderLaunchManifest(&vmi)
 				Expect(err).ToNot(HaveOccurred())
 				Expect(pod.Spec.Containers[0].Image).To(Equal("kubevirt/virt-launcher"))
-				Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+				Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 				Expect(pod.Spec.Containers[1].Name).To(Equal("volumecontainerdisk1"))
 			})
 		})
@@ -3303,7 +3354,8 @@ var _ = Describe("Template", func() {
 				Expect(caps.Drop).To(ContainElement(k8sv1.Capability("ALL")), "Expected compute container to drop all capabilities")
 			})
 
-			It("Should not require tun device if explicitly rejected", func() {
+			// NOTE: diverges from upstream, see mayBePluggedAnInterface.
+			It("Should still require tun device if the autoattach is rejected and no interface is present", func() {
 				config, kvStore, svc = configFactory(defaultArch)
 				domain := v1.DomainSpec{}
 				autoAttach := false
@@ -3321,8 +3373,9 @@ var _ = Describe("Template", func() {
 				pod, err := svc.RenderLaunchManifest(&vmi)
 				Expect(err).ToNot(HaveOccurred())
 
-				_, ok := pod.Spec.Containers[0].Resources.Limits[TunDevice]
-				Expect(ok).To(BeFalse())
+				tun, ok := pod.Spec.Containers[0].Resources.Limits[TunDevice]
+				Expect(ok).To(BeTrue())
+				Expect(int(tun.Value())).To(Equal(1))
 
 				caps := pod.Spec.Containers[0].SecurityContext.Capabilities
 
@@ -3362,7 +3415,7 @@ var _ = Describe("Template", func() {
 				pod, err := svc.RenderLaunchManifest(vmi)
 				Expect(err).ToNot(HaveOccurred())
 				Expect(pod.Spec.Volumes).ToNot(BeEmpty())
-				Expect(pod.Spec.Volumes).To(HaveLen(8))
+				Expect(pod.Spec.Volumes).To(HaveLen(16))
 
 				oneMB := resource.MustParse("1Mi")
 				Expect(pod.Spec.Volumes).To(ContainElement(
@@ -3376,7 +3429,7 @@ var _ = Describe("Template", func() {
 						},
 					}))
 
-				Expect(pod.Spec.Containers[0].VolumeMounts[6].MountPath).To(Equal(k6tconfig.DownwardMetricDisksDir))
+				Expect(pod.Spec.Containers[0].VolumeMounts[14].MountPath).To(Equal(k6tconfig.DownwardMetricDisksDir))
 			})
 
 			It("Should add 1Mi memory overhead", func() {
@@ -3431,7 +3484,7 @@ var _ = Describe("Template", func() {
 				Expect(err).ToNot(HaveOccurred())
 
 				Expect(pod.Spec.Volumes).ToNot(BeEmpty())
-				Expect(pod.Spec.Volumes).To(HaveLen(8))
+				Expect(pod.Spec.Volumes).To(HaveLen(16))
 				Expect(pod.Spec.Volumes).To(ContainElement(k8sv1.Volume{
 					Name: "configmap-volume",
 					VolumeSource: k8sv1.VolumeSource{
@@ -3471,7 +3524,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 
 					Expect(pod.Spec.Volumes).ToNot(BeEmpty())
-					Expect(pod.Spec.Volumes).To(HaveLen(9))
+					Expect(pod.Spec.Volumes).To(HaveLen(17))
 					Expect(pod.Spec.Volumes).To(ContainElement(k8sv1.Volume{
 						Name: "sysprep-configmap-volume",
 						VolumeSource: k8sv1.VolumeSource{
@@ -3509,7 +3562,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 
 					Expect(pod.Spec.Volumes).ToNot(BeEmpty())
-					Expect(pod.Spec.Volumes).To(HaveLen(9))
+					Expect(pod.Spec.Volumes).To(HaveLen(17))
 
 					Expect(pod.Spec.Volumes).To(ContainElement(k8sv1.Volume{
 						Name: "sysprep-configmap-volume",
@@ -3552,7 +3605,7 @@ var _ = Describe("Template", func() {
 				Expect(err).ToNot(HaveOccurred())
 
 				Expect(pod.Spec.Volumes).ToNot(BeEmpty())
-				Expect(pod.Spec.Volumes).To(HaveLen(8))
+				Expect(pod.Spec.Volumes).To(HaveLen(16))
 
 				Expect(pod.Spec.Volumes).To(ContainElement(k8sv1.Volume{
 					Name: "secret-volume",
@@ -4013,7 +4066,7 @@ var _ = Describe("Template", func() {
 				Expect(err).ToNot(HaveOccurred())
 
 				computeContainer := pod.Spec.Containers[0]
-				Expect(computeContainer.Name).To(Equal("compute"))
+				Expect(computeContainer.Name).To(Equal("d8v-compute"))
 
 				if defineEphemeralStorageLimit {
 					Expect(computeContainer.Resources.Requests).To(HaveKeyWithValue(k8sv1.ResourceEphemeralStorage, ephemeralStorageRequests))
@@ -4054,7 +4107,7 @@ var _ = Describe("Template", func() {
 				containers := pod.Spec.Containers
 				initContainers := pod.Spec.InitContainers
 
-				Expect(hasContainerWithName(initContainers, "container-disk-binary")).To(BeTrue())
+				Expect(hasContainerWithName(initContainers, "d8v-container-disk-binary")).To(BeTrue())
 				Expect(hasContainerWithName(initContainers, "kernel-boot")).To(BeTrue())
 				Expect(hasContainerWithName(containers, "kernel-boot")).To(BeTrue())
 			})
@@ -4097,7 +4150,7 @@ var _ = Describe("Template", func() {
 				volumes := pod.Spec.Volumes
 				var computeMounts []k8sv1.VolumeMount
 				for _, c := range pod.Spec.Containers {
-					if c.Name == "compute" {
+					if c.Name == "d8v-compute" {
 						computeMounts = c.VolumeMounts
 						break
 					}
@@ -4138,7 +4191,7 @@ var _ = Describe("Template", func() {
 				volumes := pod.Spec.Volumes
 				var computeMounts []k8sv1.VolumeMount
 				for _, c := range pod.Spec.Containers {
-					if c.Name == "compute" {
+					if c.Name == "d8v-compute" {
 						computeMounts = c.VolumeMounts
 						break
 					}
@@ -4177,7 +4230,7 @@ var _ = Describe("Template", func() {
 				volumes := pod.Spec.Volumes
 				var computeMounts []k8sv1.VolumeMount
 				for _, c := range pod.Spec.Containers {
-					if c.Name == "compute" {
+					if c.Name == "d8v-compute" {
 						computeMounts = c.VolumeMounts
 						break
 					}
@@ -4228,7 +4281,7 @@ var _ = Describe("Template", func() {
 				containers := pod.Spec.Containers
 				initContainers := pod.Spec.InitContainers
 				for _, container := range append(containers, initContainers...) {
-					if container.Name == "compute" {
+					if container.Name == "d8v-compute" {
 						Expect(container.Command).To(ContainElement("--image-volume"))
 						break
 					}
@@ -4541,7 +4594,7 @@ var _ = Describe("Template", func() {
 				Expect(pod).ToNot(BeNil())
 
 				for _, container := range pod.Spec.Containers {
-					if container.Name == "compute" {
+					if container.Name == "d8v-compute" {
 						Expect(container.Command).To(ContainElement("--vm-stats-collector"))
 						return
 					}
@@ -4556,7 +4609,7 @@ var _ = Describe("Template", func() {
 				Expect(pod).ToNot(BeNil())
 
 				for _, container := range pod.Spec.Containers {
-					if container.Name == "compute" {
+					if container.Name == "d8v-compute" {
 						Expect(container.Command).NotTo(ContainElement("--vm-stats-collector"))
 						return
 					}
@@ -4625,12 +4678,12 @@ var _ = Describe("Template", func() {
 		},
 			Entry("on a root virt-launcher", func() *v1.VirtualMachineInstance {
 				return api.NewMinimalVMI("fake-vmi")
-			}, "compute", []k8sv1.Capability{CAP_NET_BIND_SERVICE, CAP_SYS_NICE}, nil),
+			}, "d8v-compute", []k8sv1.Capability{CAP_NET_BIND_SERVICE, CAP_SYS_NICE}, nil),
 			Entry("on a non-root virt-launcher", func() *v1.VirtualMachineInstance {
 				vmi := api.NewMinimalVMI("fake-vmi")
 				vmi.Status.RuntimeUser = uint64(nonRootUser)
 				return vmi
-			}, "compute", []k8sv1.Capability{CAP_NET_BIND_SERVICE}, []k8sv1.Capability{"ALL"}),
+			}, "d8v-compute", []k8sv1.Capability{CAP_NET_BIND_SERVICE}, []k8sv1.Capability{"ALL"}),
 			Entry("on a sidecar container", func() *v1.VirtualMachineInstance {
 				vmi := api.NewMinimalVMI("fake-vmi")
 				vmi.Status.RuntimeUser = uint64(nonRootUser)
@@ -4690,12 +4743,13 @@ var _ = Describe("Template", func() {
 
 			vmi.Status.SelinuxContext = "test_u:test_r:test_t:s0"
 			claimMap := map[string]*k8sv1.PersistentVolumeClaim{}
-			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, ownerPod, vmi, claimMap)
+			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, nil, ownerPod, vmi, claimMap)
 			Expect(err).ToNot(HaveOccurred())
 
 			runUser := int64(util.NonRootUID)
 			Expect(*pod.Spec.Containers[0].SecurityContext).To(Equal(k8sv1.SecurityContext{
 				AllowPrivilegeEscalation: pointer.P(false),
+				ReadOnlyRootFilesystem:   pointer.P(true),
 				RunAsNonRoot:             pointer.P(true),
 				RunAsUser:                &runUser,
 				SeccompProfile: &k8sv1.SeccompProfile{
@@ -4720,7 +4774,7 @@ var _ = Describe("Template", func() {
 
 			vmi.Status.SelinuxContext = "test_u:test_r:test_t:s0"
 			claimMap := map[string]*k8sv1.PersistentVolumeClaim{}
-			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, ownerPod, vmi, claimMap)
+			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, nil, ownerPod, vmi, claimMap)
 			Expect(err).ToNot(HaveOccurred())
 
 			expectedTolerations := []k8sv1.Toleration{
@@ -4758,6 +4812,34 @@ var _ = Describe("Template", func() {
 			Expect(pod.Spec.Tolerations).To(ConsistOf(expectedTolerations))
 		})
 
+		It("should fail to render a hotplug attachment pod while the VMI SELinux context is not yet populated", func() {
+			vmi := api.NewMinimalVMI("fake-vmi")
+			ownerPod, err := svc.RenderLaunchManifest(vmi)
+			Expect(err).ToNot(HaveOccurred())
+
+			claimMap := map[string]*k8sv1.PersistentVolumeClaim{}
+			_, err = svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, nil, ownerPod, vmi, claimMap)
+			Expect(err).To(MatchError(ContainSubstring("VMI is missing SELinux context")))
+		})
+
+		It("should render a hotplug attachment pod from the migration source SELinux context when the VMI context is empty", func() {
+			vmi := api.NewMinimalVMI("fake-vmi")
+			ownerPod, err := svc.RenderLaunchManifest(vmi)
+			Expect(err).ToNot(HaveOccurred())
+
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						SelinuxContext: "test_u:test_r:test_t:s0",
+					},
+				},
+			}
+			claimMap := map[string]*k8sv1.PersistentVolumeClaim{}
+			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, nil, ownerPod, vmi, claimMap)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(pod.Spec.Containers[0].SecurityContext.SELinuxOptions.Level).To(Equal("s0"))
+		})
+
 		It("should compute the correct tolerations when rendering hotplug attachment trigger pods", func() {
 			vmi := api.NewMinimalVMI("fake-vmi")
 			vmi.Spec.Tolerations = append(vmi.Spec.Tolerations, k8sv1.Toleration{Key: "test"})
@@ -4771,6 +4853,46 @@ var _ = Describe("Template", func() {
 			Expect(pod.Spec.Tolerations).To(BeEquivalentTo(vmi.Spec.Tolerations))
 		})
 
+		It("should inherit the priority class from the owner pod when rendering hotplug attachment pods", func() {
+			vmi := api.NewMinimalVMI("fake-vmi")
+			vmi.Spec.PriorityClassName = "vm-priority"
+			ownerPod, err := svc.RenderLaunchManifest(vmi)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ownerPod.Spec.PriorityClassName).To(Equal("vm-priority"))
+
+			vmi.Status.SelinuxContext = "test_u:test_r:test_t:s0"
+			claimMap := map[string]*k8sv1.PersistentVolumeClaim{}
+			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, nil, ownerPod, vmi, claimMap)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(pod.Spec.PriorityClassName).To(Equal("vm-priority"))
+		})
+
+		It("should inherit the priority class from the owner pod when rendering hotplug attachment trigger pods", func() {
+			vmi := api.NewMinimalVMI("fake-vmi")
+			vmi.Spec.PriorityClassName = "vm-priority"
+			ownerPod, err := svc.RenderLaunchManifest(vmi)
+			Expect(err).ToNot(HaveOccurred())
+
+			vmi.Status.SelinuxContext = "test_u:test_r:test_t:s0"
+			pod, err := svc.RenderHotplugAttachmentTriggerPodTemplate(&v1.Volume{}, ownerPod, vmi, "test", true, false)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(pod.Spec.PriorityClassName).To(Equal("vm-priority"))
+		})
+
+		It("should leave the priority class empty when the owner pod has none", func() {
+			vmi := api.NewMinimalVMI("fake-vmi")
+			ownerPod, err := svc.RenderLaunchManifest(vmi)
+			Expect(err).ToNot(HaveOccurred())
+
+			vmi.Status.SelinuxContext = "test_u:test_r:test_t:s0"
+			claimMap := map[string]*k8sv1.PersistentVolumeClaim{}
+			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, nil, ownerPod, vmi, claimMap)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(pod.Spec.PriorityClassName).To(BeEmpty())
+		})
 		DescribeTable("should mount filesystem hotplug volumes based on volume phase",
 			func(phase v1.VolumePhase, isUtility bool, expectVolumeMount bool) {
 				vmi := api.NewMinimalVMI("fake-vmi")
@@ -4821,7 +4943,7 @@ var _ = Describe("Template", func() {
 					},
 				}
 
-				pod, err := svc.RenderHotplugAttachmentPodTemplate(volumes, ownerPod, vmi, claimMap)
+				pod, err := svc.RenderHotplugAttachmentPodTemplate(volumes, nil, ownerPod, vmi, claimMap)
 				Expect(err).ToNot(HaveOccurred())
 
 				prop := k8sv1.MountPropagationHostToContainer
@@ -4835,7 +4957,7 @@ var _ = Describe("Template", func() {
 				if expectVolumeMount {
 					expectedMounts = append(expectedMounts, k8sv1.VolumeMount{
 						Name:      volumeName,
-						MountPath: "/" + volumeName,
+						MountPath: "/path/" + volumeName,
 					})
 				}
 				Expect(pod.Spec.Containers[0].VolumeMounts).To(Equal(expectedMounts))
@@ -4875,7 +4997,7 @@ var _ = Describe("Template", func() {
 					},
 				},
 			})
-			pod, err := svc.RenderHotplugAttachmentPodTemplate(volumes, ownerPod, vmi, claimMap)
+			pod, err := svc.RenderHotplugAttachmentPodTemplate(volumes, nil, ownerPod, vmi, claimMap)
 			prop := k8sv1.MountPropagationHostToContainer
 			Expect(err).ToNot(HaveOccurred())
 			Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(2))
@@ -4887,7 +5009,7 @@ var _ = Describe("Template", func() {
 				},
 				{
 					Name:      volumeName,
-					MountPath: "/" + volumeName,
+					MountPath: "/path/" + volumeName,
 				},
 			}))
 		})
@@ -4922,7 +5044,7 @@ var _ = Describe("Template", func() {
 					},
 				},
 			})
-			pod, err := svc.RenderHotplugAttachmentPodTemplate(volumes, ownerPod, vmi, claimMap)
+			pod, err := svc.RenderHotplugAttachmentPodTemplate(volumes, nil, ownerPod, vmi, claimMap)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(pod.Spec.Containers[0].VolumeDevices).ToNot(BeNil())
 			Expect(pod.Spec.Containers[0].VolumeDevices).To(Equal([]k8sv1.VolumeDevice{
@@ -4945,6 +5067,7 @@ var _ = Describe("Template", func() {
 			runUser := int64(util.NonRootUID)
 			Expect(*pod.Spec.Containers[0].SecurityContext).To(Equal(k8sv1.SecurityContext{
 				AllowPrivilegeEscalation: pointer.P(false),
+				ReadOnlyRootFilesystem:   pointer.P(true),
 				RunAsNonRoot:             pointer.P(true),
 				RunAsUser:                &runUser,
 				SeccompProfile: &k8sv1.SeccompProfile{
@@ -4994,7 +5117,7 @@ var _ = Describe("Template", func() {
 				},
 			}
 			claimMap := map[string]*k8sv1.PersistentVolumeClaim{}
-			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, ownerPod, vmi, claimMap)
+			pod, err := svc.RenderHotplugAttachmentPodTemplate([]*v1.Volume{}, nil, ownerPod, vmi, claimMap)
 			Expect(err).ToNot(HaveOccurred())
 			verifyPodRequestLimits(pod)
 		})
@@ -5031,15 +5154,15 @@ var _ = Describe("Template", func() {
 
 			for _, container := range pod.Spec.InitContainers {
 				Expect(*container.SecurityContext.RunAsNonRoot).To(BeTrue())
-				Expect(*container.SecurityContext.RunAsUser).To(Equal(int64(107)))
+				Expect(*container.SecurityContext.RunAsUser).To(Equal(int64(64535)))
 			}
 
 			for _, container := range pod.Spec.Containers {
-				if container.Name == "compute" {
+				if container.Name == "d8v-compute" {
 					continue
 				}
 				Expect(*container.SecurityContext.RunAsNonRoot).To(BeTrue())
-				Expect(*container.SecurityContext.RunAsUser).To(Equal(int64(107)))
+				Expect(*container.SecurityContext.RunAsUser).To(Equal(int64(64535)))
 			}
 		})
 
@@ -5646,7 +5769,7 @@ var _ = Describe("Template", func() {
 				pod, err := svc.RenderLaunchManifest(&vmi)
 				Expect(err).ToNot(HaveOccurred())
 				cpuRequests := resource.MustParse("200m")
-				Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+				Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 				Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().Cmp(cpuRequests)).To(BeZero())
 				Expect(pod.Spec.Containers[0].Resources.Limits.Cpu().IsZero()).To(BeTrue())
 			})
@@ -5682,7 +5805,7 @@ var _ = Describe("Template", func() {
 				pod, err := svc.RenderLaunchManifest(&vmi)
 				Expect(err).ToNot(HaveOccurred())
 				cpuLimit := resource.MustParse("2")
-				Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+				Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 				Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().Cmp(cpuRequests)).To(BeZero())
 				Expect(pod.Spec.Containers[0].Resources.Limits.Cpu().Cmp(cpuLimit)).To(BeZero())
 			})
@@ -5718,7 +5841,7 @@ var _ = Describe("Template", func() {
 
 						pod, err := svc.RenderLaunchManifest(&vmi)
 						Expect(err).ToNot(HaveOccurred())
-						Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+						Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 						Expect(pod.Spec.Containers[0].Resources.Limits.Cpu().Value()).To(BeEquivalentTo(expectedCPU.Value()))
 					})
 				})
@@ -5745,7 +5868,7 @@ var _ = Describe("Template", func() {
 
 						pod, err := svc.RenderLaunchManifest(&vmi)
 						Expect(err).ToNot(HaveOccurred())
-						Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+						Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 						Expect(pod.Spec.Containers[0].Resources.Limits.Cpu().Value()).To(BeEquivalentTo(2))
 					})
 				})
@@ -5781,7 +5904,7 @@ var _ = Describe("Template", func() {
 					pod, err := svc.RenderLaunchManifest(&vmi)
 					Expect(err).ToNot(HaveOccurred())
 					cpuRequests := resource.MustParse("200m")
-					Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+					Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 					Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().Cmp(cpuRequests)).To(BeZero())
 					Expect(pod.Spec.Containers[0].Resources.Limits.Cpu().IsZero()).To(BeTrue())
 				})
@@ -5861,7 +5984,7 @@ var _ = Describe("Template", func() {
 
 					pod, err := svc.RenderLaunchManifest(&vmi)
 					Expect(err).ToNot(HaveOccurred())
-					Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+					Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 					expectedMemory := resource.NewScaledQuantity(0, resource.Kilo)
 					expectedMemory.Add(hypervisor.NewLauncherHypervisorResources(config.GetHypervisor().Name).GetMemoryOverhead(&vmi, defaultArch, config.GetConfig().AdditionalGuestMemoryOverheadRatio))
 					expectedMemory.Add(guestMemory)
@@ -5874,6 +5997,8 @@ var _ = Describe("Template", func() {
 
 				When("vmi does not have memory limits set", func() {
 					It("should automatically set limits using the default ratio", func() {
+						Skip("Memory limit is always set by EnsureMemoryLimits, auto memory limiting is redundant")
+
 						vmi := v1.VirtualMachineInstance{
 							ObjectMeta: metav1.ObjectMeta{
 								Name:      "testvmi",
@@ -5891,13 +6016,15 @@ var _ = Describe("Template", func() {
 
 						pod, err := svc.RenderLaunchManifest(&vmi)
 						Expect(err).ToNot(HaveOccurred())
-						Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+						Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 						expectedValue := int64(float64(pod.Spec.Containers[0].Resources.Requests.Memory().Value()) * DefaultMemoryLimitOverheadRatio)
 						Expect(pod.Spec.Containers[0].Resources.Limits.Memory().Value()).To(BeEquivalentTo(expectedValue))
 					})
 
 					When("there is the custom ratio label in the namespace", func() {
 						DescribeTable("should set limits", func(ratioLabelValue string, expectedUsedRatio float64) {
+							Skip("Memory limit is always set by EnsureMemoryLimits, auto memory limiting is redundant")
+
 							namespaceWithCustomMemoryRatio := k8sv1.Namespace{
 								TypeMeta: metav1.TypeMeta{
 									Kind: "Namespace",
@@ -5943,7 +6070,7 @@ var _ = Describe("Template", func() {
 
 							pod, err := svc.RenderLaunchManifest(&vmi)
 							Expect(err).ToNot(HaveOccurred())
-							Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+							Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 							expectedValue := int64(float64(pod.Spec.Containers[0].Resources.Requests.Memory().Value()) * expectedUsedRatio)
 							Expect(pod.Spec.Containers[0].Resources.Limits.Memory().Value()).To(BeEquivalentTo(expectedValue))
 						},
@@ -5955,7 +6082,7 @@ var _ = Describe("Template", func() {
 			})
 
 			Context("when the creation namespace have a resource quota without memory limits associated to it", func() {
-				It("should not set memory limits", func() {
+				It("should set memory limits to requests", func() {
 					vmi := v1.VirtualMachineInstance{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "testvmi",
@@ -5973,8 +6100,9 @@ var _ = Describe("Template", func() {
 
 					pod, err := svc.RenderLaunchManifest(&vmi)
 					Expect(err).ToNot(HaveOccurred())
-					Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
-					Expect(pod.Spec.Containers[0].Resources.Limits.Memory().Value()).To(BeZero())
+					Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
+					expectedValue := pod.Spec.Containers[0].Resources.Requests.Memory().Value()
+					Expect(pod.Spec.Containers[0].Resources.Limits.Memory().Value()).To(BeEquivalentTo(expectedValue))
 				})
 			})
 		})
@@ -6036,7 +6164,7 @@ var _ = Describe("Template", func() {
 			Expect(pod.Spec.Volumes).ToNot(ContainElement(networkInfoAnnotVolume()),
 				"pod should not have network-info annotation volume")
 
-			Expect(pod.Spec.Containers[0].Name).To(Equal("compute"))
+			Expect(pod.Spec.Containers[0].Name).To(Equal("d8v-compute"))
 			Expect(pod.Spec.Containers[0].VolumeMounts).ToNot(ContainElement(networkInfoAnnotVolumeMount()),
 				"pod should not have network-info annotation volume mount")
 		})
@@ -6055,7 +6183,7 @@ var _ = Describe("Template", func() {
 				Expect(netInfoVolumes).To(ConsistOf(networkInfoAnnotVolume()),
 					"should have single network-info annotation volume")
 
-				const computeContainerName = "compute"
+				const computeContainerName = "d8v-compute"
 				Expect(pod.Spec.Containers[0].Name).To(Equal(computeContainerName))
 				netInfoVolumeMounts := filterVolumeMountByName(pod.Spec.Containers[0].VolumeMounts, netInfoAnnotVolName)
 				Expect(netInfoVolumeMounts).To(ConsistOf(networkInfoAnnotVolumeMount()),
@@ -6405,7 +6533,7 @@ var _ = Describe("Template", func() {
 			Expect(err).ToNot(HaveOccurred())
 
 			computeContainer := pod.Spec.Containers[0]
-			Expect(computeContainer.Name).To(Equal("compute"))
+			Expect(computeContainer.Name).To(Equal("d8v-compute"))
 
 			_, reqExists := computeContainer.Resources.Requests[expectedNetworkResource]
 			Expect(reqExists).To(BeFalse())

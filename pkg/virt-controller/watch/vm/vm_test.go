@@ -26,6 +26,8 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+
 	v1 "kubevirt.io/api/core/v1"
 	instancetypeapi "kubevirt.io/api/instancetype"
 	instancetypev1beta1 "kubevirt.io/api/instancetype/v1beta1"
@@ -36,7 +38,6 @@ import (
 	instancetypeclientset "kubevirt.io/client-go/kubevirt/typed/instancetype/v1beta1"
 	"kubevirt.io/client-go/log"
 	kvtesting "kubevirt.io/client-go/testing"
-	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	"kubevirt.io/kubevirt/pkg/apimachinery/patch"
 	virtcontroller "kubevirt.io/kubevirt/pkg/controller"
@@ -5443,6 +5444,10 @@ var _ = Describe("VirtualMachine", func() {
 						MaxSockets: 4,
 					}
 					vmi.Spec.Domain.Resources = resources
+					virtcontroller.NewVirtualMachineInstanceConditionManager().UpdateCondition(vmi, &v1.VirtualMachineInstanceCondition{
+						Type:   v1.VirtualMachineInstanceIsMigratable,
+						Status: k8sv1.ConditionTrue,
+					})
 
 					vcpusDelta := int64(vm.Spec.Template.Spec.Domain.CPU.Sockets - vmi.Spec.Domain.CPU.Sockets)
 					resourcesDelta := resource.NewMilliQuantity(vcpusDelta*int64(1000*(1.0/float32(config.GetCPUAllocationRatio()))), resource.DecimalSI)
@@ -5509,6 +5514,10 @@ var _ = Describe("VirtualMachine", func() {
 						MaxSockets: 4,
 					}
 					vmi.Spec.Domain.Resources = resources
+					virtcontroller.NewVirtualMachineInstanceConditionManager().UpdateCondition(vmi, &v1.VirtualMachineInstanceCondition{
+						Type:   v1.VirtualMachineInstanceIsMigratable,
+						Status: k8sv1.ConditionTrue,
+					})
 
 					originalVMI, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
 					Expect(err).NotTo(HaveOccurred())
@@ -5553,20 +5562,16 @@ var _ = Describe("VirtualMachine", func() {
 					vmi := SetupVMIFromVM(vm)
 					vmi, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
 					Expect(err).NotTo(HaveOccurred())
-					controller.vmiIndexer.Add(vmi)
 
 					vm.Spec.Template.Spec.Domain.CPU = &v1.CPU{
 						Sockets: 3,
 					}
-					addVirtualMachine(vm)
-					vm, err = virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Create(context.Background(), vm, metav1.CreateOptions{})
-					Expect(err).NotTo(HaveOccurred())
 
-					sanityExecute(vm)
+					err = controller.handleCPUChangeRequest(vm, vmi)
+					Expect(err).ToNot(HaveOccurred())
 
-					vm, err = virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Get(context.Background(), vm.Name, metav1.GetOptions{})
-					Expect(err).NotTo(HaveOccurred())
-					Expect(vm).To(matcher.HaveConditionTrue(v1.VirtualMachineRestartRequired))
+					vmConditionController := virtcontroller.NewVirtualMachineConditionManager()
+					Expect(vmConditionController.HasCondition(vm, v1.VirtualMachineRestartRequired)).To(BeTrue())
 				})
 			})
 
@@ -5946,7 +5951,7 @@ var _ = Describe("VirtualMachine", func() {
 					Expect(cond).To(Not(BeNil()))
 					Expect(*cond).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
 						"Type":    Equal(v1.VirtualMachineRestartRequired),
-						"Message": ContainSubstring("memory updated in template spec. Memory-hotplug is only available for migratable VMs"),
+						"Message": ContainSubstring("memory updated in template spec. Memory-hotplug is only available for migratable VMs or when in-place resize is enabled"),
 						"Status":  Equal(k8sv1.ConditionTrue),
 					}))
 				})
@@ -6465,6 +6470,7 @@ var _ = Describe("VirtualMachine", func() {
 
 				By("Creating a VMI with cluster max")
 				vmi = SetupVMIFromVM(vm)
+				vmi.Status.Phase = v1.Running
 				controller.vmiIndexer.Add(vmi)
 
 				By("Bumping the VM sockets above the cluster maximum")
@@ -6515,6 +6521,8 @@ var _ = Describe("VirtualMachine", func() {
 			})
 
 			It("should appear when VM doesn't specify maxSockets and sockets go above cluster-wide maxSockets", func() {
+				testutils.UpdateFakeKubeVirtClusterConfig(kvStore, kv)
+
 				var maxSockets uint32 = 8
 
 				By("Creating a VM with CPU sockets set to the cluster maxiumum")
@@ -6524,6 +6532,7 @@ var _ = Describe("VirtualMachine", func() {
 
 				By("Creating a VMI with cluster max")
 				vmi = SetupVMIFromVM(vm)
+				watchtesting.MarkAsReady(vmi)
 				controller.vmiIndexer.Add(vmi)
 
 				By("Bumping the VM sockets above the cluster maximum")
@@ -6571,11 +6580,157 @@ var _ = Describe("VirtualMachine", func() {
 				Expect(vm.Status.Conditions).To(restartRequiredMatcher(k8sv1.ConditionTrue), "restart required")
 			})
 
+			It("should not appear when a cloud-init volume is removed from the template", func() {
+				testutils.UpdateFakeKubeVirtClusterConfig(kvStore, kv)
+
+				By("Creating a VM with a cloud-init volume")
+				vm.Spec.Template.Spec.Domain.Devices.Disks = append(vm.Spec.Template.Spec.Domain.Devices.Disks, v1.Disk{
+					Name: "cloudinit",
+				})
+				vm.Spec.Template.Spec.Volumes = append(vm.Spec.Template.Spec.Volumes, v1.Volume{
+					Name: "cloudinit",
+					VolumeSource: v1.VolumeSource{
+						CloudInitNoCloud: &v1.CloudInitNoCloudSource{
+							UserDataSecretRef: &k8sv1.LocalObjectReference{Name: "cloud-init-secret"},
+						},
+					},
+				})
+
+				vmi = SetupVMIFromVM(vm)
+				watchtesting.MarkAsReady(vmi)
+				controller.vmiIndexer.Add(vmi)
+				vmi, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Create(context.TODO(), vmi, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+
+				By("Creating a Controller Revision with the cloud-init volume")
+				controller.crIndexer.Add(createVMRevision(vm))
+
+				By("Removing the cloud-init volume and disk from the template")
+				vm.Spec.Template.Spec.Domain.Devices.Disks = vm.Spec.Template.Spec.Domain.Devices.Disks[:len(vm.Spec.Template.Spec.Domain.Devices.Disks)-1]
+				vm.Spec.Template.Spec.Volumes = vm.Spec.Template.Spec.Volumes[:len(vm.Spec.Template.Spec.Volumes)-1]
+				vm, err = virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Create(context.TODO(), vm, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				addVirtualMachine(vm)
+
+				By("Executing the controller expecting no RestartRequired condition")
+				sanityExecute(vm)
+				vm, err = virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Get(context.TODO(), vm.Name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(vm.Status.Conditions).ToNot(restartRequiredMatcher(k8sv1.ConditionTrue), "restart should not be required")
+
+				By("Expecting the cloud-init volume and disk to be hot-detached from the VMI")
+				updatedVMI, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Get(context.TODO(), vmi.Name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				for _, volume := range updatedVMI.Spec.Volumes {
+					Expect(volume.Name).ToNot(Equal("cloudinit"), "cloud-init volume should be removed from the VMI")
+				}
+				for _, disk := range updatedVMI.Spec.Domain.Devices.Disks {
+					Expect(disk.Name).ToNot(Equal("cloudinit"), "cloud-init disk should be removed from the VMI")
+				}
+			})
+
+			It("should not detach a cloud-init ConfigDrive volume from a migrating VMI", func() {
+				testutils.UpdateFakeKubeVirtClusterConfig(kvStore, kv)
+
+				By("Creating a VM with a cloud-init ConfigDrive volume")
+				vm.Spec.Template.Spec.Domain.Devices.Disks = append(vm.Spec.Template.Spec.Domain.Devices.Disks, v1.Disk{
+					Name: "cloudinit",
+				})
+				vm.Spec.Template.Spec.Volumes = append(vm.Spec.Template.Spec.Volumes, v1.Volume{
+					Name: "cloudinit",
+					VolumeSource: v1.VolumeSource{
+						CloudInitConfigDrive: &v1.CloudInitConfigDriveSource{
+							UserDataSecretRef: &k8sv1.LocalObjectReference{Name: "cloud-init-secret"},
+						},
+					},
+				})
+
+				vmi = SetupVMIFromVM(vm)
+				watchtesting.MarkAsReady(vmi)
+				// Mark the VMI as migrating: handleProvisioningVolumeDetach must skip it.
+				vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+					StartTimestamp: &[]metav1.Time{metav1.NewTime(metav1.Now().Add(-time.Minute))}[0],
+				}
+				controller.vmiIndexer.Add(vmi)
+				vmi, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Create(context.TODO(), vmi, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+
+				controller.crIndexer.Add(createVMRevision(vm))
+
+				By("Removing the cloud-init volume and disk from the template")
+				vm.Spec.Template.Spec.Domain.Devices.Disks = vm.Spec.Template.Spec.Domain.Devices.Disks[:len(vm.Spec.Template.Spec.Domain.Devices.Disks)-1]
+				vm.Spec.Template.Spec.Volumes = vm.Spec.Template.Spec.Volumes[:len(vm.Spec.Template.Spec.Volumes)-1]
+				vm, err = virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Create(context.TODO(), vm, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				addVirtualMachine(vm)
+
+				By("Executing the controller expecting the cloud-init volume to be preserved during migration")
+				sanityExecute(vm)
+				updatedVMI, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Get(context.TODO(), vmi.Name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				hasCloudInit := false
+				for _, volume := range updatedVMI.Spec.Volumes {
+					if volume.Name == "cloudinit" {
+						hasCloudInit = true
+						break
+					}
+				}
+				Expect(hasCloudInit).To(BeTrue(), "cloud-init volume must not be detached from a migrating VMI")
+			})
+
+			It("should not detach a sysprep volume from the running VMI", func() {
+				testutils.UpdateFakeKubeVirtClusterConfig(kvStore, kv)
+
+				By("Creating a VM with a sysprep volume")
+				vm.Spec.Template.Spec.Domain.Devices.Disks = append(vm.Spec.Template.Spec.Domain.Devices.Disks, v1.Disk{
+					Name: "sysprep",
+				})
+				vm.Spec.Template.Spec.Volumes = append(vm.Spec.Template.Spec.Volumes, v1.Volume{
+					Name: "sysprep",
+					VolumeSource: v1.VolumeSource{
+						Sysprep: &v1.SysprepSource{
+							Secret: &k8sv1.LocalObjectReference{Name: "sysprep-secret"},
+						},
+					},
+				})
+
+				vmi = SetupVMIFromVM(vm)
+				watchtesting.MarkAsReady(vmi)
+				controller.vmiIndexer.Add(vmi)
+				vmi, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Create(context.TODO(), vmi, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+
+				controller.crIndexer.Add(createVMRevision(vm))
+
+				By("Removing the sysprep volume and disk from the template")
+				vm.Spec.Template.Spec.Domain.Devices.Disks = vm.Spec.Template.Spec.Domain.Devices.Disks[:len(vm.Spec.Template.Spec.Domain.Devices.Disks)-1]
+				vm.Spec.Template.Spec.Volumes = vm.Spec.Template.Spec.Volumes[:len(vm.Spec.Template.Spec.Volumes)-1]
+				vm, err = virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Create(context.TODO(), vm, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				addVirtualMachine(vm)
+
+				By("Executing the controller expecting the sysprep volume to be preserved")
+				sanityExecute(vm)
+				updatedVMI, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Get(context.TODO(), vmi.Name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				hasSysprep := false
+				for _, volume := range updatedVMI.Spec.Volumes {
+					if volume.Name == "sysprep" {
+						hasSysprep = true
+						break
+					}
+				}
+				Expect(hasSysprep).To(BeTrue(), "sysprep volume must not be detached from a running VMI")
+			})
+
 			It("should appear when VM sockets count is reduced", func() {
+				testutils.UpdateFakeKubeVirtClusterConfig(kvStore, kv)
+
 				By("Creating a VM with two sockets")
 				vm.Spec.Template.Spec.Domain.CPU.Sockets = 2
 
 				vmi = SetupVMIFromVM(vm)
+				watchtesting.MarkAsReady(vmi)
 				controller.vmiIndexer.Add(vmi)
 
 				By("Creating a Controller Revision with two sockets")
@@ -6615,6 +6770,10 @@ var _ = Describe("VirtualMachine", func() {
 				By("Creating a VMI")
 				vmi = SetupVMIFromVM(vm)
 				watchtesting.MarkAsReady(vmi)
+				virtcontroller.NewVirtualMachineInstanceConditionManager().UpdateCondition(vmi, &v1.VirtualMachineInstanceCondition{
+					Type:   v1.VirtualMachineInstanceIsMigratable,
+					Status: k8sv1.ConditionTrue,
+				})
 				vmi, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
 				Expect(err).NotTo(HaveOccurred())
 				controller.vmiIndexer.Add(vmi)
@@ -6953,6 +7112,58 @@ var _ = Describe("VirtualMachine", func() {
 				By("Verifying the RestartRequired condition was removed")
 				Expect(vm).To(matcher.HaveConditionMissingOrFalse(v1.VirtualMachineRestartRequired))
 			})
+			DescribeTable("should retain a new instance when a status conflict leaves RestartRequired set", func(phase v1.VirtualMachineInstancePhase) {
+				By("Restoring the state left after creating an instance but failing to persist the cleared restart condition")
+				vm.Spec.Running = nil
+				vm.Spec.RunStrategy = pointer.P(v1.RunStrategyManual)
+				vm.Status.StateChangeRequests = []v1.VirtualMachineStateChangeRequest{{Action: v1.StartRequest}}
+				vm.Status.Conditions = append(vm.Status.Conditions, v1.VirtualMachineCondition{
+					Type:   v1.VirtualMachineRestartRequired,
+					Status: k8sv1.ConditionTrue,
+				})
+				controller.crIndexer.Add(createVMRevision(vm))
+				vmi = SetupVMIFromVM(vm)
+				vmi.Status.Phase = phase
+				vmi.UID = types.UID("new-instance")
+				Expect(controller.vmiIndexer.Add(vmi)).To(Succeed())
+				createdVMI, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Create(context.TODO(), vmi, metav1.CreateOptions{})
+				Expect(err).To(Succeed())
+
+				vm, err := virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Create(context.TODO(), vm, metav1.CreateOptions{})
+				Expect(err).To(Succeed())
+				addVirtualMachine(vm)
+
+				statusAttempts := 0
+				virtFakeClient.PrependReactor("update", "virtualmachines", func(action testing.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() != "status" {
+						return false, nil, nil
+					}
+					statusAttempts++
+					if statusAttempts == 1 {
+						return true, nil, k8serrors.NewConflict(v1.VirtualMachineGroupVersionKind.GroupVersion().WithResource("virtualmachines").GroupResource(), vm.Name, fmt.Errorf("concurrent status update"))
+					}
+					return false, nil, nil
+				})
+
+				key, err := virtcontroller.KeyFunc(vm)
+				Expect(err).To(Succeed())
+				By("Retrying a conflicting status update without deleting the new instance")
+				Expect(k8serrors.IsConflict(controller.execute(key))).To(BeTrue())
+				Expect(controller.execute(key)).To(Succeed())
+				Expect(statusAttempts).To(Equal(2))
+
+				updatedVM, err := virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Get(context.TODO(), vm.Name, metav1.GetOptions{})
+				Expect(err).To(Succeed())
+				Expect(virtcontroller.NewVirtualMachineConditionManager().HasCondition(updatedVM, v1.VirtualMachineRestartRequired)).To(BeFalse())
+				Expect(updatedVM.Status.Created).To(BeTrue())
+				retainedVMI, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Get(context.TODO(), vmi.Name, metav1.GetOptions{})
+				Expect(err).To(Succeed())
+				Expect(retainedVMI.UID).To(Equal(createdVMI.UID))
+				Expect(retainedVMI.DeletionTimestamp).To(BeNil())
+			},
+				Entry("while Pending", v1.Pending),
+				Entry("while Scheduling", v1.Scheduling),
+			)
 		})
 
 		clearExpectations := func(vm *v1.VirtualMachine) {
@@ -7282,6 +7493,57 @@ var _ = Describe("VirtualMachine", func() {
 		})
 
 		Context("decentralized migration", func() {
+			DescribeTable("restarts only VMIs that did not successfully move away", func(
+				sourceMigrationUID string, completed, failed, restart bool,
+			) {
+				vm, _ := watchtesting.DefaultVirtualMachine(true)
+				vm, err := virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Create(context.TODO(), vm, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				addVirtualMachine(vm)
+				sanityExecute(vm)
+				clearExpectations(vm)
+				vmi, err := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Get(context.TODO(), vm.Name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+					MigrationUID: "local", Completed: completed, Failed: failed,
+					SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+						VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+							MigrationUID: types.UID(sourceMigrationUID), SyncAddress: pointer.P("source:9185"),
+						},
+					},
+					TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+						VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+							SyncAddress: pointer.P("target:9185"),
+						},
+					},
+				}
+				vmi.Status.Phase = v1.Failed
+				vmi, err = virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Update(context.TODO(), vmi, metav1.UpdateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(controller.vmiIndexer.Add(vmi)).To(Succeed())
+				key, err := virtcontroller.KeyFunc(vm)
+				Expect(err).NotTo(HaveOccurred())
+				controller.Queue.Add(key)
+				sanityExecute(vm)
+				vm, err = virtFakeClient.KubevirtV1().VirtualMachines(vm.Namespace).Get(context.TODO(), vm.Name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(vm.Spec.RunStrategy).NotTo(Equal(pointer.P(v1.RunStrategyHalted)))
+				_, err = virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace).Get(context.TODO(), vmi.Name, metav1.GetOptions{})
+				if restart {
+					Expect(k8serrors.IsNotFound(err)).To(BeTrue(), "the old VMI is removed so Always can restart it")
+				} else {
+					Expect(err).NotTo(HaveOccurred(), "a source still waiting for completion must not restart")
+				}
+			},
+				Entry("source after a failed move", "local", true, true, true),
+				Entry("failed source before completion was synchronized", "local", false, true, true),
+				Entry("receiver after a successful move with retained sync state", "remote", true, false, true),
+				Entry("receiver after a failed move", "remote", true, true, true),
+				Entry("receiver before completion was synchronized", "remote", false, false, true),
+				Entry("VMI without a recorded source migration identity", "", true, false, true),
+				Entry("source waiting for completion", "local", false, false, false),
+			)
+
 			It("should stop the VM if the VMI is reporting that the migration is succeeded and the migration reports it is succeeded", func() {
 				vm, _ := watchtesting.DefaultVirtualMachine(true)
 				key, err := virtcontroller.KeyFunc(vm)

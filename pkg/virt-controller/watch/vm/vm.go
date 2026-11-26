@@ -27,9 +27,13 @@ import (
 	"maps"
 	"math"
 	"math/rand"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	jsonpatch "gopkg.in/evanphx/json-patch.v4"
 
 	"kubevirt.io/kubevirt/pkg/instancetype/revision"
 	"kubevirt.io/kubevirt/pkg/libvmi"
@@ -60,10 +64,11 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/trace"
 
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+
 	virtv1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
 	"kubevirt.io/client-go/log"
-	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	"kubevirt.io/kubevirt/pkg/apimachinery/patch"
 	"kubevirt.io/kubevirt/pkg/controller"
@@ -127,9 +132,20 @@ const (
 	volumesUpdateErrorReason           = "VolumesUpdateError"
 	tolerationsChangeErrorReason       = "TolerationsChangeError"
 	annotationsLabelsChangeErrorReason = "AnnotationsLabelsChangeError"
+	hotplugResourceClaimErrorReason    = "HotPlugResourceClaimError"
 )
 
 const defaultMaxCrashLoopBackoffDelaySeconds = 300
+
+const (
+	libvirtAnn = "versions.virtualization.deckhouse.io/libvirt-version"
+	qemuAnn    = "versions.virtualization.deckhouse.io/qemu-version"
+)
+
+var (
+	libvirtVersion = os.Getenv("LIBVIRT_VERSION")
+	qemuVersion    = os.Getenv("QEMU_VERSION")
+)
 
 func NewController(vmiInformer cache.SharedIndexInformer,
 	vmInformer cache.SharedIndexInformer,
@@ -578,6 +594,8 @@ func (c *Controller) VMICPUsPatch(vm *virtv1.VirtualMachine, vmi *virtv1.Virtual
 		patch.WithReplace("/spec/domain/cpu/sockets", vm.Spec.Template.Spec.Domain.CPU.Sockets),
 	)
 
+	c.addInplaceResizeMarker(vmi, patchSet)
+
 	vcpusDelta := hardware.GetNumberOfVCPUs(vm.Spec.Template.Spec.Domain.CPU) - hardware.GetNumberOfVCPUs(vmi.Spec.Domain.CPU)
 	resourcesDelta := resource.NewMilliQuantity(vcpusDelta*int64(1000/c.clusterConfig.GetCPUAllocationRatio()), resource.DecimalSI)
 
@@ -604,6 +622,16 @@ func (c *Controller) VMICPUsPatch(vm *virtv1.VirtualMachine, vmi *virtv1.Virtual
 		)
 
 		logMsg = fmt.Sprintf("%s, setting limits to %s", logMsg, newCpuLimit.String())
+	}
+
+	// Fraction annotation is a part of CPU settings, consider it as hotpluggable.
+	if fraction, hasFraction := vm.Spec.Template.ObjectMeta.GetAnnotations()[virtv1.CPUResourcesRequestsFraction]; hasFraction {
+		vmiFraction := vmi.GetAnnotations()[virtv1.CPUResourcesRequestsFraction]
+		pathEscaped := fmt.Sprintf("/metadata/annotations/%s", patch.EscapeJSONPointer(virtv1.CPUResourcesRequestsFraction))
+		patchSet.AddOption(
+			patch.WithTest(pathEscaped, vmiFraction),
+			patch.WithReplace(pathEscaped, fraction),
+		)
 	}
 
 	patchBytes, err := patchSet.GeneratePayload()
@@ -633,13 +661,23 @@ func (c *Controller) handleCPUChangeRequest(vm *virtv1.VirtualMachine, vmi *virt
 		return nil
 	}
 
-	if vmCopyWithInstancetype.Spec.Template.Spec.Domain.CPU.Sockets == vmi.Spec.Domain.CPU.Sockets {
+	vmSockets := vmCopyWithInstancetype.Spec.Template.Spec.Domain.CPU.Sockets
+	vmiSockets := vmi.Spec.Domain.CPU.Sockets
+	vmFraction, _ := vm.Spec.Template.ObjectMeta.GetAnnotations()[virtv1.CPUResourcesRequestsFraction]
+	vmiFraction, _ := vmi.GetAnnotations()[virtv1.CPUResourcesRequestsFraction]
+
+	if vmSockets == vmiSockets && vmFraction == vmiFraction {
 		return nil
 	}
 
 	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
 	if vmiConditions.HasConditionWithStatus(vmi, virtv1.VirtualMachineInstanceVCPUChange, k8score.ConditionTrue) {
 		return fmt.Errorf("another CPU hotplug is in progress")
+	}
+
+	if !vmi.IsMigratable() && !c.clusterConfig.InPlaceResizeEnabledOnVMI(vmi) {
+		setRestartRequired(vm, "cpu updated in template spec. CPU-hotplug is only available for migratable VMs or when in-place resize is enabled")
+		return nil
 	}
 
 	if migrations.IsMigrating(vmi) {
@@ -654,7 +692,9 @@ func (c *Controller) handleCPUChangeRequest(vm *virtv1.VirtualMachine, vmi *virt
 		return nil
 	}
 
-	if vmCopyWithInstancetype.Spec.Template.Spec.Domain.CPU.Sockets < vmi.Spec.Domain.CPU.Sockets {
+	// Allows CPU cores number reduction if "dynamic cores" strategy is enabled.
+	_, isDynamicCoresHotplug := vmCopyWithInstancetype.Spec.Template.ObjectMeta.Annotations[virtv1.VCPUTopologyDynamicCoresAnnotation]
+	if !isDynamicCoresHotplug && vmCopyWithInstancetype.Spec.Template.Spec.Domain.CPU.Sockets < vmi.Spec.Domain.CPU.Sockets {
 		setRestartRequired(vm, "Reduction of CPU socket count requires a restart")
 		return nil
 	}
@@ -846,6 +886,41 @@ func (c *Controller) handleVolumeRequests(vm *virtv1.VirtualMachine, vmi *virtv1
 	return nil
 }
 
+func (c *Controller) handleResourceClaimRequests(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) error {
+	if len(vm.Status.ResourceClaimRequests) == 0 || vmi == nil || vmi.DeletionTimestamp != nil {
+		return nil
+	}
+
+	vmiResourceClaimMap := make(map[string]struct{})
+	for _, resourceClaim := range vmi.Spec.ResourceClaims {
+		vmiResourceClaimMap[resourceClaim.Name] = struct{}{}
+	}
+
+	for _, request := range vm.Status.ResourceClaimRequests {
+		vm.Spec.Template.Spec = *controller.ApplyResourceClaimRequestOnVMISpec(&vm.Spec.Template.Spec, &request)
+
+		if request.AddResourceClaimOptions != nil {
+			if _, exists := vmiResourceClaimMap[request.AddResourceClaimOptions.Name]; exists {
+				continue
+			}
+
+			if err := c.clientset.VirtualMachineInstance(vmi.Namespace).AddResourceClaim(context.Background(), vmi.Name, request.AddResourceClaimOptions); err != nil {
+				return err
+			}
+		} else if request.RemoveResourceClaimOptions != nil {
+			if _, exists := vmiResourceClaimMap[request.RemoveResourceClaimOptions.Name]; !exists {
+				continue
+			}
+
+			if err := c.clientset.VirtualMachineInstance(vmi.Namespace).RemoveResourceClaim(context.Background(), vmi.Name, request.RemoveResourceClaimOptions); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
 func (c *Controller) handleValidationErrors(err error, vmi *virtv1.VirtualMachineInstance, vm *virtv1.VirtualMachine) error {
 	if errors.Is(err, storagetypes.ErrPVCNotFound) || errors.Is(err, storagetypes.ErrDVNotFound) {
 		msg := fmt.Sprintf("One of the destination volumes doesn't exist: %v", err)
@@ -979,6 +1054,7 @@ func (c *Controller) addStartRequest(vm *virtv1.VirtualMachine) error {
 		return err
 	}
 	vm.Status = patchedVM.Status
+
 	return nil
 }
 
@@ -1000,7 +1076,10 @@ func (c *Controller) syncRunStrategy(vm *virtv1.VirtualMachine, vmi *virtv1.Virt
 				log.Log.Object(vm).Infof("processing forced restart request for VMI with phase %s and VM runStrategy: %s", vmi.Status.Phase, runStrategy)
 			}
 			if forceRestart || vmi.IsFinal() {
-				if vmi.IsDecentralizedMigration() {
+				migrationState := vmi.Status.MigrationState
+				// Only the successful source has moved away; failed sources and receivers still restart normally.
+				if vmi.IsDecentralizedMigration() && !migrationState.Failed && migrationState.MigrationUID != "" &&
+					migrationState.MigrationUID == migrationState.SourceState.MigrationUID {
 					if vmi.IsMigrationCompleted() {
 						log.Log.Object(vm).Infof("decentralized migration completed, setting runStrategy to halted")
 						// decentralized migration completed, mark the VM as halted. In this case the VM is now in a different
@@ -1625,6 +1704,70 @@ func syncStartFailureStatus(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachin
 	}
 }
 
+func volumeMigrationFinished(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) bool {
+	if vm.Spec.UpdateVolumesStrategy == nil || *vm.Spec.UpdateVolumesStrategy != virtv1.UpdateVolumesStrategyMigration {
+		return false
+	}
+	if vm.Status.VolumeUpdateState == nil || vm.Status.VolumeUpdateState.VolumeMigrationState == nil {
+		return false
+	}
+	if vmi == nil || vmi.DeletionTimestamp != nil || !vmi.IsRunning() {
+		return false
+	}
+	if volumemig.IsVolumeMigrating(vmi) || migrations.IsMigrating(vmi) {
+		return false
+	}
+
+	vmVolumes := storagetypes.GetVolumesByName(&vm.Spec.Template.Spec)
+	vmiVolumes := storagetypes.GetVolumesByName(&vmi.Spec)
+	for _, migrated := range vm.Status.VolumeUpdateState.VolumeMigrationState.MigratedVolumes {
+		if migrated.DestinationPVCInfo == nil {
+			return false
+		}
+		vmVolume, ok := vmVolumes[migrated.VolumeName]
+		if !ok || storagetypes.PVCNameFromVirtVolume(vmVolume) != migrated.DestinationPVCInfo.ClaimName {
+			return false
+		}
+		vmiVolume, ok := vmiVolumes[migrated.VolumeName]
+		if !ok || storagetypes.PVCNameFromVirtVolume(vmiVolume) != migrated.DestinationPVCInfo.ClaimName {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (c *Controller) finalizeVolumeMigration(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) error {
+	if !volumeMigrationFinished(vm, vmi) {
+		return nil
+	}
+
+	revisionName, err := c.createVMRevision(vm)
+	if err != nil {
+		return fmt.Errorf("refresh the revision of the virtual machine: %w", err)
+	}
+
+	if vmi.Status.VirtualMachineRevisionName != revisionName {
+		payload, err := patch.New(
+			patch.WithAdd("/status/virtualMachineRevisionName", revisionName),
+		).GeneratePayload()
+		if err != nil {
+			return err
+		}
+		updatedVMI, err := c.clientset.VirtualMachineInstance(vmi.Namespace).Patch(context.Background(),
+			vmi.Name, types.JSONPatchType, payload, metav1.PatchOptions{})
+		if err != nil {
+			return fmt.Errorf("point the instance at the refreshed revision %s: %w", revisionName, err)
+		}
+		vmi.Status.VirtualMachineRevisionName = updatedVMI.Status.VirtualMachineRevisionName
+	}
+
+	log.Log.Object(vm).Infof("Volume migration finished, refreshed revision %s and dropped the update strategy", revisionName)
+	vm.Spec.UpdateVolumesStrategy = nil
+
+	return nil
+}
+
 func syncVolumeMigration(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) {
 	if vm.Status.VolumeUpdateState == nil || vm.Status.VolumeUpdateState.VolumeMigrationState == nil {
 		return
@@ -1915,6 +2058,18 @@ func SetupVMIFromVM(vm *virtv1.VirtualMachine) *virtv1.VirtualMachineInstance {
 	}
 
 	util.SetDefaultVolumeDisk(&vmi.Spec)
+
+	if vmi.Annotations == nil {
+		vmi.Annotations = make(map[string]string)
+	}
+
+	if libvirtVersion != "" {
+		vmi.Annotations[libvirtAnn] = libvirtVersion
+	}
+
+	if qemuVersion != "" {
+		vmi.Annotations[qemuAnn] = qemuVersion
+	}
 
 	return vmi
 }
@@ -2503,6 +2658,7 @@ func (c *Controller) updateStatus(vm, vmOrig *virtv1.VirtualMachine, vmi *virtv1
 	}
 
 	c.trimDoneVolumeRequests(vm)
+	c.trimDoneResourceClaimRequests(vm)
 	memorydump.UpdateRequest(vm, vmi)
 
 	if c.isTrimFirstChangeRequestNeeded(vm, vmi) {
@@ -2922,6 +3078,54 @@ func (c *Controller) trimDoneVolumeRequests(vm *virtv1.VirtualMachine) {
 	vm.Status.VolumeRequests = tmpVolRequests
 }
 
+func (c *Controller) trimDoneResourceClaimRequests(vm *virtv1.VirtualMachine) {
+	if len(vm.Status.ResourceClaimRequests) == 0 {
+		return
+	}
+
+	resourceClaimMap := make(map[string]struct{})
+	hostDeviceMap := make(map[string]struct{})
+
+	for _, resourceClaim := range vm.Spec.Template.Spec.ResourceClaims {
+		resourceClaimMap[resourceClaim.Name] = struct{}{}
+	}
+	for _, hostDevice := range vm.Spec.Template.Spec.Domain.Devices.HostDevices {
+		hostDeviceMap[hostDevice.Name] = struct{}{}
+	}
+
+	tmpResourceClaimRequests := vm.Status.ResourceClaimRequests[:0]
+	for _, request := range vm.Status.ResourceClaimRequests {
+
+		var added bool
+		var resourceClaimName string
+
+		removeRequest := false
+
+		if request.AddResourceClaimOptions != nil {
+			resourceClaimName = request.AddResourceClaimOptions.Name
+			added = true
+		} else if request.RemoveResourceClaimOptions != nil {
+			resourceClaimName = request.RemoveResourceClaimOptions.Name
+			added = false
+		}
+
+		_, resourceClaimExists := resourceClaimMap[resourceClaimName]
+		_, hostDeviceExists := hostDeviceMap[resourceClaimName]
+
+		if added && resourceClaimExists && hostDeviceExists {
+			removeRequest = true
+		} else if !added && !resourceClaimExists && !hostDeviceExists {
+			removeRequest = true
+		}
+
+		if !removeRequest {
+			tmpResourceClaimRequests = append(tmpResourceClaimRequests, request)
+		}
+	}
+
+	vm.Status.ResourceClaimRequests = tmpResourceClaimRequests
+}
+
 func validLiveUpdateVolumes(oldVMSpec *virtv1.VirtualMachineSpec, vm *virtv1.VirtualMachine) bool {
 	oldVols := storagetypes.GetVolumesByName(&oldVMSpec.Template.Spec)
 	// Evaluate if any volume has changed or has been added
@@ -2947,14 +3151,66 @@ func validLiveUpdateVolumes(oldVMSpec *virtv1.VirtualMachineSpec, vm *virtv1.Vir
 			delete(oldVols, v.Name)
 		}
 	}
-	// Evaluate if any volumes were removed and they were hotplugged volumes
+	// Evaluate if any volumes were removed and they were hotplugged or cloud-init volumes
 	for _, v := range oldVols {
-		if !storagetypes.IsHotplugVolume(v) {
+		if !storagetypes.IsHotplugVolume(v) && !isCloudInitVolume(v) {
 			return false
 		}
 	}
 
 	return true
+}
+
+func isCloudInitVolume(v *virtv1.Volume) bool {
+	return v.CloudInitNoCloud != nil || v.CloudInitConfigDrive != nil
+}
+
+func (c *Controller) handleProvisioningVolumeDetach(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) error {
+	if vmi == nil || vmi.DeletionTimestamp != nil || !vmi.IsRunning() || migrations.IsMigrating(vmi) {
+		return nil
+	}
+
+	vmVolumes := storagetypes.GetVolumesByName(&vm.Spec.Template.Spec)
+	detached := make(map[string]struct{})
+	var detachedNames []string
+	for _, volume := range vmi.Spec.Volumes {
+		if _, inVM := vmVolumes[volume.Name]; !inVM && isCloudInitVolume(&volume) {
+			detached[volume.Name] = struct{}{}
+			detachedNames = append(detachedNames, volume.Name)
+		}
+	}
+	if len(detached) == 0 {
+		return nil
+	}
+
+	newVolumes := make([]virtv1.Volume, 0, len(vmi.Spec.Volumes)-len(detached))
+	for _, volume := range vmi.Spec.Volumes {
+		if _, ok := detached[volume.Name]; !ok {
+			newVolumes = append(newVolumes, volume)
+		}
+	}
+	newDisks := make([]virtv1.Disk, 0, len(vmi.Spec.Domain.Devices.Disks))
+	for _, disk := range vmi.Spec.Domain.Devices.Disks {
+		if _, ok := detached[disk.Name]; !ok {
+			newDisks = append(newDisks, disk)
+		}
+	}
+
+	patchSet := patch.New(
+		patch.WithTest("/spec/volumes", vmi.Spec.Volumes),
+		patch.WithTest("/spec/domain/devices/disks", vmi.Spec.Domain.Devices.Disks),
+		patch.WithReplace("/spec/volumes", newVolumes),
+		patch.WithReplace("/spec/domain/devices/disks", newDisks),
+	)
+	patchBytes, err := patchSet.GeneratePayload()
+	if err != nil {
+		return err
+	}
+	if _, err := c.clientset.VirtualMachineInstance(vmi.Namespace).Patch(context.Background(), vmi.Name, types.JSONPatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		return err
+	}
+	log.Log.Object(vm).Infof("Detaching provisioning volumes from VMI: %v", detachedNames)
+	return nil
 }
 
 func validLiveUpdateDisks(oldVMSpec *virtv1.VirtualMachineSpec, vm *virtv1.VirtualMachine) bool {
@@ -2981,16 +3237,82 @@ func validLiveUpdateDisks(oldVMSpec *virtv1.VirtualMachineSpec, vm *virtv1.Virtu
 			delete(oldDisks, newDisk.Name)
 		}
 	}
-	// Evaluate if any disks were removed and they were hotplugged volumes
+	// Evaluate if any disks were removed and they were hotplugged or cloud-init volumes
 	for _, oldDisk := range oldDisks {
 		v, ok := oldVols[oldDisk.Name]
-		if ok && !storagetypes.IsHotplugVolume(v) {
+		cloudInit := ok && isCloudInitVolume(v)
+		if ok && !storagetypes.IsHotplugVolume(v) && !cloudInit {
 			return false
 		}
 
-		// if a CDRom disk was removed from VM spec, a restart is required
+		// if a CDRom disk was removed from VM spec, a restart is required;
+		// cloud-init CD-ROMs are detached from the running VMI instead
 		_, newDiskExists := newDisks[oldDisk.Name]
-		if oldDisk.CDRom != nil && !newDiskExists {
+		if oldDisk.CDRom != nil && !newDiskExists && !cloudInit {
+			return false
+		}
+	}
+
+	return true
+}
+
+func validLiveUpdateResourceClaims(oldVMSpec *virtv1.VirtualMachineSpec, vm *virtv1.VirtualMachine) bool {
+	oldResourceClaims := controller.GetResourceClaimsByName(&oldVMSpec.Template.Spec)
+
+	for _, newResourceClaim := range vm.Spec.Template.Spec.ResourceClaims {
+		oldResourceClaim, okOldResourceClaim := oldResourceClaims[newResourceClaim.Name]
+
+		switch {
+		case newResourceClaim.Hotpluggable:
+			delete(oldResourceClaims, newResourceClaim.Name)
+		case !okOldResourceClaim:
+			// it is a new ResourceClaim, cannot be added if it is not hotpluggable
+			return false
+		case !equality.Semantic.DeepEqual(*oldResourceClaim, newResourceClaim):
+			// ResourceClaim cannot be changed
+			return false
+		default:
+			delete(oldResourceClaims, newResourceClaim.Name)
+		}
+	}
+
+	for _, oldResourceClaim := range oldResourceClaims {
+		if !oldResourceClaim.Hotpluggable {
+			// not hotpluggable resource claim cannot be removed from the VMI
+			return false
+		}
+	}
+
+	return true
+}
+
+func validLiveUpdateHostDevices(oldVMSpec *virtv1.VirtualMachineSpec, vm *virtv1.VirtualMachine) bool {
+	oldHostDevices := controller.GetHostDevicesByName(&oldVMSpec.Template.Spec)
+	oldResourceClaims := controller.GetResourceClaimsByName(&oldVMSpec.Template.Spec)
+	newResourceClaims := controller.GetResourceClaimsByName(&vm.Spec.Template.Spec)
+
+	for _, newHostDevice := range vm.Spec.Template.Spec.Domain.Devices.HostDevices {
+		newResourceClaim, okNewResourceClaim := newResourceClaims[newHostDevice.Name]
+		oldHostDevice, okOldHostDevice := oldHostDevices[newHostDevice.Name]
+
+		switch {
+		case okNewResourceClaim && newResourceClaim.Hotpluggable:
+			delete(oldHostDevices, newHostDevice.Name)
+		case !okOldHostDevice:
+			// it is a new HostDevice, cannot be added if it is not hotpluggable
+			return false
+		case !equality.Semantic.DeepEqual(*oldHostDevice, newHostDevice):
+			// HostDevice cannot be changed
+			return false
+		default:
+			delete(oldHostDevices, newHostDevice.Name)
+		}
+	}
+
+	for _, oldHostDevice := range oldHostDevices {
+		oldResourceClaim, ok := oldResourceClaims[oldHostDevice.Name]
+		if ok && !oldResourceClaim.Hotpluggable {
+			// not hotpluggable host devices cannot be removed from the VMI
 			return false
 		}
 	}
@@ -3034,6 +3356,12 @@ func (c *Controller) syncRestartRequired(lastSeenVMSpec *virtv1.VirtualMachineSp
 	if validLiveUpdateDisks(&lastSeenVM.Spec, currentVM) {
 		lastSeenVM.Spec.Template.Spec.Domain.Devices.Disks = currentVM.Spec.Template.Spec.Domain.Devices.Disks
 	}
+	if validLiveUpdateResourceClaims(&lastSeenVM.Spec, currentVM) {
+		lastSeenVM.Spec.Template.Spec.ResourceClaims = currentVM.Spec.Template.Spec.ResourceClaims
+	}
+	if validLiveUpdateHostDevices(&lastSeenVM.Spec, currentVM) {
+		lastSeenVM.Spec.Template.Spec.Domain.Devices.HostDevices = currentVM.Spec.Template.Spec.Domain.Devices.HostDevices
+	}
 
 	// Ignore all the live-updatable fields by copying them over. (If the feature gate is disabled, nothing is live-updatable)
 	// Note: this list needs to stay up-to-date with everything that can be live-updated
@@ -3055,7 +3383,20 @@ func (c *Controller) syncRestartRequired(lastSeenVMSpec *virtv1.VirtualMachineSp
 		lastSeenVM.Spec.Template.Spec.Tolerations = currentVM.Spec.Template.Spec.Tolerations
 	}
 
-	if !netvmliveupdate.IsRestartRequired(currentVM, vmi) {
+	// NOTE: DVP connects bridge interfaces through the "bpfbridge" network binding plugin and assigns an
+	// ACPI index to every interface. Virtual machines started before those changes keep .Bridge set and no
+	// ACPI index in their VMI and last-seen specs, so the first update of such a virtual machine would be
+	// reported as a non-live-updatable interface change and the virtual machine would be restarted only to
+	// end up with an equivalent interface. Treat the old and the new form as equal.
+	desiredIfaces := currentVM.Spec.Template.Spec.Domain.Devices.Interfaces
+	alignLegacyIfaceFields(lastSeenVM.Spec.Template.Spec.Domain.Devices.Interfaces, desiredIfaces)
+	vmiToCompare := vmi
+	if vmi != nil {
+		vmiToCompare = vmi.DeepCopy()
+		alignLegacyIfaceFields(vmiToCompare.Spec.Domain.Devices.Interfaces, desiredIfaces)
+	}
+
+	if !netvmliveupdate.IsRestartRequired(currentVM, vmiToCompare) {
 		lastSeenVM.Spec.Template.Spec.Domain.Devices.Interfaces = currentVM.Spec.Template.Spec.Domain.Devices.Interfaces
 		lastSeenVM.Spec.Template.Spec.Networks = currentVM.Spec.Template.Spec.Networks
 	}
@@ -3069,9 +3410,51 @@ func (c *Controller) syncRestartRequired(lastSeenVMSpec *virtv1.VirtualMachineSp
 		}
 		lastSeenVM.Spec.Template.Spec.Domain.Firmware.UUID = currentVM.Spec.Template.Spec.Domain.Firmware.UUID
 	}
+	// NOTE: the pod interface autoattach reaches no further than the pod rendering and the
+	// VMI mutator, both of them long done by the time a machine runs, and with the tun and
+	// vhost-net devices claimed for an interfaceless VMI too it no longer even changes the
+	// pod. DVP writes it out for a machine that is not on the pod network, so honouring the
+	// difference would restart every such machine once, on upgrade, for nothing.
+	lastSeenVM.Spec.Template.Spec.Domain.Devices.AutoattachPodInterface = currentVM.Spec.Template.Spec.Domain.Devices.AutoattachPodInterface
+
+	// NOTE: In the new version of KubeVirt, virt-controller sets .Spec.Template.Spec.Domain.Firmware.UUID for all
+	// existing virtual machines, which could previously be absent.
+	// This leads to the need for a restart because the old and new KVVM specs do not match.
+	// The fix allows avoiding a restart of virtual machines when upgrading kubvirt from version 1.3.1 to 1.6.2.
+	if lastSeenVM.Spec.Template.Spec.Domain.Firmware != nil && lastSeenVM.Spec.Template.Spec.Domain.Firmware.UUID == "" &&
+		currentVM.Spec.Template.Spec.Domain.Firmware != nil && currentVM.Spec.Template.Spec.Domain.Firmware.UUID != "" {
+		lastSeenVM.Spec.Template.Spec.Domain.Firmware.UUID = currentVM.Spec.Template.Spec.Domain.Firmware.UUID
+	}
+
+	// NOTE: DVP renamed the generic CPU model used by the Discovery type of VMClass from "kvm64" to
+	// "qemu64". Virtual machines started before that switch keep "kvm64" in their last-seen spec, so the
+	// first update of such a virtual machine would be reported as a non-live-updatable CPU change and the
+	// virtual machine would be restarted only to end up with an equivalent CPU model. Treat both names as
+	// equal.
+	if lastSeenVM.Spec.Template.Spec.Domain.CPU != nil && currentVM.Spec.Template.Spec.Domain.CPU != nil &&
+		lastSeenVM.Spec.Template.Spec.Domain.CPU.Model == legacyGenericCPUModel &&
+		currentVM.Spec.Template.Spec.Domain.CPU.Model == genericCPUModel {
+		lastSeenVM.Spec.Template.Spec.Domain.CPU.Model = currentVM.Spec.Template.Spec.Domain.CPU.Model
+	}
+
+	// NOTE: DVP started to add the svm CPU feature to virtual machines of the Discovery type of VMClass.
+	// Virtual machines started before that change do not have the feature in their last-seen spec, so the
+	// first update of such a virtual machine would be reported as a non-live-updatable CPU change and the
+	// virtual machine would be restarted only to end up with an equivalent CPU. Where the svm feature is
+	// the only difference, take the CPU features as they are now.
+	if lastSeenVM.Spec.Template.Spec.Domain.CPU != nil && currentVM.Spec.Template.Spec.Domain.CPU != nil {
+		lastSeenVM.Spec.Template.Spec.Domain.CPU.Features = alignSVMCPUFeature(
+			lastSeenVM.Spec.Template.Spec.Domain.CPU.Features,
+			currentVM.Spec.Template.Spec.Domain.CPU.Features,
+		)
+	}
 
 	if !equality.Semantic.DeepEqual(lastSeenVM.Spec.Template.Spec, currentVM.Spec.Template.Spec) {
-		setRestartRequired(vm, "a non-live-updatable field was changed in the template spec")
+		message := "a non-live-updatable field was changed in the template spec"
+		if diff := templateSpecDiff(&lastSeenVM.Spec.Template.Spec, &currentVM.Spec.Template.Spec); diff != "" {
+			message = fmt.Sprintf("%s: %s", message, diff)
+		}
+		setRestartRequired(vm, message)
 		return true
 	}
 
@@ -3084,6 +3467,103 @@ func (c *Controller) syncRestartRequired(lastSeenVMSpec *virtv1.VirtualMachineSp
 	}
 
 	return false
+}
+
+// templateSpecDiffMaxLen bounds the diff embedded into the RestartRequired condition message, so that
+// a change touching a large part of the template spec cannot bloat the VirtualMachine object.
+const templateSpecDiffMaxLen = 1024
+
+// templateSpecDiff describes the change between the last seen and the current template spec as a JSON
+// merge patch: every key present in the result was changed to the shown value, and a null value means
+// the field was removed. It returns an empty string if the diff cannot be computed, so that callers can
+// fall back to a message without it.
+func templateSpecDiff(lastSeen, current *virtv1.VirtualMachineInstanceSpec) string {
+	lastSeenJSON, err := json.Marshal(lastSeen)
+	if err != nil {
+		return ""
+	}
+	currentJSON, err := json.Marshal(current)
+	if err != nil {
+		return ""
+	}
+
+	patch, err := jsonpatch.CreateMergePatch(lastSeenJSON, currentJSON)
+	if err != nil {
+		return ""
+	}
+
+	// An empty patch means the specs only differ in a way that is invisible in JSON, e.g. a nil slice
+	// versus an empty one. There is nothing useful to report in that case.
+	diff := string(patch)
+	if diff == "{}" {
+		return ""
+	}
+
+	if len(diff) > templateSpecDiffMaxLen {
+		// The cut can land in the middle of a multi-byte character, drop the leftover bytes.
+		diff = strings.ToValidUTF8(diff[:templateSpecDiffMaxLen], "") + "... (truncated)"
+	}
+
+	return diff
+}
+
+// bpfBridgeBindingName is the network binding plugin DVP connects bridge interfaces through.
+const bpfBridgeBindingName = "bpfbridge"
+
+// genericCPUModel and legacyGenericCPUModel are the current and the former names of the generic CPU model
+// DVP uses for the Discovery type of VMClass.
+const (
+	genericCPUModel       = "qemu64"
+	legacyGenericCPUModel = "kvm64"
+)
+
+// svmCPUFeature is the CPU feature DVP adds to virtual machines of the Discovery type of VMClass.
+const svmCPUFeature = "svm"
+
+// alignSVMCPUFeature returns desiredFeatures when the svm CPU feature is the only thing that tells the
+// two sets apart, and features as they are otherwise. Whether the feature is listed does not change the
+// CPU of a virtual machine that is already running, so on its own it must not be seen as a
+// non-live-updatable change, while any other difference still is one.
+func alignSVMCPUFeature(features, desiredFeatures []virtv1.CPUFeature) []virtv1.CPUFeature {
+	if equality.Semantic.DeepEqual(withoutSVMCPUFeature(features), withoutSVMCPUFeature(desiredFeatures)) {
+		return desiredFeatures
+	}
+
+	return features
+}
+
+func withoutSVMCPUFeature(features []virtv1.CPUFeature) []virtv1.CPUFeature {
+	return slices.DeleteFunc(slices.Clone(features), func(feature virtv1.CPUFeature) bool {
+		return feature.Name == svmCPUFeature
+	})
+}
+
+// alignLegacyIfaceFields rewrites the fields of ifaces that DVP started to render differently, but only
+// where the value in desiredIfaces describes the very same interface configuration. Such a transition is
+// nominal for an already running virtual machine, so it must not be seen as an interface change that
+// requires a restart.
+func alignLegacyIfaceFields(ifaces, desiredIfaces []virtv1.Interface) {
+	desiredIfacesByName := netvmispec.IndexInterfaceSpecByName(desiredIfaces)
+
+	for i := range ifaces {
+		desiredIface, exists := desiredIfacesByName[ifaces[i].Name]
+		if !exists {
+			continue
+		}
+
+		// The bridge binding method and the bpfbridge binding plugin describe the same bridge connection.
+		if ifaces[i].Bridge != nil && desiredIface.Binding != nil && desiredIface.Binding.Name == bpfBridgeBindingName {
+			ifaces[i].Bridge = nil
+			ifaces[i].Binding = &virtv1.PluginBinding{Name: bpfBridgeBindingName}
+		}
+
+		// DVP assigns an ACPI index to every interface, which it did not do before. The index of an
+		// interface that is already attached to a running virtual machine cannot change, so only adopt
+		// the desired index where none was set at all.
+		if ifaces[i].ACPIIndex == 0 && desiredIface.ACPIIndex != 0 {
+			ifaces[i].ACPIIndex = desiredIface.ACPIIndex
+		}
+	}
 }
 
 // These "dynamic" annotations/labels are VMI annotations/labels which may diverge from the VM over time that we want to keep in sync.
@@ -3360,6 +3840,10 @@ func (c *Controller) sync(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineI
 		return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling declarative hotplug volumes: %v", err), hotplugVolumeErrorReason), nil
 	}
 
+	if err := c.handleResourceClaimRequests(vmCopy, vmi); err != nil {
+		return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling resource claim requests: %v", err), hotplugResourceClaimErrorReason), nil
+	}
+
 	if err := memorydump.HandleRequest(c.clientset, vmCopy, vmi, c.pvcStore); err != nil {
 		return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling memory dump request: %v", err), memorydump.ErrorReason), nil
 	}
@@ -3376,10 +3860,6 @@ func (c *Controller) sync(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineI
 			return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling CPU change request: %v", err), hotplugCPUErrorReason), nil
 		}
 
-		if err := c.handleAffinityChangeRequest(vmCopy, vmi); err != nil {
-			return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling node affinity change request: %v", err), affinityChangeErrorReason), nil
-		}
-
 		if err := c.handleTolerationsChangeRequest(vmCopy, vmi); err != nil {
 			return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling tolerations change request: %v", err), tolerationsChangeErrorReason), nil
 		}
@@ -3387,15 +3867,63 @@ func (c *Controller) sync(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineI
 		if err := c.handleMemoryHotplugRequest(vmCopy, vmi); err != nil {
 			return vm, vmi, common.NewSyncError(fmt.Errorf("error encountered while handling memory hotplug requests: %v", err), hotplugMemoryErrorReason), nil
 		}
+	}
+
+	// Volume migration must proceed independently of a pending restart. Migrating
+	// volumes (e.g. evacuating local storage off a drained node) is orthogonal to
+	// the non-live-updatable changes that wait for a restart, so it must not be
+	// gated behind the RestartRequired condition. Node affinity is handled here too:
+	// migrating a local volume to another node requires the target affinity to be
+	// applied to the VMI, otherwise the migration target pod is pinned to the source
+	// node and cannot be scheduled. Affinity is applied before the volume update so
+	// it is in place before the migration starts. A replacement volume update still
+	// only sets RestartRequired and is a no-op once that condition is present.
+	if c.clusterConfig.IsVMRolloutStrategyLiveUpdate() {
+		if err := c.handleAffinityChangeRequest(vmCopy, vmi); err != nil {
+			return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling node affinity change request: %v", err), affinityChangeErrorReason), nil
+		}
 
 		if isWaitAsReceiverRunStrategy(vm) {
 			if err := c.handleWaitAsReceiverVolumeInfo(vmCopy, vmi); err != nil {
 				return vm, vmi, common.NewSyncError(fmt.Errorf("error encountered while handling wait as receiver volume migration requests: %v", err), volumesUpdateErrorReason), nil
 			}
 		} else {
+			if err := c.handleProvisioningVolumeDetach(vmCopy, vmi); err != nil {
+				return vm, vmi, common.NewSyncError(fmt.Errorf("error encountered while detaching provisioning volumes: %v", err), volumesUpdateErrorReason), nil
+			}
+
 			if err := c.handleVolumeUpdateRequest(vmCopy, vmi); err != nil {
 				return vm, vmi, common.NewSyncError(fmt.Errorf("error encountered while handling volumes update requests: %v", err), volumesUpdateErrorReason), nil
 			}
+		}
+
+		if err := c.finalizeVolumeMigration(vmCopy, vmi); err != nil {
+			return vm, vmi, common.NewSyncError(fmt.Errorf("error encountered while finalizing a volume migration: %v", err), volumesUpdateErrorReason), nil
+		}
+	}
+
+	if cond := conditionManager.GetCondition(vmCopy, virtv1.VirtualMachineRestartRequired); cond != nil && cond.Status == k8score.ConditionTrue && vmi != nil {
+		switch vmi.Status.Phase {
+		case virtv1.VmPhaseUnset, virtv1.Pending, virtv1.Scheduling:
+			startExist := false
+			for _, stateChange := range vmCopy.Status.StateChangeRequests {
+				switch stateChange.Action {
+				case virtv1.StartRequest:
+					startExist = true
+				case virtv1.StopRequest:
+					startExist = false
+				}
+			}
+			if !startExist {
+				if err = c.addStartRequest(vmCopy); err != nil {
+					return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered when trying to add start request: %v", err), failedUpdateErrorReason), nil
+				}
+			}
+			updatedVM, err := c.stopVMI(vmCopy, vmi)
+			if err != nil {
+				return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered when trying to stop vmi: %v", err), failedUpdateErrorReason), nil
+			}
+			vmCopy = updatedVM
 		}
 	}
 
@@ -3494,8 +4022,8 @@ func (c *Controller) handleMemoryHotplugRequest(vm *virtv1.VirtualMachine, vmi *
 		return nil
 	}
 
-	if !vmi.IsMigratable() {
-		setRestartRequired(vm, "memory updated in template spec. Memory-hotplug is only available for migratable VMs")
+	if !vmi.IsMigratable() && !c.clusterConfig.InPlaceResizeEnabledOnVMI(vmi) {
+		setRestartRequired(vm, "memory updated in template spec. Memory-hotplug is only available for migratable VMs or when in-place resize is enabled")
 		return nil
 	}
 
@@ -3572,6 +4100,8 @@ func (c *Controller) handleMemoryHotplugRequest(vm *virtv1.VirtualMachine, vmi *
 
 		logMsg = fmt.Sprintf("%s, setting limits to %s", logMsg, newMemoryLimit.String())
 	}
+
+	c.addInplaceResizeMarker(vmi, patchSet)
 
 	patchBytes, err := patchSet.GeneratePayload()
 	if err != nil {
@@ -3659,5 +4189,13 @@ func (c *Controller) handleNamespaceUpdate(oldObj, newObj interface{}) {
 	}
 	for _, vmKey := range vmKeys {
 		c.Queue.Add(vmKey)
+	}
+}
+
+func (c *Controller) addInplaceResizeMarker(vmi *virtv1.VirtualMachineInstance, patchSet *patch.PatchSet) {
+	if c.clusterConfig.InPlaceResizeEnabledOnVMI(vmi) {
+		if _, exists := vmi.Annotations[virtv1.VirtualMachineInstanceInPlaceResizeInProgressAnn]; !exists {
+			patchSet.AddOption(patch.WithAdd(fmt.Sprintf("/metadata/annotations/%s", patch.EscapeJSONPointer(virtv1.VirtualMachineInstanceInPlaceResizeInProgressAnn)), "true"))
+		}
 	}
 }

@@ -49,11 +49,13 @@ import (
 	"kubevirt.io/kubevirt/pkg/apimachinery/patch"
 	"kubevirt.io/kubevirt/pkg/pointer"
 	"kubevirt.io/kubevirt/pkg/tpm"
-	"kubevirt.io/kubevirt/pkg/util"
 
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 
 	backupv1 "kubevirt.io/api/backup/v1alpha1"
+
+	"kubevirt.io/kubevirt/pkg/util/migrations"
+
 	virtv1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/api/migrations/v1alpha1"
 	"kubevirt.io/client-go/kubecli"
@@ -109,7 +111,8 @@ var migrationBackoffError = errors.New(controller.MigrationBackoffReason)
 type templateService interface {
 	RenderMigrationManifest(vmi *virtv1.VirtualMachineInstance, migration *virtv1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod) (*k8sv1.Pod, error)
 	RenderLaunchManifest(vmi *virtv1.VirtualMachineInstance) (*k8sv1.Pod, error)
-	RenderHotplugAttachmentPodTemplate(volumes []*virtv1.Volume, ownerPod *k8sv1.Pod, vmi *virtv1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error)
+	RenderHotplugAttachmentPodTemplate(volumes []*virtv1.Volume, resourceClaims []*virtv1.VirtualMachineInstanceResourceClaim, ownerPod *k8sv1.Pod, vmi *virtv1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error)
+	RenderMigrationHotplugAttachmentPodTemplate(volumes []*virtv1.Volume, resourceClaims []*virtv1.VirtualMachineInstanceResourceClaim, ownerPod *k8sv1.Pod, vmi *virtv1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error)
 	GetLauncherImage() string
 }
 
@@ -135,6 +138,7 @@ type Controller struct {
 	podExpectations                   *controller.UIDTrackingControllerExpectations
 	pvcExpectations                   *controller.UIDTrackingControllerExpectations
 	migrationStartLock                *sync.Mutex
+	pendingPermits                    *pendingPermits
 	clusterConfig                     *virtconfig.ClusterConfig
 	hasSynced                         func() bool
 	virtControllerVMIMWorkQueueTracer *traceUtils.Tracer
@@ -144,6 +148,8 @@ type Controller struct {
 	// the map keys are migration keys
 	handOffLock sync.Mutex
 	handOffMap  map[string]struct{}
+
+	nam *migrations.NetworkAccessibilityManager
 
 	unschedulablePendingTimeoutSeconds int64
 	catchAllPendingTimeoutSeconds      int64
@@ -187,9 +193,12 @@ func NewController(templateService templateService,
 		podExpectations:         controller.NewUIDTrackingControllerExpectations(controller.NewControllerExpectations()),
 		pvcExpectations:         controller.NewUIDTrackingControllerExpectations(controller.NewControllerExpectations()),
 		migrationStartLock:      &sync.Mutex{},
+		pendingPermits:          newPendingPermits(),
 		clusterConfig:           clusterConfig,
 		handOffMap:              make(map[string]struct{}),
 		netAnnotationsGenerator: netAnnotationsGenerator,
+
+		nam: migrations.NewNetworkAccessibilityManager(clientset),
 
 		unschedulablePendingTimeoutSeconds: defaultUnschedulablePendingTimeoutSeconds,
 		catchAllPendingTimeoutSeconds:      defaultCatchAllPendingTimeoutSeconds,
@@ -346,6 +355,13 @@ func (c *Controller) patchVMI(origVMI, newVMI *virtv1.VirtualMachineInstance) er
 		}
 	}
 
+	if !equality.Semantic.DeepEqual(origVMI.Status.Conditions, newVMI.Status.Conditions) {
+		patchSet.AddOption(
+			patch.WithTest("/status/conditions", origVMI.Status.Conditions),
+			patch.WithReplace("/status/conditions", newVMI.Status.Conditions),
+		)
+	}
+
 	if !equality.Semantic.DeepEqual(origVMI.Labels, newVMI.Labels) {
 		patchSet.AddOption(
 			patch.WithTest("/metadata/labels", origVMI.Labels),
@@ -381,17 +397,19 @@ func (c *Controller) execute(key string) error {
 		c.removeHandOffKey(key)
 		return nil
 	}
+	// Informer owned object, do not mutate
 	migration := obj.(*virtv1.VirtualMachineInstanceMigration)
+
+	migrationCopy := migration.DeepCopy()
 	logger := log.Log.Object(migration)
 
 	// this must be first step in execution. Writing the object
 	// when api version changes ensures our api stored version is updated.
 	if !controller.ObservedLatestApiVersionAnnotation(migration) {
-		migration := migration.DeepCopy()
-		controller.SetLatestApiVersionAnnotation(migration)
+		controller.SetLatestApiVersionAnnotation(migrationCopy)
 		// Ensure the migration contains our selector label
-		ensureSelectorLabelPresent(migration)
-		_, err = c.clientset.VirtualMachineInstanceMigration(migration.Namespace).Update(context.Background(), migration, metav1.UpdateOptions{})
+		ensureSelectorLabelPresent(migrationCopy)
+		_, err = c.clientset.VirtualMachineInstanceMigration(migrationCopy.Namespace).Update(context.Background(), migrationCopy, metav1.UpdateOptions{})
 		return err
 	}
 
@@ -405,8 +423,11 @@ func (c *Controller) execute(key string) error {
 			logger.V(3).Infof("Deleting migration for deleted vmi %s/%s", migration.Namespace, migration.Spec.VMIName)
 			return c.clientset.VirtualMachineInstanceMigration(migration.Namespace).Delete(context.Background(), migration.Name, v1.DeleteOptions{})
 		}
-		// nothing to process for a migration that has no VMI
-		return nil
+		// The migration is being deleted and its VMI is already gone. Run the status
+		// update so the migration is failed and the finalizer is removed; returning
+		// without it leaves the object in Terminating forever, which wedges namespace
+		// deletion and the owning resources.
+		return c.updateStatus(migration, migrationCopy, nil, nil, nil)
 	}
 
 	vmi = vmiObj.(*virtv1.VirtualMachineInstance)
@@ -422,10 +443,10 @@ func (c *Controller) execute(key string) error {
 	var syncErr error
 
 	if needsSync {
-		syncErr = c.sync(key, migration, vmi, targetPods)
+		syncErr = c.sync(key, migrationCopy, vmi, targetPods)
 	}
 
-	err = c.updateStatus(migration, vmi, targetPods, syncErr)
+	err = c.updateStatus(migration, migrationCopy, vmi, targetPods, syncErr)
 	if err != nil {
 		return err
 	}
@@ -435,6 +456,9 @@ func (c *Controller) execute(key string) error {
 	}
 
 	if migration.IsFinal() {
+		if err = c.clearMigratedVolumesOfFailedSource(migration, vmi); err != nil {
+			return err
+		}
 		err = c.garbageCollectFinalizedMigrations(vmi)
 		if err != nil {
 			return err
@@ -525,11 +549,51 @@ func (c *Controller) interruptMigration(migration *virtv1.VirtualMachineInstance
 	return backendstorage.RecoverFromBrokenMigration(c.clientset, migration, c.pvcStore, vmi, c.templateService.GetLauncherImage())
 }
 
-func (c *Controller) updateStatus(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance, pods []*k8sv1.Pod, syncError error) error {
+// reportDecentralizedTargetFailure marks the migration failed in the migration state of the target VMI
+// of a migration from another cluster. The source learns the outcome only from that state, which the
+// synchronization passes over; a failed target migration alone left the source waiting for good.
+func (c *Controller) reportDecentralizedTargetFailure(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) error {
+	state := vmi.Status.MigrationState
+	if !migration.IsDecentralizedTarget() || state == nil || state.TargetState == nil ||
+		state.TargetState.MigrationUID != migration.UID || state.Failed || state.Completed {
+		return nil
+	}
+
+	// handleMarkMigrationFailedOnVMI guards its patch with migrationState.migrationUid, which the target
+	// of a migration from another cluster has not got before the handoff; guard with the target state.
+	const failureReason = "Target VMI is shut down"
+	now := v1.Now()
+	patchSet := patch.New(
+		patch.WithTest("/status/migrationState/targetState/migrationUID", string(migration.UID)),
+		patch.WithAdd("/status/migrationState/failed", true),
+		patch.WithAdd("/status/migrationState/completed", true),
+	)
+	if state.EndTimestamp == nil {
+		patchSet.AddOption(patch.WithAdd("/status/migrationState/endTimestamp", now))
+	}
+	if state.StartTimestamp == nil {
+		patchSet.AddOption(patch.WithAdd("/status/migrationState/startTimestamp", now))
+	}
+	if state.FailureReason == "" {
+		patchSet.AddOption(patch.WithAdd("/status/migrationState/failureReason", failureReason))
+	}
+	patchBytes, err := patchSet.GeneratePayload()
+	if err != nil {
+		return err
+	}
+	if _, err = c.clientset.VirtualMachineInstance(vmi.Namespace).Patch(context.Background(), vmi.Name, types.JSONPatchType, patchBytes, v1.PatchOptions{}); err != nil {
+		log.Log.Reason(err).Object(vmi).Errorf("Failed to patch VMI status to indicate migration %s/%s failed.", migration.Namespace, migration.Name)
+		return err
+	}
+	c.recorder.Event(vmi, k8sv1.EventTypeWarning, controller.FailedMigrationReason,
+		fmt.Sprintf("VirtualMachineInstance migration uid %s failed. reason: %s", string(migration.UID), failureReason))
+	return nil
+}
+
+func (c *Controller) updateStatus(migration, migrationCopy *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance, pods []*k8sv1.Pod, syncError error) error {
 	var pod *k8sv1.Pod = nil
 	var attachmentPod *k8sv1.Pod = nil
 	conditionManager := controller.NewVirtualMachineInstanceMigrationConditionManager()
-	migrationCopy := migration.DeepCopy()
 
 	podExists, attachmentPodExists := len(pods) > 0, false
 	if podExists {
@@ -550,29 +614,66 @@ func (c *Controller) updateStatus(migration *virtv1.VirtualMachineInstanceMigrat
 	// - Fail if any obvious failure is found
 	// - Interrupt if something unexpectedly disappeared
 	// - Begin progressing migration state based on VMI's MigrationState status.
-	if migration.IsFinal() {
-		if vmi.IsMigrationSynchronized(migration) && migration.UID == vmi.Status.MigrationState.MigrationUID {
-			// Store the finalized migration state data from the VMI status in the migration object
-			migrationCopy.Status.MigrationState = vmi.Status.MigrationState
-		}
+	if vmi != nil && vmi.Status.MigrationState != nil && vmi.IsMigrationSynchronized(migration) && migration.UID == vmi.Status.MigrationState.MigrationUID {
+		migrationCopy.Status.MigrationState = vmi.Status.MigrationState.DeepCopy()
+	}
 
+	if migration.IsFinal() {
 		// Remove the finalizer and conditions if the migration has already completed
 		controller.RemoveFinalizer(migrationCopy, virtv1.VirtualMachineInstanceMigrationFinalizer)
 	} else if vmi == nil {
+		msg := "Migration failed because vmi does not exist."
 		err := c.failMigration(migrationCopy)
 		if err != nil {
 			return err
 		}
-		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "Migration failed because vmi does not exist.")
-		log.Log.Object(migration).Error("vmi does not exist")
+		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
+		log.Log.Object(migration).Error(msg)
+		setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonVMIDoesNotExist, msg)
 	} else if vmi.IsFinal() && !vmi.IsMigrationSource() {
+		msg := "Migration failed vmi shutdown during migration."
 		err := c.interruptMigration(migrationCopy, vmi)
 		if err != nil {
 			return err
 		}
-		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "Migration failed vmi shutdown during migration.")
+		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
 		log.Log.Object(migration).Error("Unable to migrate vmi because vmi is shutdown.")
-	} else if migration.DeletionTimestamp != nil && !c.isMigrationHandedOff(migration, vmi) {
+
+		setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonVMIIsShutdown, msg)
+		if err := c.reportDecentralizedTargetFailure(migration, vmi); err != nil {
+			return err
+		}
+	} else if isVolumeMigrationCanceled(migration, vmi) {
+		aborting, err := c.stopCanceledVolumeMigration(migration, vmi)
+		if err != nil {
+			return err
+		}
+		if aborting {
+			// virt-handler is unwinding a migration that already runs. The job stays in
+			// flight until the source reports the outcome, as with a deleted migration:
+			// failing it now leaves the target pod behind a final job and makes the next
+			// migration of this VMI wait on a job nobody tracks anymore.
+			msg := "Migration is being aborted because the volume migration was canceled."
+			c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
+			log.Log.Object(migration).Warning(msg)
+			if !conditionManager.HasCondition(migration, virtv1.VirtualMachineInstanceMigrationAbortRequested) {
+				migrationCopy.Status.Conditions = append(migrationCopy.Status.Conditions, virtv1.VirtualMachineInstanceMigrationCondition{
+					Type:          virtv1.VirtualMachineInstanceMigrationAbortRequested,
+					Status:        k8sv1.ConditionTrue,
+					LastProbeTime: v1.Now(),
+				})
+			}
+		} else {
+			msg := "Migration failed because the volume migration was canceled."
+			if err := c.interruptMigration(migrationCopy, vmi); err != nil {
+				return err
+			}
+			c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
+			log.Log.Object(migration).Error(msg)
+
+			setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonVolumeMigrationCanceled, msg)
+		}
+	} else if migration.DeletionTimestamp != nil && (!c.isMigrationHandedOff(migration, vmi) || decentralizedSourceNotStarted(migration, vmi)) {
 		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "Migration failed due to being canceled")
 		if !conditionManager.HasCondition(migration, virtv1.VirtualMachineInstanceMigrationAbortRequested) {
 			condition := virtv1.VirtualMachineInstanceMigrationCondition{
@@ -587,47 +688,58 @@ func (c *Controller) updateStatus(migration *virtv1.VirtualMachineInstanceMigrat
 			return err
 		}
 	} else if podExists && controller.PodIsDown(pod) {
+		msg := fmt.Sprintf("Migration failed because target pod %s/%s shutdown during migration", pod.Namespace, pod.Name)
 		err := c.interruptMigration(migrationCopy, vmi)
 		if err != nil {
 			return err
 		}
-		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "Migration failed because target pod shutdown during migration")
-		log.Log.Object(migration).Errorf("target pod %s/%s shutdown during migration", pod.Namespace, pod.Name)
+		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
+		log.Log.Object(migration).Errorf("%s", msg)
+		setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonTargetPodShutdownDuringMigration, msg)
 		if err := c.handlePostHandoffMigrationCancel(migration, vmi); err != nil {
 			return err
 		}
 	} else if migration.TargetIsCreated() && !podExists && migration.IsLocalOrDecentralizedTarget() {
+		msg := "Migration target pod was removed during active migration."
 		err := c.interruptMigration(migrationCopy, vmi)
 		if err != nil {
 			return err
 		}
-		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "Migration target pod was removed during active migration.")
-		log.Log.Object(migration).Error("target pod disappeared during migration")
+		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
+		log.Log.Object(migration).Error(msg)
+		setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonTargetPodDisappearedDuringMigration, msg)
 	} else if migration.TargetIsHandedOff() && !vmi.IsMigrationSynchronized(migration) {
+		msg := "VMI's migrationState was cleared during the active migration."
 		err := c.failMigration(migrationCopy)
 		if err != nil {
 			return err
 		}
-		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "VMI's migration state was cleared during the active migration.")
-		log.Log.Object(migration).Error("vmi migration state cleared during migration")
+		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
+		log.Log.Object(migration).Error(msg)
+		setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonMigrationStateClearedDuringMigration, msg)
 	} else if migration.TargetIsHandedOff() &&
 		vmi.IsMigrationSynchronized(migration) &&
 		vmi.Status.MigrationState.MigrationUID != migration.UID {
+		msg := "VMI's migration state was taken over by another migration job during active migration."
 		err := c.failMigration(migrationCopy)
 		if err != nil {
 			return err
 		}
-		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "VMI's migration state was taken over by another migration job during active migration.")
-		log.Log.Object(migration).Error("vmi's migration state was taken over by another migration object")
+		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
+		log.Log.Object(migration).Error(msg)
+		setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonMigrationStateWasTakenOverByAnotherMigrationObject, msg)
 	} else if vmi.IsMigrationSynchronized(migration) &&
 		vmi.Status.MigrationState.MigrationUID == migration.UID &&
 		vmi.Status.MigrationState.Failed {
+		msg := "Source node reported migration failed"
 		err := c.failMigration(migrationCopy)
 		if err != nil {
 			return err
 		}
-		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "source node reported migration failed")
+		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
 		log.Log.Object(migration).Errorf("VMI %s/%s reported migration failed", vmi.Namespace, vmi.Name)
+
+		setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonSourceNodeReportedMigrationFailed, msg)
 
 	} else if migration.DeletionTimestamp != nil && !migration.IsFinal() &&
 		!conditionManager.HasCondition(migration, virtv1.VirtualMachineInstanceMigrationAbortRequested) {
@@ -638,12 +750,16 @@ func (c *Controller) updateStatus(migration *virtv1.VirtualMachineInstanceMigrat
 		}
 		migrationCopy.Status.Conditions = append(migrationCopy.Status.Conditions, condition)
 	} else if attachmentPodExists && controller.PodIsDown(attachmentPod) {
+		msg := fmt.Sprintf("Migration failed because target attachment pod %s/%s shutdown during migration", attachmentPod.Namespace, attachmentPod.Name)
+
 		err := c.failMigration(migrationCopy)
 		if err != nil {
 			return err
 		}
-		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, "Migration failed because target attachment pod shutdown during migration")
-		log.Log.Object(migration).Errorf("target attachment pod %s/%s shutdown during migration", attachmentPod.Namespace, attachmentPod.Name)
+		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedMigrationReason, msg)
+		log.Log.Object(migration).Errorf("%s", msg)
+
+		setMigrationFailedConditionIfNotExists(migrationCopy, virtv1.VirtualMachineInstanceMigrationFailedReasonTargetAttachmentPodShutdownDuringMigration, msg)
 	} else {
 		err := c.processMigrationPhase(migration, migrationCopy, pod, attachmentPod, vmi, syncError)
 		if err != nil {
@@ -777,6 +893,7 @@ func (c *Controller) processMigrationPhase(
 				migrationCopy.Status.Phase = virtv1.MigrationScheduling
 			}
 		}
+		c.reconcileConcurrencyLimitCondition(conditionManager, migrationCopy, pod != nil, vmi)
 	case virtv1.MigrationWaitingForSync:
 		if vmi.IsMigrationSourceSynchronized() {
 			migrationCopy.Status.Phase = virtv1.MigrationPending
@@ -789,6 +906,9 @@ func (c *Controller) processMigrationPhase(
 	case virtv1.MigrationScheduling:
 		if conditionManager.HasCondition(migrationCopy, virtv1.VirtualMachineInstanceMigrationRejectedByResourceQuota) {
 			conditionManager.RemoveCondition(migrationCopy, virtv1.VirtualMachineInstanceMigrationRejectedByResourceQuota)
+		}
+		if conditionManager.HasCondition(migrationCopy, virtv1.VirtualMachineInstanceMigrationConcurrencyLimitReached) {
+			conditionManager.RemoveCondition(migrationCopy, virtv1.VirtualMachineInstanceMigrationConcurrencyLimitReached)
 		}
 		if migration.IsDecentralizedSource() {
 			if err := c.patchMigratedVolumesForDecentralizedMigration(vmi); err != nil {
@@ -820,12 +940,13 @@ func (c *Controller) processMigrationPhase(
 		if vmi.Status.MigrationState.StartTimestamp != nil {
 			migrationCopy.Status.Phase = virtv1.MigrationRunning
 		}
+		c.reconcileActiveLimitCondition(conditionManager, migrationCopy, vmi)
 	case virtv1.MigrationRunning:
 		if migration.IsLocalOrDecentralizedTarget() {
 			_, exists := pod.Annotations[virtv1.MigrationTargetReadyTimestamp]
 			if !exists && vmi.Status.MigrationState.TargetNodeDomainReadyTimestamp != nil {
 				if backendstorage.IsBackendStorageNeeded(vmi) {
-					err := backendstorage.MigrationHandoff(c.clientset, c.pvcStore, migration)
+					err := backendstorage.MigrationHandoff(c.clientset, c.pvcStore, migrationCopy)
 					if err != nil {
 						return err
 					}
@@ -848,6 +969,21 @@ func (c *Controller) processMigrationPhase(
 			!vmiConditionManager.HasCondition(vmi, virtv1.VirtualMachineInstanceVCPUChange) &&
 			!vmiConditionManager.HasConditionWithStatus(vmi, virtv1.VirtualMachineInstanceMemoryChange, k8sv1.ConditionTrue) &&
 			!vmiConditionManager.HasConditionWithStatus(vmi, virtv1.VirtualMachineInstanceMigrationRequired, k8sv1.ConditionTrue) {
+
+			// Remove quota exclusion label from target pod after migration completion
+			if pod != nil && vmi.Status.MigrationState != nil && vmi.Status.MigrationState.TargetPod == pod.Name {
+				if _, exists := pod.Labels[virtv1.ResourceQuotaExclusionLabel]; exists {
+					podCopy := pod.DeepCopy()
+					delete(podCopy.Labels, virtv1.ResourceQuotaExclusionLabel)
+					_, err := c.clientset.CoreV1().Pods(podCopy.Namespace).Update(context.Background(), podCopy, v1.UpdateOptions{})
+					if err != nil {
+						return fmt.Errorf("failed to remove quota exclusion label from target pod after migration completion: %v", err)
+					} else {
+						return fmt.Errorf("removed quota exclusion label from target pod after migration completion")
+					}
+				}
+			}
+
 			migrationCopy.Status.Phase = virtv1.MigrationSucceeded
 			c.recorder.Eventf(migration, k8sv1.EventTypeNormal, controller.SuccessfulMigrationReason, "Source node reported migration succeeded")
 		}
@@ -910,31 +1046,6 @@ func createMigrationPodAntiAffinityRule(templatePod *k8sv1.Pod, vmi *virtv1.Virt
 	}
 }
 
-func createDecentralizedMigrationPodAntiAffinity(templatePod *k8sv1.Pod, vmi *virtv1.VirtualMachineInstance) {
-	// Node anti affinity set create anti affinity rules
-	// for the migration target pod
-	if templatePod.Spec.Affinity == nil {
-		templatePod.Spec.Affinity = &k8sv1.Affinity{}
-	}
-	if templatePod.Spec.Affinity.NodeAffinity == nil {
-		templatePod.Spec.Affinity.NodeAffinity = &k8sv1.NodeAffinity{}
-	}
-	if templatePod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		templatePod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &k8sv1.NodeSelector{}
-	}
-	if templatePod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms == nil {
-		templatePod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms = []k8sv1.NodeSelectorTerm{}
-		templatePod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms = append(templatePod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms, k8sv1.NodeSelectorTerm{})
-	}
-	templatePod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchExpressions = append(templatePod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchExpressions,
-		k8sv1.NodeSelectorRequirement{
-			Key:      k8sv1.LabelHostname,
-			Operator: k8sv1.NodeSelectorOpNotIn,
-			Values:   []string{vmi.Status.MigrationState.SourceState.Node},
-		},
-	)
-}
-
 func (c *Controller) createTargetPod(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance, sourcePod *k8sv1.Pod) error {
 	if !c.pvcExpectations.SatisfiedExpectations(controller.MigrationKey(migration)) {
 		// Give time to the PVC informer to update itself
@@ -948,7 +1059,8 @@ func (c *Controller) createTargetPod(migration *virtv1.VirtualMachineInstanceMig
 	}
 
 	if migration.IsDecentralizedTarget() {
-		createDecentralizedMigrationPodAntiAffinity(templatePod, vmi)
+		// No anti-affinity to the source node: it is a node of another cluster, and its name only
+		// excludes a node of the same name here.
 		selinuxContext = vmi.Status.MigrationState.SourceState.SelinuxContext
 	} else {
 		createMigrationPodAntiAffinityRule(templatePod, vmi)
@@ -959,6 +1071,11 @@ func (c *Controller) createTargetPod(migration *virtv1.VirtualMachineInstanceMig
 	maps.Copy(nodeSelector, templatePod.Spec.NodeSelector)
 	templatePod.Spec.NodeSelector = nodeSelector
 
+	// Only an intra-cluster migration temporarily duplicates an existing VM pod.
+	// A decentralized receiver must pass admission against its own namespace's quota.
+	if !migration.IsDecentralizedTarget() {
+		templatePod.ObjectMeta.Labels[virtv1.ResourceQuotaExclusionLabel] = "true"
+	}
 	templatePod.ObjectMeta.Labels[virtv1.MigrationJobLabel] = string(migration.UID)
 	templatePod.ObjectMeta.Annotations[virtv1.MigrationJobNameAnnotation] = migration.Name
 
@@ -1016,13 +1133,16 @@ func (c *Controller) createTargetPod(migration *virtv1.VirtualMachineInstanceMig
 	computeImageOverride, ok := migration.Annotations[virtv1.FuncTestMigrationTargetImageOverrideAnnotation]
 	if ok && computeImageOverride != "" {
 		for i, container := range templatePod.Spec.Containers {
-			if container.Name == "compute" {
+			if strings.HasSuffix(container.Name, "compute") {
 				container.Image = computeImageOverride
 				templatePod.Spec.Containers[i] = container
 				break
 			}
 		}
 	}
+
+	// Create the new pod with the lowest network priority to prevent Cilium from directing traffic to it.
+	templatePod.Labels[virtv1.NetworkPriorityLabel] = migrations.NetworkPriorityDeferred
 
 	key := controller.MigrationKey(migration)
 	c.podExpectations.ExpectCreations(key, 1)
@@ -1121,11 +1241,27 @@ func (c *Controller) handleMarkMigrationFailedOnVMI(migration *virtv1.VirtualMac
 	// conflicts with concurrent sync-controller field-level patches.
 	// A test on migrationUid ensures the patch is rejected if a new
 	// migration has replaced the MigrationState since we read it.
-	patchSet := patch.New(
-		patch.WithTest("/status/migrationState/migrationUid", string(migration.UID)),
-		patch.WithAdd("/status/migrationState/failed", true),
-		patch.WithAdd("/status/migrationState/completed", true),
-	)
+	state := vmi.Status.MigrationState
+	if state == nil {
+		return nil
+	}
+	patchSet := patch.New()
+	if state.MigrationUID != "" {
+		if state.MigrationUID != migration.UID {
+			return nil
+		}
+		patchSet.AddOption(patch.WithTest("/status/migrationState/migrationUid", string(migration.UID)))
+	} else {
+		// A decentralized target can fail before handoff installs the top-level UID.
+		// Its nested target UID identifies the receive. Test the snapshot in this early
+		// path so installing a different migration between read and patch rejects the write.
+		if !migration.IsDecentralizedTarget() || state.TargetState == nil || state.TargetState.MigrationUID != migration.UID {
+			return nil
+		}
+		patchSet.AddOption(patch.WithTest("/status/migrationState", state))
+	}
+	patchSet.AddOption(patch.WithAdd("/status/migrationState/failed", true), patch.WithAdd("/status/migrationState/completed", true))
+
 	if vmi.Status.MigrationState.EndTimestamp == nil {
 		patchSet.AddOption(patch.WithAdd("/status/migrationState/endTimestamp", now))
 	}
@@ -1141,16 +1277,111 @@ func (c *Controller) handleMarkMigrationFailedOnVMI(migration *virtv1.VirtualMac
 	if err != nil {
 		return err
 	}
-	log.Log.Object(vmi).V(4).Infof("patch VMI with %s", string(patchBytes))
-	if _, err = c.clientset.VirtualMachineInstance(vmi.Namespace).Patch(context.Background(), vmi.Name, types.JSONPatchType, patchBytes, v1.PatchOptions{}); err != nil {
+	log.Log.Object(vmi).Infof("patch VMI with %s", string(patchBytes))
+	if _, err = c.clientset.VirtualMachineInstance(vmi.Namespace).Patch(
+		context.Background(), vmi.Name, types.JSONPatchType, patchBytes, v1.PatchOptions{},
+	); err != nil {
 		log.Log.Reason(err).Object(vmi).Errorf("Failed to patch VMI status to indicate migration %s/%s failed.", migration.Namespace, migration.Name)
 		return err
 	}
 
 	log.Log.Object(vmi).Infof("Marked Migration %s/%s failed on vmi due to target pod disappearing before migration kicked off.", migration.Namespace, migration.Name)
-	c.recorder.Event(vmi, k8sv1.EventTypeWarning, controller.FailedMigrationReason, fmt.Sprintf("VirtualMachineInstance migration uid %s failed. reason: Target pod is down", string(migration.UID)))
+	c.recorder.Event(vmi, k8sv1.EventTypeWarning, controller.FailedMigrationReason,
+		fmt.Sprintf("VirtualMachineInstance migration uid %s failed. reason: Target pod is down", string(migration.UID)))
 
 	return nil
+}
+
+// isVolumeMigrationCanceled reports whether the volume migration this job was
+// created for has been canceled meanwhile. The cancellation clears
+// vmi.status.migratedVolumes, so a migration that still starts afterwards copies
+// no disk at all and silently lands the guest on the destination PVCs, which hold
+// no data.
+//
+// The condition outlives the cancellation, it is only removed once a migration
+// finalizes successfully. It is therefore taken into account for migrations
+// created before it, later and unrelated migrations are left alone.
+func isVolumeMigrationCanceled(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) bool {
+	if vmi == nil || migration.IsFinal() {
+		return false
+	}
+
+	cond := controller.NewVirtualMachineInstanceConditionManager().GetCondition(vmi, virtv1.VirtualMachineInstanceVolumesChange)
+	if cond == nil || cond.Status != k8sv1.ConditionFalse ||
+		cond.Reason != virtv1.VirtualMachineInstanceReasonVolumesChangeCancellation {
+		return false
+	}
+
+	return !cond.LastTransitionTime.Before(&migration.CreationTimestamp)
+}
+
+// dropStaleVolumeMigrationCancellation removes a cancellation marker left behind by
+// an earlier volume migration.
+//
+// The condition is otherwise only cleared once a migration finalizes successfully,
+// which a canceled one never reaches. Left in place, it makes virt-handler refuse to
+// start every later migration. Only markers predating this migration are dropped, a
+// cancellation issued for the migration being handed off here has to survive.
+func dropStaleVolumeMigrationCancellation(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) {
+	condManager := controller.NewVirtualMachineInstanceConditionManager()
+
+	cond := condManager.GetCondition(vmi, virtv1.VirtualMachineInstanceVolumesChange)
+	if cond == nil || cond.Status != k8sv1.ConditionFalse ||
+		cond.Reason != virtv1.VirtualMachineInstanceReasonVolumesChangeCancellation {
+		return
+	}
+
+	if !cond.LastTransitionTime.Before(&migration.CreationTimestamp) {
+		return
+	}
+
+	condManager.RemoveCondition(vmi, virtv1.VirtualMachineInstanceVolumesChange)
+}
+
+// stopCanceledVolumeMigration ends the migration on the VMI side and drops the
+// cancellation marker. It reports whether the migration had already started, in
+// which case only an abort was requested and virt-handler still has to unwind it.
+//
+// Dropping the marker is what keeps the next, unrelated migration from being
+// rejected by the very same check: the condition is otherwise only removed when a
+// migration finalizes successfully, which a canceled one never does.
+func (c *Controller) stopCanceledVolumeMigration(
+	migration *virtv1.VirtualMachineInstanceMigration,
+	vmi *virtv1.VirtualMachineInstance,
+) (aborting bool, err error) {
+	vmiCopy := vmi.DeepCopy()
+
+	if vmiCopy.Status.MigrationState != nil {
+		if vmiCopy.Status.MigrationState.StartTimestamp == nil {
+			// virt-handler never kicked it off, so the controller owns the outcome.
+			now := v1.NewTime(time.Now())
+			vmiCopy.Status.MigrationState.StartTimestamp = &now
+			vmiCopy.Status.MigrationState.EndTimestamp = &now
+			vmiCopy.Status.MigrationState.Failed = true
+			vmiCopy.Status.MigrationState.Completed = true
+			if vmiCopy.Status.MigrationState.FailureReason == "" {
+				// Only set the failure reason if empty, as virt-handler may already have provided a better one
+				vmiCopy.Status.MigrationState.FailureReason = "Volume migration was canceled"
+			}
+		} else {
+			// Already handed off and running, virt-handler has to unwind it.
+			vmiCopy.Status.MigrationState.AbortRequested = true
+			aborting = true
+		}
+	}
+	controller.NewVirtualMachineInstanceConditionManager().RemoveCondition(vmiCopy, virtv1.VirtualMachineInstanceVolumesChange)
+
+	if equality.Semantic.DeepEqual(vmi.Status, vmiCopy.Status) {
+		return aborting, nil
+	}
+
+	if err := c.patchVMI(vmi, vmiCopy); err != nil {
+		log.Log.Reason(err).Object(vmi).Errorf("Failed to patch VMI status to stop the canceled migration %s/%s.",
+			migration.Namespace, migration.Name)
+		return false, err
+	}
+
+	return aborting, nil
 }
 
 func (c *Controller) handlePreHandoffMigrationCancel(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance, pod *k8sv1.Pod) error {
@@ -1197,7 +1428,6 @@ func (c *Controller) updateTargetPodNetworkInfo(vmi *virtv1.VirtualMachineInstan
 }
 
 func (c *Controller) handleTargetPodHandoff(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance, pod *k8sv1.Pod) error {
-
 	if vmi.IsMigrationSynchronized(migration) && vmi.Status.MigrationState != nil && vmi.Status.MigrationState.MigrationUID == migration.UID {
 		// already handed off
 		return nil
@@ -1214,6 +1444,11 @@ func (c *Controller) handleTargetPodHandoff(migration *virtv1.VirtualMachineInst
 	vmiCopy.Status.MigrationState.TargetNode = pod.Spec.NodeName
 	vmiCopy.Status.MigrationState.SourceNode = vmi.Status.NodeName
 	vmiCopy.Status.MigrationState.TargetPod = pod.Name
+	// The decision to wait for a permit is taken here once, so a virt-handler never waits for
+	// a permit an older virt-controller does not grant, and a change of the limits does not
+	// strand a migration in flight.
+	vmiCopy.Status.MigrationState.TransferPermitRequired = !migration.IsDecentralized() &&
+		migrationsutil.ActiveMigrationLimitsConfigured(c.clusterConfig.GetMigrationConfiguration())
 
 	// Set target memory overhead from pod annotation
 	if c.clusterConfig.VmiMemoryOverheadReportEnabled() {
@@ -1256,12 +1491,13 @@ func (c *Controller) handleTargetPodHandoff(migration *virtv1.VirtualMachineInst
 		}
 	}
 
-	if err := c.matchMigrationPolicy(vmiCopy); err != nil {
-		return fmt.Errorf("failed to match migration policy: %v", err)
+	// External migration configuration: Do not set migrationConfiguration from MigrationPolicies, just preserve it for the running migration if was set externally.
+	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.VMIMConfigurationOptions != nil && vmi.Status.MigrationState.EndTimestamp == nil {
+		vmiCopy.Status.MigrationState.VMIMConfigurationOptions = vmi.Status.MigrationState.VMIMConfigurationOptions.DeepCopy()
 	}
 
 	if controller.VMIHasHotplugCPU(vmi) && vmi.IsCPUDedicated() {
-		cpuLimitsCount, err := getTargetPodLimitsCount(pod)
+		cpuLimitsCount, err := services.GetPodCPULimitsCount(pod)
 		if err != nil {
 			return err
 		}
@@ -1269,7 +1505,7 @@ func (c *Controller) handleTargetPodHandoff(migration *virtv1.VirtualMachineInst
 	}
 
 	if controller.VMIHasHotplugMemory(vmi) {
-		memoryReq, err := getTargetPodMemoryRequests(pod)
+		memoryReq, err := services.GetPodMemoryRequests(pod)
 		if err != nil {
 			return err
 		}
@@ -1280,6 +1516,8 @@ func (c *Controller) handleTargetPodHandoff(migration *virtv1.VirtualMachineInst
 		bs := backendstorage.NewBackendStorage(c.clientset, c.clusterConfig, c.storageClassStore, c.storageProfileStore, c.pvcStore)
 		bs.UpdateVolumeStatus(vmiCopy, backendStoragePVC)
 	}
+
+	dropStaleVolumeMigrationCancellation(migration, vmiCopy)
 
 	if err := c.patchVMI(vmi, vmiCopy); err != nil {
 		c.recorder.Eventf(migration, k8sv1.EventTypeWarning, controller.FailedHandOverPodReason, fmt.Sprintf("Failed to set MigrationStat in VMI status. :%v", err))
@@ -1401,6 +1639,29 @@ func (c *Controller) handleTargetPodCreation(key string, migration *virtv1.Virtu
 	return nil
 }
 
+func (c *Controller) resolveBackendStoragePVCNames(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) {
+	if !backendstorage.IsBackendStorageNeeded(vmi) || !migration.IsLocalOrDecentralizedTarget() {
+		return
+	}
+
+	if migration.Status.MigrationState == nil {
+		migration.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{}
+	}
+	state := migration.Status.MigrationState
+
+	if state.TargetPersistentStatePVCName == "" {
+		if pvc := backendstorage.PVCForMigrationTarget(c.pvcStore, migration); pvc != nil {
+			state.TargetPersistentStatePVCName = pvc.Name
+		}
+	}
+
+	if state.SourcePersistentStatePVCName == "" && !migration.IsDecentralized() {
+		if pvc := backendstorage.PVCForVMI(c.pvcStore, vmi); pvc != nil {
+			state.SourcePersistentStatePVCName = pvc.Name
+		}
+	}
+}
+
 func getRequeueDelayForPriority(priority int) time.Duration {
 	switch {
 	case priority >= migrationsutil.QueuePrioritySystemCritical:
@@ -1419,8 +1680,7 @@ func (c *Controller) handleBackendStorage(migration *virtv1.VirtualMachineInstan
 	if migration.Status.MigrationState == nil {
 		migration.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{}
 	}
-	// Set source PVC when: local migration, or a previous decentralized source migration completed (for MigrationHandoff).
-	// Decentralized target VMIs do not have the source backend PVC locally; it is created in the target namespace instead.
+	// A completed decentralized receive must not prevent the next migration from recording its source PVC.
 	if !migration.IsDecentralizedTarget() || vmi.IsMigrationCompleted() {
 		migration.Status.MigrationState.SourcePersistentStatePVCName = backendstorage.CurrentPVCName(vmi)
 		if migration.Status.MigrationState.SourcePersistentStatePVCName == "" {
@@ -1460,6 +1720,7 @@ func (c *Controller) createAttachmentPod(migration *virtv1.VirtualMachineInstanc
 	}
 
 	volumes := storagetypes.GetHotplugVolumes(vmi, sourcePod)
+	resourceClaims := controller.GetHotplugResourceClaims(vmi)
 
 	volumeNamesPVCMap, err := storagetypes.VirtVolumesToPVCMap(volumes, c.pvcStore, virtLauncherPod.Namespace)
 	if err != nil {
@@ -1469,7 +1730,7 @@ func (c *Controller) createAttachmentPod(migration *virtv1.VirtualMachineInstanc
 	// Reset the hotplug volume statuses to enforce mount
 	vmiCopy := vmi.DeepCopy()
 	vmiCopy.Status.VolumeStatus = []virtv1.VolumeStatus{}
-	attachmentPodTemplate, err := c.templateService.RenderHotplugAttachmentPodTemplate(volumes, virtLauncherPod, vmiCopy, volumeNamesPVCMap)
+	attachmentPodTemplate, err := c.templateService.RenderMigrationHotplugAttachmentPodTemplate(volumes, resourceClaims, virtLauncherPod, vmiCopy, volumeNamesPVCMap)
 	if err != nil {
 		return fmt.Errorf("failed to render attachment pod template: %v", err)
 	}
@@ -1739,7 +2000,14 @@ func (c *Controller) handlePendingPodTimeout(migration *virtv1.VirtualMachineIns
 			"Migration target pod for VMI [%s/%s] is currently unschedulable.", vmi.Namespace, vmi.Name)
 		log.Log.Object(migration).Warningf("Migration target pod for VMI [%s/%s] is currently unschedulable.", vmi.Namespace, vmi.Name)
 		if secondsSpentPending >= unschedulableTimeout {
-			return c.deleteTimedOutTargetPod(migration, vmi, pod, fmt.Sprintf("unschedulable pod %s/%s timeout period exceeded", pod.Namespace, pod.Name))
+			msg := fmt.Sprintf("unschedulable target pod %q was deleted due to timeout period expiration", pod.Name)
+			err := c.deleteTimedOutTargetPod(migration, vmi, pod, msg)
+			if err != nil {
+				return err
+			}
+			setMigrationFailedConditionIfNotExists(migration, virtv1.VirtualMachineInstanceMigrationFailedReasonTargetPodWasDeletedBecauseTimeoutExceeded, msg)
+			return nil
+
 		} else {
 			// Make sure we check this again after some time
 			delay := time.Second * time.Duration(unschedulableTimeout-secondsSpentPending)
@@ -1748,7 +2016,14 @@ func (c *Controller) handlePendingPodTimeout(migration *virtv1.VirtualMachineIns
 	}
 
 	if secondsSpentPending >= catchAllTimeout {
-		return c.deleteTimedOutTargetPod(migration, vmi, pod, fmt.Sprintf("pending pod %s/%s timeout period exceeded", pod.Namespace, pod.Name))
+		msg := fmt.Sprintf("pending target pod %q was deleted due to timeout period expiration", pod.Name)
+		err := c.deleteTimedOutTargetPod(migration, vmi, pod, msg)
+		if err != nil {
+			return err
+		}
+		setMigrationFailedConditionIfNotExists(migration, virtv1.VirtualMachineInstanceMigrationFailedReasonTargetPodWasDeletedBecauseTimeoutExceeded, msg)
+		return nil
+
 	} else {
 		// Make sure we check this again after some time
 		delay := time.Second * time.Duration(catchAllTimeout-secondsSpentPending)
@@ -1783,6 +2058,8 @@ func (c *Controller) sync(key string, migration *virtv1.VirtualMachineInstanceMi
 	if !canMigrate {
 		return fmt.Errorf("vmi is ineligible for migration because another migration job is running")
 	}
+
+	c.resolveBackendStoragePVCNames(migration, vmi)
 
 	switch migration.Status.Phase {
 	case virtv1.MigrationPending:
@@ -1819,6 +2096,18 @@ func (c *Controller) sync(key string, migration *virtv1.VirtualMachineInstanceMi
 					// will be marked as failed too.
 					return nil
 				}
+
+				priority := sourcePod.Labels[virtv1.NetworkPriorityLabel]
+				if priority != migrations.NetworkPriorityDecreased {
+					err = c.nam.DecreaseNetworkPriority(context.Background(), types.NamespacedName{
+						Namespace: sourcePod.Namespace,
+						Name:      sourcePod.Name,
+					})
+					if err != nil {
+						log.Log.Reason(err).Error("Failed to decrease the network priority for the source pod, please report a bug")
+						return fmt.Errorf("decrease network priority: %w", err)
+					}
+				}
 			} else {
 				log.Log.Object(vmi).V(5).Info("decentralized migration creating target pod in vmi namespace, source pod based on target VMI")
 				vmiCopy := vmi.DeepCopy()
@@ -1839,21 +2128,9 @@ func (c *Controller) sync(key string, migration *virtv1.VirtualMachineInstanceMi
 					return fmt.Errorf("failed to render fake source pod launch manifest: %v", err)
 				}
 			}
-			// patch VMI annotations and set RuntimeUser in preparation for target pod creation
-			patches := c.setupVMIRuntimeUser(vmi)
-			if !patches.IsEmpty() {
-				patchBytes, err := patches.GeneratePayload()
-				if err != nil {
-					return err
-				}
-				vmi, err = c.clientset.VirtualMachineInstance(vmi.Namespace).Patch(context.Background(), vmi.Name, types.JSONPatchType, patchBytes, v1.PatchOptions{})
-				if err != nil {
-					return fmt.Errorf("failed to set VMI RuntimeUser: %v", err)
-				}
-			}
 			return c.handleTargetPodCreation(key, migration, vmi, sourcePod)
 		} else if controller.IsPodReady(pod) {
-			if controller.VMIHasHotplugVolumes(vmi) {
+			if needMigrationHotplug(vmi) {
 				attachmentPods, err := controller.AttachmentPods(pod, c.podIndexer)
 				if err != nil {
 					return fmt.Errorf(failedGetAttractionPodsFmt, err)
@@ -1894,27 +2171,48 @@ func (c *Controller) sync(key string, migration *virtv1.VirtualMachineInstanceMi
 			return c.handleTargetPodHandoff(migration, vmi, pod)
 		}
 	case virtv1.MigrationPreparingTarget, virtv1.MigrationTargetReady:
+		// A migration deleted after the hand-off has to be stopped here. Without this,
+		// the phases keep progressing and the abort is only issued in MigrationRunning,
+		// which is reached once virt-handler has already started the migration. In other
+		// words, canceling would require the migration to run first.
+		if migration.DeletionTimestamp != nil && !migration.IsFinal() &&
+			vmi.Status.MigrationState != nil &&
+			vmi.Status.MigrationState.MigrationUID == migration.UID &&
+			!vmi.Status.MigrationState.Failed &&
+			!vmi.Status.MigrationState.Completed {
+			if vmi.Status.MigrationState.StartTimestamp == nil {
+				// virt-handler never kicked it off, so the controller owns the outcome.
+				return c.handleMarkMigrationFailedOnVMI(migration, vmi)
+			}
+			if vmi.IsMigrationSynchronized(migration) {
+				return c.markMigrationAbortInVmiStatus(migration, vmi)
+			}
+		}
+
+		// A migration waiting for an active slot has published its ports but cannot have
+		// started, so its target going down fails it as well instead of after the wait.
 		if migration.IsLocalOrDecentralizedTarget() && (!targetPodExists || controller.PodIsDown(pod)) &&
 			vmi.IsMigrationSynchronized(migration) &&
+			// A failed migration stays in this phase for good. Without the UID check it takes the
+			// migration state of the next migration of the VMI for its own and fails it before it starts.
+			vmi.Status.MigrationState.MigrationUID == migration.UID &&
 			vmi.Status.MigrationState.StartTimestamp == nil &&
 			!vmi.Status.MigrationState.Failed &&
 			!vmi.Status.MigrationState.Completed {
 
-			err = c.handleMarkMigrationFailedOnVMI(migration, vmi)
-			if err != nil {
-				return err
-			}
+			return c.handleMarkMigrationFailedOnVMI(migration, vmi)
+		}
+
+		if migration.Status.Phase == virtv1.MigrationTargetReady && migration.IsLocalOrDecentralizedSource() && migration.DeletionTimestamp == nil {
+			return c.handleTransferPermission(key, migration, vmi)
 		}
 		return nil
 	case virtv1.MigrationFailed:
-		if migration.IsLocalOrDecentralizedTarget() &&
-			vmi.IsMigrationSynchronized(migration) &&
+		// Finalize only this receive. The VMI may already belong to a subsequent migration.
+		if migration.IsLocalOrDecentralizedTarget() && vmi.IsMigrationSynchronized(migration) &&
+			vmi.Status.MigrationState != nil && vmi.Status.MigrationState.MigrationUID == migration.UID &&
 			!vmi.Status.MigrationState.Failed {
-
-			err = c.handleMarkMigrationFailedOnVMI(migration, vmi)
-			if err != nil {
-				return err
-			}
+			return c.handleMarkMigrationFailedOnVMI(migration, vmi)
 		}
 		return nil
 
@@ -1936,35 +2234,6 @@ func (c *Controller) sync(key string, migration *virtv1.VirtualMachineInstanceMi
 		return c.patchVMI(origVMI, vmi)
 	}
 	return nil
-}
-
-func (c *Controller) setupVMIRuntimeUser(vmi *virtv1.VirtualMachineInstance) *patch.PatchSet {
-	patchSet := patch.New()
-	if !c.clusterConfig.RootEnabled() {
-		// The cluster is configured for non-root VMs, ensure the VMI is non-root.
-		// If the VMI is root, the migration will be a root -> non-root migration.
-		if vmi.Status.RuntimeUser != util.NonRootUID {
-			patchSet.AddOption(patch.WithReplace("/status/runtimeUser", util.NonRootUID))
-		}
-
-		// This is required in order to be able to update from v0.43-v0.51 to v0.52+
-		if vmi.Annotations == nil {
-			patchSet.AddOption(patch.WithAdd("/metadata/annotations", map[string]string{virtv1.DeprecatedNonRootVMIAnnotation: "true"}))
-		} else if _, ok := vmi.Annotations[virtv1.DeprecatedNonRootVMIAnnotation]; !ok {
-			patchSet.AddOption(patch.WithAdd(fmt.Sprintf("/metadata/annotations/%s", patch.EscapeJSONPointer(virtv1.DeprecatedNonRootVMIAnnotation)), "true"))
-		}
-	} else {
-		// The cluster is configured for root VMs, ensure the VMI is root.
-		// If the VMI is non-root, the migration will be a non-root -> root migration.
-		if vmi.Status.RuntimeUser != util.RootUser {
-			patchSet.AddOption(patch.WithReplace("/status/runtimeUser", util.RootUser))
-		}
-
-		if _, ok := vmi.Annotations[virtv1.DeprecatedNonRootVMIAnnotation]; ok {
-			patchSet.AddOption(patch.WithRemove(fmt.Sprintf("/metadata/annotations/%s", patch.EscapeJSONPointer(virtv1.DeprecatedNonRootVMIAnnotation))))
-		}
-	}
-	return patchSet
 }
 
 func (c *Controller) listMatchingTargetPods(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) ([]*k8sv1.Pod, error) {
@@ -1991,10 +2260,17 @@ func (c *Controller) addMigration(obj interface{}) {
 
 func (c *Controller) deleteMigration(obj interface{}) {
 	c.enqueueMigration(obj)
+	// A migration removed after it finished, by garbage collection for one, frees no slot.
+	if migration, ok := obj.(*virtv1.VirtualMachineInstanceMigration); ok && !migration.IsFinal() {
+		c.migrationFinished(migration)
+	}
 }
 
-func (c *Controller) updateMigration(_, curr interface{}) {
+func (c *Controller) updateMigration(old, curr interface{}) {
 	c.enqueueMigration(curr)
+	if migration := curr.(*virtv1.VirtualMachineInstanceMigration); !old.(*virtv1.VirtualMachineInstanceMigration).IsFinal() && migration.IsFinal() {
+		c.migrationFinished(migration)
+	}
 }
 
 func (c *Controller) enqueueMigration(obj interface{}) {
@@ -2434,6 +2710,59 @@ func (c *Controller) outboundMigrationsOnNode(node string, runningMigrations []*
 	return sum
 }
 
+// reconcileConcurrencyLimitCondition sets or clears the concurrency-limit
+// condition on a pending migration whose target pod has not been created yet,
+// so the reason it keeps waiting is observable instead of silent.
+func (c *Controller) reconcileConcurrencyLimitCondition(cm *controller.VirtualMachineInstanceMigrationConditionManager, migrationCopy *virtv1.VirtualMachineInstanceMigration, podExists bool, vmi *virtv1.VirtualMachineInstance) {
+	reason, message := "", ""
+	if !podExists && vmi != nil {
+		reason, message = c.concurrencyLimitReasonAndMessage(vmi)
+	}
+
+	if message != "" {
+		cm.UpdateCondition(migrationCopy, &virtv1.VirtualMachineInstanceMigrationCondition{
+			Type:          virtv1.VirtualMachineInstanceMigrationConcurrencyLimitReached,
+			Status:        k8sv1.ConditionTrue,
+			Reason:        reason,
+			Message:       message,
+			LastProbeTime: v1.Now(),
+		})
+		return
+	}
+
+	if cm.HasCondition(migrationCopy, virtv1.VirtualMachineInstanceMigrationConcurrencyLimitReached) {
+		cm.RemoveCondition(migrationCopy, virtv1.VirtualMachineInstanceMigrationConcurrencyLimitReached)
+	}
+}
+
+// concurrencyLimitReasonAndMessage mirrors the scheduler's cluster and per-node
+// outbound migration limit checks and returns a machine-readable reason with a
+// human-readable message when a limit is reached, or empty strings otherwise.
+func (c *Controller) concurrencyLimitReasonAndMessage(vmi *virtv1.VirtualMachineInstance) (string, string) {
+	runningMigrations, err := c.findRunningMigrations()
+	if err != nil {
+		return "", ""
+	}
+
+	cfg := c.clusterConfig.GetMigrationConfiguration()
+	if cfg == nil {
+		return "", ""
+	}
+
+	if cfg.ParallelMigrationsPerCluster != nil && len(runningMigrations) >= int(*cfg.ParallelMigrationsPerCluster) {
+		return virtv1.VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonCluster, "The cluster live migration concurrency limit is reached."
+	}
+
+	if cfg.ParallelOutboundMigrationsPerNode != nil {
+		outbound := c.outboundMigrationsOnNode(vmi.Status.NodeName, runningMigrations)
+		if outbound >= int(*cfg.ParallelOutboundMigrationsPerNode) {
+			return virtv1.VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonOutboundNode, "The per-node outbound live migration concurrency limit is reached."
+		}
+	}
+
+	return "", ""
+}
+
 // findRunningMigrations calculates how many migrations are running or in flight to be triggered to running
 // Migrations which are in running phase are added alongside with migrations which are still pending but
 // where we already see a target pod.
@@ -2644,6 +2973,21 @@ func (c *Controller) matchMigrationPolicy(vmi *virtv1.VirtualMachineInstance) er
 	return nil
 }
 
+// decentralizedSourceNotStarted reports a migration to another cluster that has synchronized with its
+// target but not started: the synchronization alone makes it look handed off, yet virt-handler has nothing
+// to abort before the target node is known. A canceled migration in this state is failed here, or it
+// waits for an abort that never comes and keeps its finalizers for good.
+func decentralizedSourceNotStarted(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) bool {
+	if !migration.IsDecentralizedSource() {
+		return false
+	}
+	switch migration.Status.Phase {
+	case virtv1.MigrationSynchronizing, virtv1.MigrationPending, virtv1.MigrationScheduling:
+		return vmi.Status.MigrationState == nil || vmi.Status.MigrationState.StartTimestamp == nil
+	}
+	return false
+}
+
 func (c *Controller) isMigrationHandedOff(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) bool {
 	if vmi.IsMigrationSynchronized(migration) && vmi.Status.MigrationState.MigrationUID == migration.UID {
 		return true
@@ -2672,46 +3016,48 @@ func (c *Controller) removeHandOffKey(migrationKey string) {
 	delete(c.handOffMap, migrationKey)
 }
 
-func getComputeContainer(pod *k8sv1.Pod) *k8sv1.Container {
-	for _, container := range pod.Spec.Containers {
-		if container.Name == "compute" {
-			return &container
+func setMigrationFailedConditionIfNotExists(migration *virtv1.VirtualMachineInstanceMigration, reason, message string) {
+	if migration != nil {
+		conditionManager := controller.NewVirtualMachineInstanceMigrationConditionManager()
+		if !conditionManager.HasCondition(migration, virtv1.VirtualMachineInstanceMigrationFailed) {
+			conditionManager.UpdateCondition(migration, &virtv1.VirtualMachineInstanceMigrationCondition{
+				Type:    virtv1.VirtualMachineInstanceMigrationFailed,
+				Status:  k8sv1.ConditionTrue,
+				Reason:  reason,
+				Message: message,
+			})
 		}
 	}
-	return nil
 }
 
-func getTargetPodLimitsCount(pod *k8sv1.Pod) (int64, error) {
-	cc := getComputeContainer(pod)
-	if cc == nil {
-		return 0, fmt.Errorf("Could not find VMI compute container")
+func needMigrationHotplug(vmi *virtv1.VirtualMachineInstance) bool {
+	if controller.VMIHasHotplugVolumes(vmi) {
+		return true
 	}
 
-	cpuLimit, ok := cc.Resources.Limits[k8sv1.ResourceCPU]
-	if !ok {
-		return 0, fmt.Errorf("Could not find dedicated CPU limit in VMI compute container")
-	}
-	return cpuLimit.Value(), nil
-}
-
-func getTargetPodMemoryRequests(pod *k8sv1.Pod) (string, error) {
-	cc := getComputeContainer(pod)
-	if cc == nil {
-		return "", fmt.Errorf("Could not find VMI compute container")
+	strategy := virtv1.GetUSBMigrationStrategy(vmi)
+	if strategy == virtv1.USBMigrationStrategyPrevent {
+		return controller.VMIHasHotplugResourceClaims(vmi)
 	}
 
-	memReq, ok := cc.Resources.Requests[k8sv1.ResourceMemory]
-	if !ok {
-		return "", fmt.Errorf("Could not find memory request in VMI compute container")
+	hotplugClaims := controller.GetHotplugResourceClaims(vmi)
+	hotplugClaimNames := make(map[string]struct{})
+	for _, claim := range hotplugClaims {
+		hotplugClaimNames[claim.Name] = struct{}{}
 	}
 
-	if hugePagesReq, ok := cc.Resources.Requests[k8sv1.ResourceHugePagesPrefix+"2Mi"]; ok {
-		memReq.Add(hugePagesReq)
+	if vmi.Status.DeviceStatus != nil {
+		for _, deviceStatus := range vmi.Status.DeviceStatus.HostDeviceStatuses {
+			// skip non-usb devices
+			if deviceStatus.DeviceResourceClaimStatus == nil || deviceStatus.DeviceResourceClaimStatus.Attributes == nil || deviceStatus.DeviceResourceClaimStatus.Attributes.USBAddress == nil {
+				continue
+			}
+
+			if !deviceStatus.DeviceResourceClaimStatus.AllowMultipleAllocations || deviceStatus.DeviceResourceClaimStatus.BindsToNode {
+				delete(hotplugClaimNames, deviceStatus.Name)
+			}
+		}
 	}
 
-	if hugePagesReq, ok := cc.Resources.Requests[k8sv1.ResourceHugePagesPrefix+"1Gi"]; ok {
-		memReq.Add(hugePagesReq)
-	}
-
-	return memReq.String(), nil
+	return len(hotplugClaimNames) > 0
 }

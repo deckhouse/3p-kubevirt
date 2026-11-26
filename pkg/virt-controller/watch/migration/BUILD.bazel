@@ -3,6 +3,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "go_default_library",
     srcs = [
+        "active_migrations.go",
         "decentralized.go",
         "migration.go",
         "migrationpolicy.go",
@@ -17,7 +18,6 @@ go_library(
         "//pkg/storage/backend-storage:go_default_library",
         "//pkg/storage/types:go_default_library",
         "//pkg/tpm:go_default_library",
-        "//pkg/util:go_default_library",
         "//pkg/util/migrations:go_default_library",
         "//pkg/util/trace:go_default_library",
         "//pkg/virt-config:go_default_library",

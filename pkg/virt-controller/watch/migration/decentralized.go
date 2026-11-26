@@ -35,8 +35,25 @@ import (
 	"kubevirt.io/kubevirt/pkg/controller"
 )
 
+// isMigrationStateOver reports a migration state the given migration must not inherit: a completed one,
+// or a failed one of another migration. An aborted migration fails without completing, and a migration
+// that took over its state would start out failed, with the end time and target of the old one.
+func isMigrationStateOver(vmi *v1.VirtualMachineInstance, migrationUID types.UID) bool {
+	state := vmi.Status.MigrationState
+	if state == nil || state.Completed {
+		return true
+	}
+	if !state.Failed {
+		return false
+	}
+	ownedBy := state.MigrationUID == migrationUID ||
+		(state.SourceState != nil && state.SourceState.MigrationUID == migrationUID) ||
+		(state.TargetState != nil && state.TargetState.MigrationUID == migrationUID)
+	return !ownedBy
+}
+
 func (c *Controller) initializeMigrateSourceState(migration *v1.VirtualMachineInstanceMigration, vmi *v1.VirtualMachineInstance) {
-	if vmi.Status.MigrationState == nil || vmi.IsMigrationCompleted() {
+	if isMigrationStateOver(vmi, migration.UID) {
 		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{}
 	}
 	if vmi.Status.MigrationState.SourceState == nil {
@@ -49,11 +66,15 @@ func (c *Controller) initializeMigrateSourceState(migration *v1.VirtualMachineIn
 	vmi.Status.MigrationState.SourceState.VirtualMachineInstanceUID = &vmi.UID
 	vmi.Status.MigrationState.SourceState.DomainNamespace = &vmi.Namespace
 
-	vmi.Status.MigrationState.TargetState.SyncAddress = &migration.Spec.SendTo.ConnectURL
+	address := migration.Annotations[v1.MigrationPeerSyncAddressAnnotation]
+	if address == "" {
+		address = migration.Spec.SendTo.ConnectURL
+	}
+	vmi.Status.MigrationState.TargetState.SyncAddress = &address
 }
 
 func (c *Controller) initializeMigrateTargetState(migration *v1.VirtualMachineInstanceMigration, vmi *v1.VirtualMachineInstance) {
-	if vmi.Status.MigrationState == nil || vmi.IsMigrationCompleted() {
+	if isMigrationStateOver(vmi, migration.UID) {
 		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{}
 	}
 	if vmi.Status.MigrationState.TargetState == nil {
@@ -127,6 +148,27 @@ func (c *Controller) patchMigratedVolumesForDecentralizedMigration(vmi *v1.Virtu
 	return nil
 }
 
+// clearMigratedVolumesOfFailedSource drops the volumes a failed decentralized migration marked as migrated
+// while the VMI stays here: a later local migration would otherwise copy its shared volumes onto themselves.
+func (c *Controller) clearMigratedVolumesOfFailedSource(migration *v1.VirtualMachineInstanceMigration, vmi *v1.VirtualMachineInstance) error {
+	if vmi == nil || !migration.IsDecentralizedSource() || migration.Status.Phase != v1.MigrationFailed || len(vmi.Status.MigratedVolumes) == 0 {
+		return nil
+	}
+	state := vmi.Status.MigrationState
+	if state == nil || state.SourceState == nil || state.SourceState.MigrationUID != migration.UID {
+		return nil
+	}
+	patchBytes, err := patch.New(
+		patch.WithTest("/status/migratedVolumes", vmi.Status.MigratedVolumes),
+		patch.WithRemove("/status/migratedVolumes"),
+	).GeneratePayload()
+	if err != nil {
+		return err
+	}
+	_, err = c.clientset.VirtualMachineInstance(vmi.Namespace).Patch(context.Background(), vmi.Name, types.JSONPatchType, patchBytes, metav1.PatchOptions{})
+	return err
+}
+
 func (c *Controller) updateVMIMigrationSourceWithPodInfo(migration *v1.VirtualMachineInstanceMigration, vmi *v1.VirtualMachineInstance) error {
 	if !migration.IsDecentralized() {
 		return nil
@@ -153,7 +195,9 @@ func (c *Controller) updateVMIMigrationSourceWithPodInfo(migration *v1.VirtualMa
 }
 
 func (c *Controller) handlePostHandoffMigrationCancel(migration *v1.VirtualMachineInstanceMigration, vmi *v1.VirtualMachineInstance) error {
-	if !vmi.IsDecentralizedMigration() {
+	// Ask the migration, not the VMI: a VMI that arrived by a decentralized migration keeps its sync
+	// addresses, and its pod is the running one when a later local migration is canceled.
+	if !migration.IsDecentralized() {
 		// Do not delete the pod if it is not a decentralized migration
 		return nil
 	}

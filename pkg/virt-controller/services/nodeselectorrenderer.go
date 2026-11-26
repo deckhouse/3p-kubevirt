@@ -8,6 +8,7 @@ import (
 	k8sv1 "k8s.io/api/core/v1"
 	v1 "kubevirt.io/api/core/v1"
 
+	"kubevirt.io/kubevirt/pkg/util"
 	"kubevirt.io/kubevirt/pkg/virt-controller/watch/topology"
 )
 
@@ -29,6 +30,10 @@ type NodeSelectorRenderer struct {
 }
 
 type NodeSelectorRendererOption func(renderer *NodeSelectorRenderer)
+
+// DeckhouseVirtualizationPlatformGenericCPUModel is a name of additional empty CPU model for Discovery type of VMClass.
+const DeckhouseVirtualizationPlatformGenericCPUModel = "qemu64"
+const DeckhouseVirtualizationPlatformLegacyGenericCPUModel = "kvm64"
 
 func NewNodeSelectorRenderer(
 	vmiNodeSelectors map[string]string,
@@ -58,7 +63,8 @@ func (nsr *NodeSelectorRenderer) Render() map[string]string {
 	if nsr.hyperv {
 		maps.Copy(nsr.podNodeSelectors, hypervNodeSelectors(nsr.vmiFeatures))
 	}
-	if nsr.cpuModelLabel != "" && nsr.cpuModelLabel != cpuModelLabel(v1.CPUModeHostModel) && nsr.cpuModelLabel != cpuModelLabel(v1.CPUModeHostPassthrough) {
+	// Prevent adding node selector for host-model, host-passthrough and an empty CPU model.
+	if nsr.cpuModelLabel != "" && nsr.cpuModelLabel != cpuModelLabel(v1.CPUModeHostModel) && nsr.cpuModelLabel != cpuModelLabel(v1.CPUModeHostPassthrough) && nsr.cpuModelLabel != cpuModelLabel(DeckhouseVirtualizationPlatformGenericCPUModel) && nsr.cpuModelLabel != cpuModelLabel(DeckhouseVirtualizationPlatformLegacyGenericCPUModel) {
 		nsr.enableSelectorLabel(nsr.cpuModelLabel)
 	}
 
@@ -189,13 +195,21 @@ func cpuModelLabel(cpuModel string) string {
 	return v1.CPUModelLabel + cpuModel
 }
 
+// CPUFeatureLabelsFromCPUFeatures returns the node labels that the required CPU features of the VMI need.
+// The arch-capabilities features of a VMI that runs with a machine type keeping them are left out: the nodes
+// do not advertise them on QEMU 10.1 and newer, while the migration target provides them through the machine type.
 func CPUFeatureLabelsFromCPUFeatures(vmi *v1.VirtualMachineInstance) []string {
 	var labels []string
 	if vmi.Spec.Domain.CPU != nil && vmi.Spec.Domain.CPU.Features != nil {
+		skipArchCapabilities := vmi.Status.Machine != nil && util.MachineTypeKeepsArchCapabilities(vmi.Status.Machine.Type)
 		for _, feature := range vmi.Spec.Domain.CPU.Features {
-			if feature.Policy == "" || feature.Policy == "require" {
-				labels = append(labels, v1.CPUFeatureLabel+feature.Name)
+			if feature.Policy != "" && feature.Policy != "require" {
+				continue
 			}
+			if skipArchCapabilities && util.IsArchCapabilitiesCPUFeature(feature.Name) {
+				continue
+			}
+			labels = append(labels, v1.CPUFeatureLabel+feature.Name)
 		}
 	}
 	return labels

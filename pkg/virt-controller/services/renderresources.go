@@ -2,6 +2,7 @@ package services
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -11,8 +12,10 @@ import (
 
 	k8sv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+
 	v1 "kubevirt.io/api/core/v1"
 
+	"kubevirt.io/kubevirt/pkg/hypervisor/kvm"
 	netvmispec "kubevirt.io/kubevirt/pkg/network/vmispec"
 	"kubevirt.io/kubevirt/pkg/util"
 	"kubevirt.io/kubevirt/pkg/util/hardware"
@@ -52,6 +55,18 @@ func NewVMIResourceRule(p resourcePredicate, option ResourceRendererOption) VMIR
 
 func doesVMIRequireDedicatedCPU(vmi *v1.VirtualMachineInstance) bool {
 	return vmi.IsCPUDedicated()
+}
+
+func doesVMIRequireFractionCPU(vmi *v1.VirtualMachineInstance) bool {
+	return vmi.IsCPUFractioned()
+}
+
+// doesSpecifyAnyCPUConstraints returns true whether VMI spec has one of explicit CPU resources constraints:
+// - CPU dedication flag.
+// - CPU cores fraction in the annotation.
+// - CPU resources requests and limits.
+func doesSpecifyAnyCPUConstraints(vmi *v1.VirtualMachineInstance) bool {
+	return doesVMIRequireDedicatedCPU(vmi) || doesVMIRequireFractionCPU(vmi) || vmi.HasCPUResourcesConstraints()
 }
 
 func NewResourceRenderer(vmLimits k8sv1.ResourceList, vmRequests k8sv1.ResourceList, options ...ResourceRendererOption) *ResourceRenderer {
@@ -146,6 +161,56 @@ func WithoutDedicatedCPU(vmi *v1.VirtualMachineInstance, cpuAllocationRatio int,
 	}
 }
 
+// WithCPUFractionRequests sets cpu requests as a fraction percent of a total cpu count.
+func WithCPUFractionRequests(vmi *v1.VirtualMachineInstance, cpuFraction int) ResourceRendererOption {
+	return func(renderer *ResourceRenderer) {
+		cpu := vmi.Spec.Domain.CPU
+		vcpus := calcVCPUs(cpu)
+		ioThreadCPUs := getIOThreadsCount(vmi) // Get IO thread count
+		totalCPUs := vcpus + ioThreadCPUs      // Include IO threads
+		if totalCPUs != 0 {
+			requestsFraction := CalculateCPURequestsFraction(totalCPUs, cpuFraction)
+
+			renderer.calculatedRequests[k8sv1.ResourceCPU] = resource.MustParse(requestsFraction)
+			renderer.calculatedLimits[k8sv1.ResourceCPU] = *resource.NewQuantity(totalCPUs, resource.DecimalSI)
+		}
+	}
+}
+
+// CalculateCPURequestsFraction returns scaled totalCPUs in milli quantity if fraction is lower than 100.
+// Fraction is a percent of totalCPUs.
+// It returns totalCPUs number as a string if fraction is 100 or lower than 1.
+//
+// See GetScaledValueFromIntOrPercent from "k8s.io/apimachinery/pkg/util/intstr" package.
+func CalculateCPURequestsFraction(totalCPUs int64, cpuFraction int) string {
+	if cpuFraction <= 0 || cpuFraction > 100 {
+		cpuFraction = 100
+	}
+	if cpuFraction == 100 {
+		return fmt.Sprintf("%d", totalCPUs)
+	}
+
+	// Use multiplier to calculate fraction of millis.
+	total := totalCPUs * 1000
+	// Round up, to always return integer number of millis.
+	value := int64(math.Ceil(float64(cpuFraction) * float64(total) / 100))
+	return fmt.Sprintf("%dm", value)
+}
+
+// EnsureCPULimits sets CPU resources limits equal to requests with exception if
+// limits already set to greater value then requests.
+func EnsureCPULimits(vmi *v1.VirtualMachineInstance) ResourceRendererOption {
+	return func(renderer *ResourceRenderer) {
+		memoryRequest := renderer.vmRequests[k8sv1.ResourceCPU]
+		if memoryLimit, ok := renderer.vmLimits[k8sv1.ResourceCPU]; ok {
+			if memoryLimit.Cmp(memoryRequest) == 1 {
+				return
+			}
+		}
+		renderer.vmLimits[k8sv1.ResourceCPU] = renderer.vmRequests[k8sv1.ResourceCPU]
+	}
+}
+
 func WithGPUsDevicePlugins(gpus []v1.GPU) ResourceRendererOption {
 	return func(r *ResourceRenderer) {
 		res := r.ResourceRequirements()
@@ -188,9 +253,20 @@ func WithHostDevicesDevicePlugins(hostDevices []v1.HostDevice) ResourceRendererO
 }
 
 // WithHostDevicesDRA adds ResourceClaims for HostDevices provisioned via DRA.
-func WithHostDevicesDRA(hostDevices []v1.HostDevice) ResourceRendererOption {
+func WithHostDevicesDRA(hostDevices []v1.HostDevice, resourceClaims []v1.VirtualMachineInstanceResourceClaim) ResourceRendererOption {
+	hotpluggable := make(map[string]struct{})
+	for _, claim := range resourceClaims {
+		if claim.Hotpluggable {
+			hotpluggable[claim.Name] = struct{}{}
+		}
+	}
+
 	return func(r *ResourceRenderer) {
 		for _, hd := range hostDevices {
+			if _, ok := hotpluggable[hd.Name]; ok {
+				// Hotpluggable devices are claimed by the attachment pod, not by the compute container.
+				continue
+			}
 			if hd.DeviceName == "" && hd.ClaimRequest != nil {
 				claim := k8sv1.ResourceClaim{
 					Name:    hd.ClaimRequest.ClaimName,
@@ -308,12 +384,40 @@ func WithMemoryOverhead(guestResourceSpec v1.ResourceRequirements, memoryOverhea
 	}
 }
 
+func WithMemoryLimitsOverhead(memoryLimitsOverhead resource.Quantity) ResourceRendererOption {
+	return func(renderer *ResourceRenderer) {
+		if memoryLimit, ok := renderer.vmLimits[k8sv1.ResourceMemory]; ok {
+			memoryLimit.Add(memoryLimitsOverhead)
+			renderer.vmLimits[k8sv1.ResourceMemory] = memoryLimit
+		}
+	}
+}
+
 func WithAutoMemoryLimits(namespace string, namespaceStore cache.Store) ResourceRendererOption {
 	return func(renderer *ResourceRenderer) {
 		requestRatio := getMemoryLimitsRatio(namespace, namespaceStore)
 		memoryRequest := renderer.vmRequests[k8sv1.ResourceMemory]
 		value := int64(float64(memoryRequest.Value()) * requestRatio)
 		renderer.calculatedLimits[k8sv1.ResourceMemory] = *resource.NewQuantity(value, memoryRequest.Format)
+	}
+}
+
+// EnsureMemoryLimits sets resources limits equal to requests with exception if
+// limits already set to greater value then requests.
+func EnsureMemoryLimits() ResourceRendererOption {
+	return func(renderer *ResourceRenderer) {
+		memoryRequest := renderer.vmRequests[k8sv1.ResourceMemory]
+		if memoryLimit, ok := renderer.vmLimits[k8sv1.ResourceMemory]; ok {
+			if memoryLimit.Cmp(memoryRequest) == 1 {
+				return
+			}
+		}
+		if memoryLimit, ok := renderer.calculatedLimits[k8sv1.ResourceMemory]; ok {
+			if memoryLimit.Cmp(memoryRequest) == 1 {
+				return
+			}
+		}
+		renderer.vmLimits[k8sv1.ResourceMemory] = renderer.vmRequests[k8sv1.ResourceMemory]
 	}
 }
 
@@ -416,6 +520,26 @@ func copyResources(srcResources, dstResources k8sv1.ResourceList) {
 	}
 }
 
+// GetMemoryLimitsOverhead computes the estimation of additional
+// memory limit needed for the domain to operate properly.
+//
+// This includes the memory needed temporarily to perform
+// certain operations:
+// - VM migration with disks.
+//
+// The return value is an overhead memory quantity for memory limits.
+//
+// Note: This is the best estimation based on experiments
+// and may not be 100% accurate.
+func GetMemoryLimitsOverhead(vmi *v1.VirtualMachineInstance) resource.Quantity {
+	overhead := *resource.NewScaledQuantity(0, resource.Kilo)
+
+	// Add disks overhead for memory limits.
+	kvm.AddDisksOverheads(vmi, nil, &overhead)
+
+	return overhead
+}
+
 // Request a resource by name. This function bumps the number of resources,
 // both its limits and requests attributes.
 //
@@ -489,6 +613,18 @@ func WithVirtualizationResources(virtResources k8sv1.ResourceList) ResourceRende
 	return func(renderer *ResourceRenderer) {
 		copyResources(virtResources, renderer.vmLimits)
 	}
+}
+
+func parseCPUFraction(vmi *v1.VirtualMachineInstance) (int, error) {
+	cpuFractionStr, hasAnnotation := vmi.Annotations[v1.CPUResourcesRequestsFraction]
+	if !hasAnnotation || cpuFractionStr == "" {
+		return 0, nil
+	}
+	intVal, err := strconv.Atoi(cpuFractionStr)
+	if err != nil {
+		return 0, fmt.Errorf("parse CPU fraction: %w", err)
+	}
+	return intVal, nil
 }
 
 func validatePermittedHostDevices(spec *v1.VirtualMachineInstanceSpec, config *virtconfig.ClusterConfig) error {

@@ -218,7 +218,7 @@ func (c *WorkloadUpdateController) updateVmi(_, obj interface{}) {
 		return
 	}
 
-	if !(isHotplugInProgress(vmi) || isVolumesUpdateInProgress(vmi)) ||
+	if !(isHotplugInProgress(vmi) || isVolumesUpdateInProgress(vmi) || isNodePlacementInProgress(vmi)) ||
 		migrationutils.IsMigrating(vmi) {
 		return
 	}
@@ -318,6 +318,10 @@ func (c *WorkloadUpdateController) isOutdated(vmi *virtv1.VirtualMachineInstance
 }
 
 func isHotplugInProgress(vmi *virtv1.VirtualMachineInstance) bool {
+	// Migration is not required if hotplug is handled via the in-place resize API.
+	if _, exists := vmi.Annotations[virtv1.VirtualMachineInstanceInPlaceResizeInProgressAnn]; exists {
+		return false
+	}
 	condManager := controller.NewVirtualMachineInstanceConditionManager()
 	return condManager.HasCondition(vmi, virtv1.VirtualMachineInstanceVCPUChange) ||
 		condManager.HasConditionWithStatus(vmi, virtv1.VirtualMachineInstanceMemoryChange, k8sv1.ConditionTrue) ||
@@ -327,6 +331,11 @@ func isHotplugInProgress(vmi *virtv1.VirtualMachineInstance) bool {
 func isVolumesUpdateInProgress(vmi *virtv1.VirtualMachineInstance) bool {
 	return controller.NewVirtualMachineInstanceConditionManager().HasConditionWithStatus(vmi,
 		virtv1.VirtualMachineInstanceVolumesChange, k8sv1.ConditionTrue)
+}
+
+func isNodePlacementInProgress(vmi *virtv1.VirtualMachineInstance) bool {
+	return controller.NewVirtualMachineInstanceConditionManager().HasConditionWithStatus(vmi,
+		virtv1.VirtualMachineInstanceNodePlacementNotMatched, k8sv1.ConditionTrue)
 }
 
 func (c *WorkloadUpdateController) doesRequireMigration(vmi *virtv1.VirtualMachineInstance) bool {
@@ -342,6 +351,9 @@ func (c *WorkloadUpdateController) doesRequireMigration(vmi *virtv1.VirtualMachi
 	if isVolumesUpdateInProgress(vmi) {
 		return true
 	}
+	if isNodePlacementInProgress(vmi) {
+		return true
+	}
 
 	return false
 }
@@ -355,6 +367,9 @@ func (c *WorkloadUpdateController) shouldAbortMigration(vmi *virtv1.VirtualMachi
 		return false
 	}
 	if isVolumesUpdateInProgress(vmi) {
+		return false
+	}
+	if isNodePlacementInProgress(vmi) {
 		return false
 	}
 	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.TargetNodeDomainReadyTimestamp != nil {

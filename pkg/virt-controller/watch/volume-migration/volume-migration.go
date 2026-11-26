@@ -28,13 +28,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
+
 	"kubevirt.io/client-go/kubecli"
 	"kubevirt.io/client-go/log"
 
 	k8sv1 "k8s.io/api/core/v1"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+
 	v1 "kubevirt.io/api/core/v1"
 	virtv1 "kubevirt.io/api/core/v1"
-	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	"kubevirt.io/kubevirt/pkg/apimachinery/patch"
 	"kubevirt.io/kubevirt/pkg/controller"
@@ -217,12 +219,21 @@ func ValidateVolumes(vmi *virtv1.VirtualMachineInstance, vm *virtv1.VirtualMachi
 	return nil
 }
 
-// VolumeMigrationCancel cancels the volume migraton
+// VolumeMigrationCancel cancels the volume migration
 func VolumeMigrationCancel(clientset kubecli.KubevirtClient, vmi *virtv1.VirtualMachineInstance, vm *virtv1.VirtualMachine) (bool, error) {
-	if !IsVolumeMigrating(vmi) || !changeMigratedVolumes(vmi, vm) {
+	if !IsVolumeMigrating(vmi) {
 		return false, nil
 	}
-	// A volumem migration can be canceled only if the original set of volumes is restored
+	if migratedVolumesInVMISpecMatchSource(vmi) {
+		if migratedVolumesInVMSpecMatchDestination(vmi, vm) {
+			return false, nil
+		}
+		return true, cancelVolumeMigration(clientset, vmi)
+	}
+	if !migrationVolumesChanged(vmi, vm) {
+		return false, nil
+	}
+	// A volume migration can be canceled only if the original set of volumes is restored
 	if revertedToOldVolumes(vmi, vm) {
 		vmiCopy, err := PatchVMIVolumes(clientset, vmi, vm)
 		if err != nil {
@@ -234,7 +245,35 @@ func VolumeMigrationCancel(clientset kubecli.KubevirtClient, vmi *virtv1.Virtual
 	return true, fmt.Errorf(InvalidUpdateErrMsg)
 }
 
-func changeMigratedVolumes(vmi *virtv1.VirtualMachineInstance, vm *virtv1.VirtualMachine) bool {
+func migratedVolumesInVMISpecMatchSource(vmi *virtv1.VirtualMachineInstance) bool {
+	volumes := storagetypes.GetVolumesByName(&vmi.Spec)
+	for _, migVol := range vmi.Status.MigratedVolumes {
+		if migVol.SourcePVCInfo == nil {
+			return false
+		}
+		volume, ok := volumes[migVol.VolumeName]
+		if !ok || storagetypes.PVCNameFromVirtVolume(volume) != migVol.SourcePVCInfo.ClaimName {
+			return false
+		}
+	}
+	return len(vmi.Status.MigratedVolumes) > 0
+}
+
+func migratedVolumesInVMSpecMatchDestination(vmi *virtv1.VirtualMachineInstance, vm *virtv1.VirtualMachine) bool {
+	volumes := storagetypes.GetVolumesByName(&vm.Spec.Template.Spec)
+	for _, migVol := range vmi.Status.MigratedVolumes {
+		if migVol.DestinationPVCInfo == nil {
+			return false
+		}
+		volume, ok := volumes[migVol.VolumeName]
+		if !ok || storagetypes.PVCNameFromVirtVolume(volume) != migVol.DestinationPVCInfo.ClaimName {
+			return false
+		}
+	}
+	return len(vmi.Status.MigratedVolumes) > 0
+}
+
+func migrationVolumesChanged(vmi *virtv1.VirtualMachineInstance, vm *virtv1.VirtualMachine) bool {
 	updatedVols := updatedVolumesMapping(vmi, vm)
 	for _, migVol := range vmi.Status.MigratedVolumes {
 		if _, ok := updatedVols[migVol.VolumeName]; ok {

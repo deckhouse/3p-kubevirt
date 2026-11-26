@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/kubectl/pkg/cmd/util/podcmd"
+
 	v1 "kubevirt.io/api/core/v1"
 	exportv1 "kubevirt.io/api/export/v1"
 	"kubevirt.io/client-go/kubecli"
@@ -71,18 +72,36 @@ import (
 )
 
 const (
-	containerDisks          = "container-disks"
-	hotplugDisks            = "hotplug-disks"
-	hookSidecarSocks        = "hook-sidecar-sockets"
-	pluginSocketsVolumeName = "kubevirt-plugin-sockets"
-	pluginSocketsDir        = "/var/run/kubevirt-plugin"
-	varRun                  = "/var/run"
-	virtBinDir              = "virt-bin-share-dir"
-	hotplugDisk             = "hotplug-disk"
-	virtExporter            = "virt-exporter"
+	containerDisks               = "container-disks"
+	hotplugDisks                 = "hotplug-disks"
+	hookSidecarSocks             = "hook-sidecar-sockets"
+	pluginSocketsVolumeName      = "kubevirt-plugin-sockets"
+	pluginSocketsDir             = "/var/run/kubevirt-plugin"
+	varRun                       = "/var/run"
+	virtBinDir                   = "virt-bin-share-dir"
+	hotplugDisk                  = "d8v-hotplug-disk"
+	virtExporter                 = "virt-exporter"
+	hotplugContainerDisks        = "hotplug-container-disks"
+	HotplugContainerDisk         = "hotplug-container-disk-"
+	varLog                       = "/var/log"
+	etcLibvirt                   = "/etc/libvirt"
+	varLibLibvirt                = "/var/lib/libvirt"
+	varCacheLibvirt              = "/var/cache/libvirt"
+	tmp                          = "/tmp"
+	varLibSWTPMLocalCA           = "/var/lib/swtpm-localca"
+	devBusUsb                    = "/dev/bus/usb"
+	varLogVolumeName             = "var-log"
+	etcLibvirtVolumeName         = "etc-libvirt"
+	varLibLibvirtVolumeName      = "var-lib-libvirt"
+	varCacheLibvirtVolumeName    = "var-cache-libvirt"
+	varRunVolumeName             = "var-run"
+	tmpVolumeName                = "tmp"
+	varLibSWTPMLocalCAVolumeName = "var-lib-swtpm-localca"
+	devBusUsbVolumeName          = "dev-bus-usb"
 )
 
-const K8sDevicePrefix = "devices.kubevirt.io"
+const K8sDevicePrefix = "devices.virtualization.deckhouse.io"
+const KvmDevice = K8sDevicePrefix + "/kvm"
 const TunDevice = K8sDevicePrefix + "/tun"
 const VhostNetDevice = K8sDevicePrefix + "/vhost-net"
 const VhostVsockDevice = K8sDevicePrefix + "/vhost-vsock"
@@ -334,14 +353,20 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	memoryOverhead := CalculateMemoryOverhead(t.clusterConfig, t.netMemoryCalculator, vmi, t.launcherHypervisorResources)
-	targetPod, err := t.renderLaunchManifest(vmi, reproducibleImageIDs, backendStoragePVCName, false, memoryOverhead)
+
+	vmiCopy := vmi.DeepCopy()
+	if sourceLauncherRunAsUser(sourcePod) == util.RootUser {
+		vmiCopy.Status.RuntimeUser = util.RootUser
+	}
+
+	memoryOverhead := CalculateMemoryOverhead(t.clusterConfig, t.netMemoryCalculator, vmiCopy, t.launcherHypervisorResources)
+	targetPod, err := t.renderLaunchManifest(vmiCopy, reproducibleImageIDs, backendStoragePVCName, false, memoryOverhead)
 	if err != nil {
 		return nil, err
 	}
 
 	if t.netTargetAnnotationsGenerator != nil {
-		netAnnotations, err := t.netTargetAnnotationsGenerator.GenerateFromSource(vmi, sourcePod)
+		netAnnotations, err := t.netTargetAnnotationsGenerator.GenerateFromSource(vmiCopy, sourcePod)
 		if err != nil {
 			return nil, err
 		}
@@ -350,6 +375,13 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 	}
 
 	return targetPod, err
+}
+
+func sourceLauncherRunAsUser(sourcePod *k8sv1.Pod) int64 {
+	if sourcePod != nil && sourcePod.Spec.SecurityContext != nil && sourcePod.Spec.SecurityContext.RunAsUser != nil {
+		return *sourcePod.Spec.SecurityContext.RunAsUser
+	}
+	return util.RootUser
 }
 
 func (t *TemplateService) RenderLaunchManifest(vmi *v1.VirtualMachineInstance) (*k8sv1.Pod, error) {
@@ -453,11 +485,9 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 	if tempPod {
 		logger := log.DefaultLogger()
 		logger.Infof("RUNNING doppleganger pod for %s", vmi.Name)
-		command = []string{"/bin/bash",
-			"-c",
-			"echo", "bound PVCs"}
+		command = []string{"temp_pod"}
 	} else {
-		command = []string{"/usr/bin/virt-launcher-monitor",
+		command = []string{"/usr/bin/tini", "--", "/usr/bin/virt-launcher-monitor",
 			"--qemu-timeout", generateQemuTimeoutWithJitter(t.launcherQemuTimeout),
 			"--name", domain,
 			"--uid", string(vmi.UID),
@@ -714,9 +744,42 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		}
 
 	}
+
+	// Set ReadOnlyRootFilesystem
+	setReadOnlyRootFilesystem := func(ctrs []k8sv1.Container) {
+		for i := range ctrs {
+			ctr := &ctrs[i]
+			if ctr.SecurityContext == nil {
+				ctr.SecurityContext = &k8sv1.SecurityContext{}
+			}
+			ctr.SecurityContext.ReadOnlyRootFilesystem = pointer.P(true)
+		}
+	}
+	setReadOnlyRootFilesystem(initContainers)
+	setReadOnlyRootFilesystem(containers)
+
+	// The pod-level profile is inherited by the containers at runtime, but a container
+	// that does not carry it explicitly still reads as unconfined in a manifest audit.
+	setSeccompProfile := func(ctrs []k8sv1.Container) {
+		if podSeccompProfile == nil {
+			return
+		}
+		for i := range ctrs {
+			ctr := &ctrs[i]
+			if ctr.SecurityContext == nil {
+				ctr.SecurityContext = &k8sv1.SecurityContext{}
+			}
+			if ctr.SecurityContext.SeccompProfile == nil {
+				ctr.SecurityContext.SeccompProfile = podSeccompProfile.DeepCopy()
+			}
+		}
+	}
+	setSeccompProfile(initContainers)
+	setSeccompProfile(containers)
+
 	pod := k8sv1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "virt-launcher-" + domain + "-",
+			GenerateName: "d8v-vm-" + domain + "-",
 			Labels:       podLabels(vmi, hostName),
 			Annotations:  podAnnotations,
 			OwnerReferences: []metav1.OwnerReference{
@@ -731,7 +794,6 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 			RestartPolicy:                 k8sv1.RestartPolicyNever,
 			Containers:                    containers,
 			InitContainers:                initContainers,
-			NodeSelector:                  t.newNodeSelectorRenderer(vmi).Render(),
 			Volumes:                       volumeRenderer.Volumes(),
 			ImagePullSecrets:              imagePullSecrets,
 			DNSConfig:                     vmi.Spec.DNSConfig,
@@ -739,9 +801,8 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 			ReadinessGates:                readinessGates(),
 			EnableServiceLinks:            &enableServiceLinks,
 			SchedulerName:                 vmi.Spec.SchedulerName,
-			Tolerations:                   vmi.Spec.Tolerations,
 			TopologySpreadConstraints:     vmi.Spec.TopologySpreadConstraints,
-			ResourceClaims:                drautil.ToPodResourceClaims(vmi.Spec.ResourceClaims),
+			ResourceClaims:                drautil.ToPodResourceClaims(withoutHotplugResourceClaims(vmi.Spec.ResourceClaims)),
 		},
 	}
 
@@ -757,11 +818,10 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		pod.Spec.PriorityClassName = vmi.Spec.PriorityClassName
 	}
 
-	if vmi.Spec.Affinity != nil {
-		pod.Spec.Affinity = vmi.Spec.Affinity.DeepCopy()
-	}
-
-	setNodeAffinityForPod(vmi, &pod)
+	placement := RenderPodPlacement(t.clusterConfig, vmi)
+	pod.Spec.NodeSelector = placement.Spec.NodeSelector
+	pod.Spec.Tolerations = placement.Spec.Tolerations
+	pod.Spec.Affinity = placement.Spec.Affinity
 	if err := setPersistentReservationAntiAffinity(vmi, &pod, t.persistentVolumeClaimStore); err != nil {
 		return nil, err
 	}
@@ -796,12 +856,41 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 	return &pod, nil
 }
 
-func (t *TemplateService) newNodeSelectorRenderer(vmi *v1.VirtualMachineInstance) *NodeSelectorRenderer {
+// RenderPodNodeSelectors returns the node selectors the virt-launcher pod of
+// the given VMI will be scheduled with. The tsc-frequency selector is only
+// included when the VMI already carries TSC topology hints.
+func RenderPodNodeSelectors(clusterConfig *virtconfig.ClusterConfig, vmi *v1.VirtualMachineInstance) map[string]string {
+	return newNodeSelectorRenderer(clusterConfig, vmi).Render()
+}
+
+// RenderPodPlacement returns a Pod carrying the rules that decide which node can take the
+// virt-launcher pod of the given VMI: its node selector, its tolerations and its affinity. Nothing
+// else of the manifest is filled in, so a caller that only asks about the placement does not pay for
+// rendering the containers, the volumes and the resources of a whole pod.
+//
+// renderLaunchManifest builds the placement of the real pod through this very function, so the two
+// cannot come to tell a different story about where the machine may run.
+func RenderPodPlacement(clusterConfig *virtconfig.ClusterConfig, vmi *v1.VirtualMachineInstance) *k8sv1.Pod {
+	pod := &k8sv1.Pod{
+		Spec: k8sv1.PodSpec{
+			NodeSelector: newNodeSelectorRenderer(clusterConfig, vmi).Render(),
+			Tolerations:  vmi.Spec.Tolerations,
+		},
+	}
+	if vmi.Spec.Affinity != nil {
+		pod.Spec.Affinity = vmi.Spec.Affinity.DeepCopy()
+	}
+	setNodeAffinityForPod(vmi, pod)
+
+	return pod
+}
+
+func newNodeSelectorRenderer(clusterConfig *virtconfig.ClusterConfig, vmi *v1.VirtualMachineInstance) *NodeSelectorRenderer {
 	var opts []NodeSelectorRendererOption
 	if vmi.IsCPUDedicated() {
 		opts = append(opts, WithDedicatedCPU())
 	}
-	if t.clusterConfig.HypervStrictCheckEnabled() {
+	if clusterConfig.HypervStrictCheckEnabled() {
 		opts = append(opts, WithHyperv(vmi.Spec.Domain.Features))
 	}
 
@@ -855,13 +944,13 @@ func (t *TemplateService) newNodeSelectorRenderer(vmi *v1.VirtualMachineInstance
 		opts = append(opts, WithTDXSelector())
 	}
 
-	if t.clusterConfig.CrossArchitectureVirtualizationEnabled() && vmi.Spec.Architecture != "" {
+	if clusterConfig.CrossArchitectureVirtualizationEnabled() && vmi.Spec.Architecture != "" {
 		opts = append(opts, WithoutNativeArchSelector())
 	}
 
 	return NewNodeSelectorRenderer(
 		vmi.Spec.NodeSelector,
-		t.clusterConfig.GetNodeSelectors(),
+		clusterConfig.GetNodeSelectors(),
 		vmi.Spec.Architecture,
 		opts...,
 	)
@@ -923,7 +1012,7 @@ func newSidecarContainerRenderer(sidecarName string, vmiSpec *v1.VirtualMachineI
 }
 
 func (t *TemplateService) newInitContainerRenderer(vmiSpec *v1.VirtualMachineInstance, initContainerVolumeMount k8sv1.VolumeMount, initContainerResources k8sv1.ResourceRequirements, userId int64) *ContainerSpecRenderer {
-	const containerDisk = "container-disk-binary"
+	const containerDisk = "d8v-container-disk-binary"
 	cpInitContainerOpts := []Option{
 		WithVolumeMounts(initContainerVolumeMount),
 		WithResourceRequirements(initContainerResources),
@@ -958,7 +1047,7 @@ func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstanc
 		computeContainerOpts = append(computeContainerOpts, WithLivelinessProbe(vmi))
 	}
 
-	const computeContainerName = "compute"
+	const computeContainerName = "d8v-compute"
 	containerRenderer := NewContainerSpecRenderer(
 		computeContainerName, t.launcherImage, t.clusterConfig.GetImagePullPolicy(), computeContainerOpts...)
 	return containerRenderer
@@ -1032,7 +1121,12 @@ func (t *TemplateService) newResourceRenderer(vmi *v1.VirtualMachineInstance, ne
 		return nil, err
 	}
 
-	options := append(baseOptions, t.VMIResourcePredicates(vmi, networkToResourceMap, memoryOverhead).Apply()...)
+	cpuFraction, err := parseCPUFraction(vmi)
+	if err != nil {
+		return nil, err
+	}
+
+	options := append(baseOptions, t.VMIResourcePredicates(vmi, networkToResourceMap, memoryOverhead, cpuFraction).Apply()...)
 	return NewResourceRenderer(vmiResources.Limits, vmiResources.Requests, options...), nil
 }
 
@@ -1074,11 +1168,109 @@ func sidecarContainerName(i int) string {
 	return fmt.Sprintf("hook-sidecar-%d", i)
 }
 
-func (t *TemplateService) RenderHotplugAttachmentPodTemplate(volumes []*v1.Volume, ownerPod *k8sv1.Pod, vmi *v1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error) {
+func sidecarContainerHotplugContainerdDiskName(id int) string {
+	return fmt.Sprintf("%s%d", HotplugContainerDisk, id)
+}
+func sidecarContainerHotplugContainerdDiskVolumeName(name string) string {
+	return fmt.Sprintf("%s%s", HotplugContainerDisk, name)
+}
+
+func (t *TemplateService) containerForHotplugContainerDisk(ctrName, volName string, cd *v1.ContainerDiskSource, vmi *v1.VirtualMachineInstance) k8sv1.Container {
+	runUser := int64(util.NonRootUID)
+	sharedMount := k8sv1.MountPropagationHostToContainer
+	path := fmt.Sprintf("/path/%s", volName)
+	command := []string{"/init/usr/bin/container-disk"}
+	args := []string{"--copy-path", path}
+
+	return k8sv1.Container{
+		Name:      ctrName,
+		Image:     cd.Image,
+		Command:   command,
+		Args:      args,
+		Resources: hotplugContainerResourceRequirementsForVMI(t.clusterConfig),
+		SecurityContext: &k8sv1.SecurityContext{
+			AllowPrivilegeEscalation: pointer.P(false),
+			ReadOnlyRootFilesystem:   pointer.P(true),
+			RunAsNonRoot:             pointer.P(true),
+			RunAsUser:                &runUser,
+			SeccompProfile: &k8sv1.SeccompProfile{
+				Type: k8sv1.SeccompProfileTypeRuntimeDefault,
+			},
+			Capabilities: &k8sv1.Capabilities{
+				Drop: []k8sv1.Capability{"ALL"},
+			},
+			SELinuxOptions: &k8sv1.SELinuxOptions{
+				Type:  t.clusterConfig.GetSELinuxLauncherType(),
+				Level: "s0",
+			},
+		},
+		VolumeMounts: []k8sv1.VolumeMount{
+			initContainerVolumeMount(),
+			{
+				Name:             hotplugContainerDisks,
+				MountPath:        "/path",
+				MountPropagation: &sharedMount,
+			},
+		},
+	}
+}
+
+func (t *TemplateService) RenderMigrationHotplugAttachmentPodTemplate(volumes []*v1.Volume, resourceClaims []*v1.VirtualMachineInstanceResourceClaim, ownerPod *k8sv1.Pod, vmi *v1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error) {
+	pod, err := t.RenderHotplugAttachmentPodTemplate(volumes, resourceClaims, ownerPod, vmi, claimMap)
+	if err != nil {
+		return nil, err
+	}
+
+	if vmi.Status.DeviceStatus == nil {
+		return pod, nil
+	}
+
+	strategy := v1.GetUSBMigrationStrategy(vmi)
+
+	switch strategy {
+	case v1.USBMigrationStrategyPrevent:
+		return pod, nil
+	case v1.USBMigrationStrategyDetach, v1.USBMigrationStrategyIgnore:
+	default:
+		return nil, fmt.Errorf("unknown host device migration strategy %v", strategy)
+	}
+
+	// delete non-migratable resource claims
+	deleteCandidates := make(map[string]struct{})
+	for _, deviceStatus := range vmi.Status.DeviceStatus.HostDeviceStatuses {
+		// skip non-usb devices
+		if deviceStatus.DeviceResourceClaimStatus == nil || deviceStatus.DeviceResourceClaimStatus.Attributes == nil || deviceStatus.DeviceResourceClaimStatus.Attributes.USBAddress == nil {
+			continue
+		}
+
+		if !deviceStatus.DeviceResourceClaimStatus.AllowMultipleAllocations || deviceStatus.DeviceResourceClaimStatus.BindsToNode {
+			deleteCandidates[deviceStatus.Name] = struct{}{}
+		}
+	}
+
+	if len(deleteCandidates) == 0 {
+		return pod, nil
+	}
+
+	if len(pod.Spec.ResourceClaims) > 0 {
+		pod.Spec.ResourceClaims = slices.DeleteFunc(pod.Spec.ResourceClaims, func(rc k8sv1.PodResourceClaim) bool {
+			_, ok := deleteCandidates[rc.Name]
+			return ok
+		})
+		pod.Spec.Containers[0].Resources.Claims = slices.DeleteFunc(pod.Spec.Containers[0].Resources.Claims, func(rc k8sv1.ResourceClaim) bool {
+			_, ok := deleteCandidates[rc.Name]
+			return ok
+		})
+	}
+
+	return pod, nil
+}
+
+func (t *TemplateService) RenderHotplugAttachmentPodTemplate(volumes []*v1.Volume, resourceClaims []*v1.VirtualMachineInstanceResourceClaim, ownerPod *k8sv1.Pod, vmi *v1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error) {
 	zero := int64(0)
 	runUser := int64(util.NonRootUID)
 	sharedMount := k8sv1.MountPropagationHostToContainer
-	command := []string{"/bin/sh", "-c", "/usr/bin/container-disk --copy-path /path/hp"}
+	command := []string{"/usr/bin/container-disk", "--copy-path", "/path/hp"}
 
 	tolerations := append(hotplugPodTolerations(), ownerPod.Spec.Tolerations...)
 
@@ -1090,7 +1282,7 @@ func (t *TemplateService) RenderHotplugAttachmentPodTemplate(volumes []*v1.Volum
 
 	pod := &k8sv1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "hp-volume-",
+			GenerateName: fmt.Sprintf("d8v-hp-%s-", vmi.Name),
 			OwnerReferences: []metav1.OwnerReference{
 				*metav1.NewControllerRef(ownerPod, schema.GroupVersionKind{
 					Group:   k8sv1.SchemeGroupVersion.Group,
@@ -1099,7 +1291,10 @@ func (t *TemplateService) RenderHotplugAttachmentPodTemplate(volumes []*v1.Volum
 				}),
 			},
 			Labels: map[string]string{
-				v1.AppLabel: hotplugDisk,
+				v1.AppLabel:                            hotplugDisk,
+				v1.HeritageLabel:                       v1.HeritageValue,
+				"security.deckhouse.io/skip-pss-check": "true",
+				v1.ResourceQuotaExclusionLabel:         "true",
 			},
 		},
 		Spec: k8sv1.PodSpec{
@@ -1111,6 +1306,7 @@ func (t *TemplateService) RenderHotplugAttachmentPodTemplate(volumes []*v1.Volum
 					Resources: hotplugContainerResourceRequirementsForVMI(t.clusterConfig),
 					SecurityContext: &k8sv1.SecurityContext{
 						AllowPrivilegeEscalation: pointer.P(false),
+						ReadOnlyRootFilesystem:   pointer.P(true),
 						RunAsNonRoot:             pointer.P(true),
 						RunAsUser:                &runUser,
 						SeccompProfile: &k8sv1.SeccompProfile{
@@ -1155,7 +1351,46 @@ func (t *TemplateService) RenderHotplugAttachmentPodTemplate(volumes []*v1.Volum
 			Tolerations:                   tolerations,
 			Volumes:                       []k8sv1.Volume{emptyDirVolume(hotplugDisks)},
 			TerminationGracePeriodSeconds: &zero,
+			HostNetwork:                   true,
+			DNSPolicy:                     k8sv1.DNSClusterFirstWithHostNet,
+			PriorityClassName:             ownerPod.Spec.PriorityClassName,
 		},
+	}
+
+	t.addHotplugDevices(vmi, pod, resourceClaims)
+
+	first := true
+	for i, vol := range vmi.Spec.Volumes {
+		if vol.ContainerDisk == nil || !vol.ContainerDisk.Hotpluggable {
+			continue
+		}
+		ctrName := sidecarContainerHotplugContainerdDiskName(i)
+		volName := sidecarContainerHotplugContainerdDiskVolumeName(vol.Name)
+
+		annos := pod.GetAnnotations()
+		if annos == nil {
+			annos = make(map[string]string)
+		}
+		annos[ctrName] = vol.Name
+
+		pod.SetAnnotations(annos)
+		pod.Spec.Containers = append(pod.Spec.Containers, t.containerForHotplugContainerDisk(ctrName, volName, vol.ContainerDisk, vmi))
+		if first {
+			first = false
+			userId := int64(util.NonRootUID)
+			initContainerCommand := []string{"/usr/bin/cp",
+				"/usr/bin/container-disk",
+				"/init/usr/bin/container-disk",
+			}
+			pod.Spec.InitContainers = append(
+				pod.Spec.InitContainers,
+				t.newInitContainerRenderer(vmi,
+					initContainerVolumeMount(),
+					initContainerResourceRequirementsForVMI(vmi, v1.ContainerDisk, t.clusterConfig),
+					userId).Render(initContainerCommand))
+			pod.Spec.Volumes = append(pod.Spec.Volumes, emptyDirVolume(hotplugContainerDisks))
+			pod.Spec.Volumes = append(pod.Spec.Volumes, emptyDirVolume(virtBinDir))
+		}
 	}
 
 	err := matchSELinuxLevelOfVMI(pod, vmi)
@@ -1203,7 +1438,7 @@ func (t *TemplateService) RenderHotplugAttachmentPodTemplate(volumes []*v1.Volum
 			if !skipMount {
 				pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, k8sv1.VolumeMount{
 					Name:      volume.Name,
-					MountPath: fmt.Sprintf("/%s", volume.Name),
+					MountPath: fmt.Sprintf("/path/%s", volume.Name),
 				})
 			}
 		}
@@ -1212,17 +1447,46 @@ func (t *TemplateService) RenderHotplugAttachmentPodTemplate(volumes []*v1.Volum
 	return pod, nil
 }
 
+func (t *TemplateService) addHotplugDevices(vmi *v1.VirtualMachineInstance, pod *k8sv1.Pod, resourceClaims []*v1.VirtualMachineInstanceResourceClaim) {
+	if !t.clusterConfig.HotplugHostDevicesWithDRAEnabled() {
+		return
+	}
+	claims := make([]v1.VirtualMachineInstanceResourceClaim, len(resourceClaims))
+	resourceClaimNames := make(map[string]struct{})
+	for i, resourceClaim := range resourceClaims {
+		claims[i] = *resourceClaim
+		resourceClaimNames[resourceClaim.Name] = struct{}{}
+	}
+	if podResourceClaims := drautil.ToPodResourceClaims(claims); len(podResourceClaims) > 0 {
+		pod.Spec.ResourceClaims = podResourceClaims
+	}
+
+	for _, device := range vmi.Spec.Domain.Devices.HostDevices {
+		if _, ok := resourceClaimNames[device.Name]; !ok {
+			continue
+		}
+
+		if device.ClaimRequest == nil || device.ClaimRequest.RequestName == "" {
+			log.Log.Error(fmt.Sprintf("Skipping device %s with no claim request with request name", device.Name))
+			continue
+		}
+
+		pod.Spec.Containers[0].Resources.Claims = append(pod.Spec.Containers[0].Resources.Claims, k8sv1.ResourceClaim{
+			Name:    device.Name,
+			Request: device.ClaimRequest.RequestName,
+		})
+	}
+}
+
 func (t *TemplateService) RenderHotplugAttachmentTriggerPodTemplate(volume *v1.Volume, ownerPod *k8sv1.Pod, vmi *v1.VirtualMachineInstance, pvcName string, isBlock bool, tempPod bool) (*k8sv1.Pod, error) {
 	zero := int64(0)
 	runUser := int64(util.NonRootUID)
 	sharedMount := k8sv1.MountPropagationHostToContainer
 	var command []string
 	if tempPod {
-		command = []string{"/bin/bash",
-			"-c",
-			"exit", "0"}
+		command = []string{"temp_pod"}
 	} else {
-		command = []string{"/bin/sh", "-c", "/usr/bin/container-disk --copy-path /path/hp"}
+		command = []string{"/usr/bin/container-disk", "--copy-path", "/path/hp"}
 	}
 
 	annotationsList := make(map[string]string)
@@ -1236,7 +1500,7 @@ func (t *TemplateService) RenderHotplugAttachmentTriggerPodTemplate(volume *v1.V
 
 	pod := &k8sv1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "hp-volume-",
+			GenerateName: fmt.Sprintf("d8v-hp-%s-", vmi.Name),
 			OwnerReferences: []metav1.OwnerReference{
 				*metav1.NewControllerRef(ownerPod, schema.GroupVersionKind{
 					Group:   k8sv1.SchemeGroupVersion.Group,
@@ -1245,7 +1509,10 @@ func (t *TemplateService) RenderHotplugAttachmentTriggerPodTemplate(volume *v1.V
 				}),
 			},
 			Labels: map[string]string{
-				v1.AppLabel: hotplugDisk,
+				v1.AppLabel:                            hotplugDisk,
+				v1.HeritageLabel:                       v1.HeritageValue,
+				"security.deckhouse.io/skip-pss-check": "true",
+				v1.ResourceQuotaExclusionLabel:         "true",
 			},
 			Annotations: annotationsList,
 		},
@@ -1257,6 +1524,7 @@ func (t *TemplateService) RenderHotplugAttachmentTriggerPodTemplate(volume *v1.V
 					Command:   command,
 					Resources: hotplugContainerResourceRequirementsForVMI(t.clusterConfig),
 					SecurityContext: &k8sv1.SecurityContext{
+						ReadOnlyRootFilesystem:   pointer.P(true),
 						AllowPrivilegeEscalation: pointer.P(false),
 						RunAsNonRoot:             pointer.P(true),
 						RunAsUser:                &runUser,
@@ -1305,6 +1573,9 @@ func (t *TemplateService) RenderHotplugAttachmentTriggerPodTemplate(volume *v1.V
 				emptyDirVolume(hotplugDisks),
 			},
 			TerminationGracePeriodSeconds: &zero,
+			HostNetwork:                   true,
+			DNSPolicy:                     k8sv1.DNSClusterFirstWithHostNet,
+			PriorityClassName:             ownerPod.Spec.PriorityClassName,
 		},
 	}
 
@@ -1369,6 +1640,7 @@ func (t *TemplateService) RenderExporterManifest(vmExport *exportv1.VirtualMachi
 					},
 					SecurityContext: &k8sv1.SecurityContext{
 						AllowPrivilegeEscalation: pointer.P(false),
+						ReadOnlyRootFilesystem:   pointer.P(true),
 						Capabilities:             &k8sv1.Capabilities{Drop: []k8sv1.Capability{"ALL"}},
 					},
 					Resources: vmExportContainerResourceRequirements(t.clusterConfig),
@@ -1496,7 +1768,7 @@ func alignPodMultiCategorySecurity(pod *k8sv1.Pod, selinuxType string, dockerSEL
 		// feature gate to be set.
 		for i := range pod.Spec.Containers {
 			container := &pod.Spec.Containers[i]
-			if container.Name != "compute" {
+			if !strings.HasSuffix(container.Name, "compute") {
 				generateContainerSecurityContext(selinuxType, container)
 			}
 		}
@@ -1538,6 +1810,7 @@ func generateContainerSecurityContext(selinuxType string, container *k8sv1.Conta
 	}
 	container.SecurityContext.SELinuxOptions.Type = selinuxType
 	container.SecurityContext.SELinuxOptions.Level = "s0"
+	container.SecurityContext.ReadOnlyRootFilesystem = pointer.P(true)
 }
 
 func (t *TemplateService) generatePodAnnotations(vmi *v1.VirtualMachineInstance) (map[string]string, error) {
@@ -1546,7 +1819,7 @@ func (t *TemplateService) generatePodAnnotations(vmi *v1.VirtualMachineInstance)
 	}
 	maps.Copy(annotationsSet, filterVMIAnnotationsForPod(vmi.Annotations))
 
-	annotationsSet[podcmd.DefaultContainerAnnotationName] = "compute"
+	annotationsSet[podcmd.DefaultContainerAnnotationName] = "d8v-compute"
 
 	// Set this annotation now to indicate that the newly created virt-launchers will use
 	// unix sockets as a transport for migration
@@ -1634,7 +1907,8 @@ func (t *TemplateService) doesVMIRequireAutoCPULimits(vmi *v1.VirtualMachineInst
 	return false
 }
 
-func (t *TemplateService) VMIResourcePredicates(vmi *v1.VirtualMachineInstance, networkToResourceMap map[string]string, memoryOverhead resource.Quantity) VMIResourcePredicates {
+func (t *TemplateService) VMIResourcePredicates(vmi *v1.VirtualMachineInstance, networkToResourceMap map[string]string, memoryOverhead resource.Quantity, cpuFraction int) VMIResourcePredicates {
+	memoryLimitsOverhead := GetMemoryLimitsOverhead(vmi)
 	withCPULimits := t.doesVMIRequireAutoCPULimits(vmi)
 	additionalCPUs := uint32(0)
 	if vmi.Spec.Domain.IOThreadsPolicy != nil &&
@@ -1649,10 +1923,20 @@ func (t *TemplateService) VMIResourcePredicates(vmi *v1.VirtualMachineInstance, 
 			// Run overcommit first to avoid overcommitting overhead memory
 			NewVMIResourceRule(emptyMemoryRequest, WithMemoryRequests(vmi.Spec.Domain.Memory, t.clusterConfig.GetMemoryOvercommit())),
 			NewVMIResourceRule(doesVMIRequireDedicatedCPU, WithCPUPinning(vmi, vmi.Annotations, additionalCPUs)),
-			NewVMIResourceRule(not(doesVMIRequireDedicatedCPU), WithoutDedicatedCPU(vmi, t.clusterConfig.GetCPUAllocationRatio(), withCPULimits)),
+			NewVMIResourceRule(doesVMIRequireFractionCPU, WithCPUFractionRequests(vmi, cpuFraction)),
+			// Apply "auto CPU constraints" if there is no explicit CPU resources constraints in VMI.
+			NewVMIResourceRule(not(doesSpecifyAnyCPUConstraints), WithoutDedicatedCPU(vmi, t.clusterConfig.GetCPUAllocationRatio(), withCPULimits)),
 			NewVMIResourceRule(hasHugePages, WithHugePages(vmi.Spec.Domain.Memory, memoryOverhead)),
 			NewVMIResourceRule(not(hasHugePages), WithMemoryOverhead(vmi.Spec.Domain.Resources, memoryOverhead)),
-			NewVMIResourceRule(t.doesVMIRequireAutoMemoryLimits, WithAutoMemoryLimits(vmi.Namespace, t.namespaceStore)),
+			NewVMIResourceRule(func(vmi *v1.VirtualMachineInstance) bool {
+				return true
+			}, EnsureMemoryLimits()),
+			NewVMIResourceRule(func(_ *v1.VirtualMachineInstance) bool {
+				return memoryLimitsOverhead.Value() > 0
+			}, WithMemoryLimitsOverhead(memoryLimitsOverhead)),
+			// Memory limits are set earlier with EnsureMemoryLimits. Auto memory limiting with ratio become redundant.
+			// TODO rethink to re-enable it in the future: just need to find proper distinguisher between "vm needs ratio based autolimit" and "vm requires limits equal to requests".
+			// NewVMIResourceRule(t.doesVMIRequireAutoMemoryLimits, WithAutoMemoryLimits(vmi.Namespace, t.namespaceStore)),
 			NewVMIResourceRule(func(*v1.VirtualMachineInstance) bool {
 				return len(networkToResourceMap) > 0
 			}, WithNetworkResources(networkToResourceMap)),
@@ -1663,7 +1947,7 @@ func (t *TemplateService) VMIResourcePredicates(vmi *v1.VirtualMachineInstance, 
 			NewVMIResourceRule(isHostDevVMIDevicePlugins, WithHostDevicesDevicePlugins(vmi.Spec.Domain.Devices.HostDevices)),
 			NewVMIResourceRule(func(vmi *v1.VirtualMachineInstance) bool {
 				return t.clusterConfig.HostDevicesWithDRAEnabled() && isHostDevVMIDRA(vmi)
-			}, WithHostDevicesDRA(vmi.Spec.Domain.Devices.HostDevices)),
+			}, WithHostDevicesDRA(vmi.Spec.Domain.Devices.HostDevices, vmi.Spec.ResourceClaims)),
 			NewVMIResourceRule(func(vmi *v1.VirtualMachineInstance) bool {
 				return t.clusterConfig.NetworkDevicesWithDRAGateEnabled() && vmispec.HasDRANetwork(vmi.Spec.Networks)
 			}, WithNetworksDRA(vmi.Spec.Networks)),
@@ -1740,6 +2024,7 @@ func podLabels(vmi *v1.VirtualMachineInstance, hostName string) map[string]strin
 	if val, exists := vmi.Annotations[istio.InjectSidecarAnnotation]; exists {
 		labels[istio.InjectSidecarLabel] = val
 	}
+	labels[v1.HeritageLabel] = v1.HeritageValue
 	return labels
 }
 
@@ -1830,4 +2115,16 @@ func isHostDevVMIDRA(vmi *v1.VirtualMachineInstance) bool {
 func emptyMemoryRequest(vmi *v1.VirtualMachineInstance) bool {
 	resources := &vmi.Spec.Domain.Resources
 	return resources.Requests.Memory().IsZero()
+}
+
+// withoutHotplugResourceClaims drops the claims that are attached through an attachment pod:
+// the virt-launcher pod must not reference them.
+func withoutHotplugResourceClaims(claims []v1.VirtualMachineInstanceResourceClaim) []v1.VirtualMachineInstanceResourceClaim {
+	var result []v1.VirtualMachineInstanceResourceClaim
+	for _, claim := range claims {
+		if !claim.Hotpluggable {
+			result = append(result, claim)
+		}
+	}
+	return result
 }

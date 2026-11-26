@@ -76,6 +76,10 @@ func NewController(templateService templateService,
 	netMigrationEvaluator migrationEvaluator,
 	additionalLauncherAnnotationsSync []string,
 	additionalLauncherLabelsSync []string,
+	allPodInformer cache.SharedIndexInformer,
+	namespaceInformer cache.SharedIndexInformer,
+	nodeInformer cache.SharedIndexInformer,
+	resourceQuotaInformer cache.SharedIndexInformer,
 ) (*Controller, error) {
 
 	c := &Controller{
@@ -108,13 +112,20 @@ func NewController(templateService templateService,
 		netMigrationEvaluator:             netMigrationEvaluator,
 		additionalLauncherAnnotationsSync: additionalLauncherAnnotationsSync,
 		additionalLauncherLabelsSync:      additionalLauncherLabelsSync,
+
+		allPodIndexer:    allPodInformer.GetIndexer(),
+		namespaceIndexer: namespaceInformer.GetIndexer(),
+		nodeIndexer:      nodeInformer.GetIndexer(),
+
+		resourceQuotaIndexer: resourceQuotaInformer.GetIndexer(),
 	}
 
 	c.hasSynced = func() bool {
 		return vmInformer.HasSynced() && vmiInformer.HasSynced() && podInformer.HasSynced() &&
 			dataVolumeInformer.HasSynced() && cdiConfigInformer.HasSynced() && cdiInformer.HasSynced() &&
 			pvcInformer.HasSynced() && storageClassInformer.HasSynced() && storageProfileInformer.HasSynced() &&
-			kubeVirtInformer.HasSynced()
+			kubeVirtInformer.HasSynced() &&
+			allPodInformer.HasSynced() && namespaceInformer.HasSynced() && nodeInformer.HasSynced()
 	}
 
 	_, err := vmiInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -159,6 +170,30 @@ func NewController(templateService templateService,
 		return nil, err
 	}
 
+	_, err = resourceQuotaInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: c.updateResourceQuota,
+		DeleteFunc: c.deleteResourceQuota,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    c.onNodeAddOrDelete,
+		UpdateFunc: c.updateNode,
+		DeleteFunc: c.onNodeAddOrDelete,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = vmInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: c.updateVirtualMachinePlacementRules,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	return c, nil
 }
 
@@ -182,7 +217,7 @@ func (i informalSyncError) RequiresRequeue() bool {
 type templateService interface {
 	RenderLaunchManifest(vmi *virtv1.VirtualMachineInstance) (*k8sv1.Pod, error)
 	RenderLaunchManifestNoVm(*virtv1.VirtualMachineInstance) (*k8sv1.Pod, error)
-	RenderHotplugAttachmentPodTemplate(volumes []*virtv1.Volume, ownerPod *k8sv1.Pod, vmi *virtv1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error)
+	RenderHotplugAttachmentPodTemplate(volumes []*virtv1.Volume, resourceClaims []*virtv1.VirtualMachineInstanceResourceClaim, ownerPod *k8sv1.Pod, vmi *virtv1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error)
 	RenderHotplugAttachmentTriggerPodTemplate(volume *virtv1.Volume, ownerPod *k8sv1.Pod, vmi *virtv1.VirtualMachineInstance, pvcName string, isBlock, tempPod bool) (*k8sv1.Pod, error)
 	GetLauncherImage() string
 }
@@ -238,6 +273,12 @@ type Controller struct {
 	netMigrationEvaluator             migrationEvaluator
 	additionalLauncherAnnotationsSync []string
 	additionalLauncherLabelsSync      []string
+
+	allPodIndexer    cache.Indexer
+	namespaceIndexer cache.Indexer
+	nodeIndexer      cache.Indexer
+
+	resourceQuotaIndexer cache.Indexer
 }
 
 func (c *Controller) Run(threadiness int, stopCh <-chan struct{}) {
@@ -430,6 +471,108 @@ func (c *Controller) updatePod(old, cur interface{}) {
 	}
 	log.Log.V(4).Object(curPod).Infof("Pod updated")
 	c.enqueueVirtualMachine(vmi)
+}
+
+// When a resourceQuota is updated, check if there are any VirtualMachineInstances (VMI) in the namespace
+// that have not had their Pods created due to quota limitations.
+// If such VMIs exist, enqueue them to expedite the Pod creation process.
+func (c *Controller) updateResourceQuota(_, cur interface{}) {
+	curResourceQuota := cur.(*k8sv1.ResourceQuota)
+	log.Log.V(4).Object(curResourceQuota).Infof("ResourceQuota updated")
+	objs, _ := c.vmiIndexer.ByIndex(cache.NamespaceIndex, curResourceQuota.Namespace)
+	for _, obj := range objs {
+		vmi := obj.(*virtv1.VirtualMachineInstance)
+		if vmi.Status.Conditions == nil {
+			continue
+		}
+		for _, cond := range vmi.Status.Conditions {
+			if cond.Type == virtv1.VirtualMachineInstanceSynchronized && cond.Reason == controller.FailedCreatePodReason {
+				c.enqueueVirtualMachine(vmi)
+			}
+		}
+	}
+	return
+}
+
+// When a resourceQuota is deleted, check if there are any VirtualMachineInstances (VMI) in the namespace
+// that have not had their Pods created due to quota limitations.
+// If such VMIs exist, enqueue them to expedite the Pod creation process.
+func (c *Controller) deleteResourceQuota(obj interface{}) {
+	resourceQuota := obj.(*k8sv1.ResourceQuota)
+	log.Log.V(4).Object(resourceQuota).Infof("ResourceQuota deleted")
+	objs, _ := c.vmiIndexer.ByIndex(cache.NamespaceIndex, resourceQuota.Namespace)
+	for _, obj := range objs {
+		vmi := obj.(*virtv1.VirtualMachineInstance)
+		if vmi.Status.Conditions == nil {
+			continue
+		}
+		for _, cond := range vmi.Status.Conditions {
+			if cond.Type == virtv1.VirtualMachineInstanceSynchronized && cond.Reason == controller.FailedCreatePodReason {
+				c.enqueueVirtualMachine(vmi)
+			}
+		}
+	}
+	return
+}
+
+// When a node is added or deleted, the set of the nodes the running VirtualMachineInstances can be
+// migrated to changes, so they have to be re-evaluated.
+func (c *Controller) onNodeAddOrDelete(obj interface{}) {
+	c.enqueueRunningVirtualMachineInstances()
+}
+
+// When a node is updated, the running VirtualMachineInstances have to be re-evaluated only if the
+// node placement related fields of the node have been changed.
+func (c *Controller) updateNode(old, cur interface{}) {
+	oldNode, ok := old.(*k8sv1.Node)
+	if !ok {
+		return
+	}
+	curNode, ok := cur.(*k8sv1.Node)
+	if !ok {
+		return
+	}
+	if oldNode.Spec.Unschedulable == curNode.Spec.Unschedulable &&
+		equality.Semantic.DeepEqual(oldNode.Labels, curNode.Labels) &&
+		equality.Semantic.DeepEqual(oldNode.Spec.Taints, curNode.Spec.Taints) {
+		return
+	}
+	c.enqueueRunningVirtualMachineInstances()
+}
+
+// updateVirtualMachinePlacementRules wakes the VirtualMachineInstance when the placement rules the
+// VirtualMachine publishes for the search of a migration target change. Nothing else brings that
+// change in: the annotation lives on the VirtualMachine while the condition is calculated from the
+// VirtualMachineInstance, and the resync of the informers is measured in hours.
+func (c *Controller) updateVirtualMachinePlacementRules(old, cur interface{}) {
+	oldVM, ok := old.(*virtv1.VirtualMachine)
+	if !ok {
+		return
+	}
+	curVM, ok := cur.(*virtv1.VirtualMachine)
+	if !ok {
+		return
+	}
+	if oldVM.Annotations[migrationNodeAffinityTermsAnn] == curVM.Annotations[migrationNodeAffinityTermsAnn] {
+		return
+	}
+
+	// The VirtualMachineInstance carries the name of its VirtualMachine.
+	obj, exists, err := c.vmiIndexer.GetByKey(controller.NamespacedKey(curVM.Namespace, curVM.Name))
+	if err != nil || !exists {
+		return
+	}
+	c.enqueueVirtualMachine(obj)
+}
+
+func (c *Controller) enqueueRunningVirtualMachineInstances() {
+	for _, obj := range c.vmiIndexer.List() {
+		vmi, ok := obj.(*virtv1.VirtualMachineInstance)
+		if !ok || !vmi.IsRunning() {
+			continue
+		}
+		c.enqueueVirtualMachine(vmi)
+	}
 }
 
 // When a pod is deleted, enqueue the vmi that manages the pod and update its podExpectations.

@@ -22,6 +22,7 @@ package watch
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	golog "log"
 	"net/http"
 	"os"
@@ -50,9 +51,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	flag "github.com/spf13/pflag"
 	k8sv1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	k8sfield "k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/scheme"
 	k8coresv1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	clientrest "k8s.io/client-go/rest"
@@ -61,6 +65,8 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/flowcontrol"
+
+	"kubevirt.io/kubevirt/pkg/virt-controller/watch/dra"
 
 	"kubevirt.io/kubevirt/pkg/util/ratelimiter"
 
@@ -97,12 +103,19 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-controller/watch/drain/evacuation"
 	workloadupdater "kubevirt.io/kubevirt/pkg/virt-controller/watch/workload-updater"
 
+	k8sappsv1 "k8s.io/api/apps/v1"
+
+	"github.com/deckhouse/kube-api-rewriter/pkg/proxy"
+	kubevirtrules "github.com/deckhouse/virtualization/src/kubevirt-rules"
+
 	netadmitter "kubevirt.io/kubevirt/pkg/network/admitter"
 	netcontrollers "kubevirt.io/kubevirt/pkg/network/controllers"
 	netmigration "kubevirt.io/kubevirt/pkg/network/migration"
 	"kubevirt.io/kubevirt/pkg/network/netbinding"
 	netannotations "kubevirt.io/kubevirt/pkg/network/pod/annotations"
+	"kubevirt.io/kubevirt/pkg/rest/auth"
 	storageannotations "kubevirt.io/kubevirt/pkg/storage/pod/annotations"
+	"kubevirt.io/kubevirt/pkg/virt-controller/watch/inplaceresize"
 )
 
 const (
@@ -127,7 +140,7 @@ const (
 	defaultBackupControllerThreads   = 6
 	defaultVMIControllerThreads      = 10
 
-	defaultLauncherSubGid                 = 107
+	defaultLauncherSubGid                 = 64535
 	defaultSnapshotControllerResyncPeriod = 5 * time.Minute
 	defaultNodeTopologyUpdatePeriod       = 30 * time.Second
 
@@ -145,19 +158,23 @@ var (
 type VirtControllerApp struct {
 	service.ServiceListen
 
-	clientSet       kubecli.KubevirtClient
-	templateService *services.TemplateService
-	restClient      *clientrest.RESTClient
-	informerFactory controller.KubeInformerFactory
-	kvPodInformer   cache.SharedIndexInformer
+	clientSet             kubecli.KubevirtClient
+	templateService       *services.TemplateService
+	restClient            *clientrest.RESTClient
+	informerFactory       controller.KubeInformerFactory
+	kvPodInformer         cache.SharedIndexInformer
+	resourceClaimInformer cache.SharedIndexInformer
+	resourceSliceInformer cache.SharedIndexInformer
 
 	nodeInformer   cache.SharedIndexInformer
 	nodeController *node.Controller
 
-	vmiCache      cache.Store
-	vmiController *vmi.Controller
-	vmiInformer   cache.SharedIndexInformer
-	vmiRecorder   record.EventRecorder
+	vmiCache                cache.Store
+	vmiController           *vmi.Controller
+	draStatusController     *dra.DRAStatusController
+	inPlaceResizeController *inplaceresize.Controller
+	vmiInformer             cache.SharedIndexInformer
+	vmiRecorder             record.EventRecorder
 
 	namespaceInformer cache.SharedIndexInformer
 	namespaceStore    cache.Store
@@ -262,6 +279,8 @@ type VirtControllerApp struct {
 	// number of threads for each controller
 	nodeControllerThreads             int
 	vmiControllerThreads              int
+	draStatusControllerThreads        int
+	inPlaceResizeControllerThreads    int
 	rsControllerThreads               int
 	poolControllerThreads             int
 	vmControllerThreads               int
@@ -318,6 +337,8 @@ func Execute() {
 	if err != nil {
 		panic(err)
 	}
+	app.wrapConfigWithRewriteRules(clientConfig)
+
 	clientConfig.RateLimiter = app.reloadableRateLimiter
 	app.clientSet, err = kubecli.GetKubevirtClientFromRESTConfig(clientConfig)
 	if err != nil {
@@ -363,7 +384,10 @@ func Execute() {
 
 	app.reInitChan = make(chan string, 10)
 	app.hasCDI = app.clusterConfig.HasDataVolumeAPI()
-	app.isDRAEnabled = app.clusterConfig.AnyDeviceDRAGateEnabled()
+	app.isDRAEnabled, err = app.draIntegrationEnabled()
+	if err != nil {
+		golog.Fatal(fmt.Errorf("failed to check if %s is available: %v", resourcev1.SchemeGroupVersion, err))
+	}
 	app.isVirtTemplateDeploymentEnabled = app.clusterConfig.VirtTemplateDeploymentEnabled()
 	app.isOCIExportEnabled = app.clusterConfig.OCIExportEnabled()
 	app.clusterConfig.SetConfigModifiedCallback(app.configModificationCallback)
@@ -384,6 +408,15 @@ func Execute() {
 
 	app.vmiInformer = app.informerFactory.VMI()
 	app.kvPodInformer = app.informerFactory.KubeVirtPod()
+	if app.isDRAEnabled {
+		app.resourceClaimInformer = app.informerFactory.ResourceClaim()
+		app.resourceSliceInformer = app.informerFactory.ResourceSlice()
+		log.Log.Infof("One of DRA FG detected, DRA integration enabled")
+	} else {
+		app.resourceClaimInformer = app.informerFactory.DummyResourceClaim()
+		app.resourceSliceInformer = app.informerFactory.DummyResourceSlice()
+		log.Log.Infof("No DRA FG detected or %s is not served, DRA integration disabled", resourcev1.SchemeGroupVersion)
+	}
 	app.nodeInformer = app.informerFactory.KubeVirtNode()
 	app.namespaceStore = app.informerFactory.Namespace().GetStore()
 	app.namespaceInformer = app.informerFactory.Namespace()
@@ -495,14 +528,17 @@ func Execute() {
 	app.initPool()
 	app.initVirtualMachines()
 	app.initDisruptionBudgetController()
-	app.initEvacuationController()
+	// Disable evacuation controller
+	// app.initEvacuationController()
 	app.initSnapshotController()
 	app.initRestoreController()
 	app.initExportController()
-	app.initWorkloadUpdaterController()
+	// Disable workload-updater
+	// app.initWorkloadUpdaterController()
 	app.initCloneController()
 	app.initBackupController()
 	go app.Run()
+	go app.watchDRAIntegration(stopChan)
 
 	<-app.reInitChan
 	cancel()
@@ -521,13 +557,7 @@ func (vca *VirtControllerApp) configModificationCallback() {
 		vca.reInitChan <- "reinit"
 		return
 	}
-	newIsDRAEnabled := vca.clusterConfig.AnyDeviceDRAGateEnabled()
-	if newIsDRAEnabled != vca.isDRAEnabled {
-		if newIsDRAEnabled {
-			log.Log.Infof("Reinitialize virt-controller, DRA integration has been introduced")
-		} else {
-			log.Log.Infof("Reinitialize virt-controller, DRA integration has been removed")
-		}
+	if vca.draIntegrationChanged() {
 		vca.reInitChan <- "reinit"
 		return
 	}
@@ -572,6 +602,12 @@ func (vca *VirtControllerApp) shouldChangeLogVerbosity() {
 	}
 }
 
+func (vca *VirtControllerApp) wrapConfigWithRewriteRules(clientConfig *clientrest.Config) {
+	rules := kubevirtrules.KubevirtRewriteRules
+	rules.Init()
+	proxy.WrapRESTConfig(clientConfig, proxy.NewProxyRoundTripper("virt-controller", proxy.ToRenamed, rules))
+}
+
 func (vca *VirtControllerApp) Run() {
 	logger := log.Log
 
@@ -582,7 +618,24 @@ func (vca *VirtControllerApp) Run() {
 	go func() {
 		httpLogger := logger.With("service", "http")
 		_ = httpLogger.Level(log.INFO).Log("action", "listening", "interface", vca.BindAddress, "port", vca.Port)
-		http.Handle("/metrics", promhttp.Handler())
+
+		if vca.MetricsAuth {
+			logger.Infof("metrics: auth enabled")
+			if vca.MetricsAuthOptions == nil {
+				golog.Fatal("metrics auth options are required")
+			}
+			if err := vca.MetricsAuthOptions.Validate(); err != nil {
+				golog.Fatalf("invalid metrics auth options: %v", err)
+			}
+			logger.Infof("metrics: auth options: %v", vca.MetricsAuthOptions)
+
+			handler := auth.NewMiddlewareFromKubevirtClient(vca.clientSet, *vca.MetricsAuthOptions).Handler(promhttp.Handler())
+			http.Handle("/metrics", handler)
+		} else {
+			logger.Infof("metrics: auth disabled")
+			http.Handle("/metrics", promhttp.Handler())
+		}
+
 		server := http.Server{
 			Addr:      vca.Address(),
 			Handler:   http.DefaultServeMux,
@@ -634,11 +687,15 @@ func (vca *VirtControllerApp) onStartedLeading() func(ctx context.Context) {
 		if err := metrics.CreateVMIMigrationHandler(vca.migrationInformer); err != nil {
 			golog.Fatalf("failed to add vmi phase transition time handler: %v", err)
 		}
-
-		go vca.evacuationController.Run(vca.evacuationControllerThreads, stop)
+		// Disable evacuation controller
+		// go vca.evacuationController.Run(vca.evacuationControllerThreads, stop)
 		go vca.disruptionBudgetController.Run(vca.disruptionBudgetControllerThreads, stop)
 		go vca.nodeController.Run(vca.nodeControllerThreads, stop)
 		go vca.vmiController.Run(vca.vmiControllerThreads, stop)
+		if vca.isDRAEnabled {
+			go vca.draStatusController.Run(vca.draStatusControllerThreads, stop)
+		}
+		go vca.inPlaceResizeController.Run(vca.inPlaceResizeControllerThreads, ctx)
 		go vca.rsController.Run(vca.rsControllerThreads, stop)
 		go vca.poolController.Run(vca.poolControllerThreads, stop)
 		go vca.vmController.Run(vca.vmControllerThreads, stop)
@@ -658,7 +715,8 @@ func (vca *VirtControllerApp) onStartedLeading() func(ctx context.Context) {
 				log.Log.Warningf("error running the export controller: %v", err)
 			}
 		}()
-		go vca.workloadUpdateController.Run(stop)
+		// Disable workloadUpdateController
+		// go vca.workloadUpdateController.Run(stop)
 		go vca.nodeTopologyUpdater.Run(vca.nodeTopologyUpdatePeriod, stop)
 		go func() {
 			if err := vca.vmCloneController.Run(vca.cloneControllerThreads, stop); err != nil {
@@ -720,7 +778,10 @@ func (vca *VirtControllerApp) initCommon() {
 		services.WithNetTargetAnnotationsGenerator(netAnnotationsGenerator),
 	)
 
-	topologyHinter := topology.NewTopologyHinter(vca.nodeInformer.GetStore(), vca.vmiInformer.GetStore(), vca.clusterConfig)
+	topologyHinter := topology.NewTopologyHinter(vca.nodeInformer.GetStore(), vca.vmiInformer.GetStore(), vca.clusterConfig,
+		func(vmi *v1.VirtualMachineInstance) map[string]string {
+			return services.RenderPodNodeSelectors(vca.clusterConfig, vmi)
+		})
 
 	vca.vmiController, err = vmi.NewController(vca.templateService,
 		vca.vmiInformer,
@@ -747,10 +808,37 @@ func (vca *VirtControllerApp) initCommon() {
 		netmigration.NewEvaluator(),
 		vca.additionalLauncherAnnotationsSync,
 		vca.additionalLauncherLabelsSync,
+		vca.allPodInformer,
+		vca.namespaceInformer,
+		vca.nodeInformer,
+		vca.resourceQuotaInformer,
 	)
 	if err != nil {
 		panic(err)
 	}
+
+	if vca.isDRAEnabled {
+		draStatusRecorder := vca.newRecorder(k8sv1.NamespaceAll, "dra-status-controller")
+		vca.draStatusController, err = dra.NewDRAStatusController(
+			vca.clusterConfig,
+			vca.vmiInformer,
+			vca.kvPodInformer,
+			vca.resourceClaimInformer,
+			vca.resourceSliceInformer,
+			draStatusRecorder,
+			vca.clientSet,
+		)
+	}
+
+	inPlaceResizeRecorder := vca.newRecorder(k8sv1.NamespaceAll, "in-place-resize-controller")
+	vca.inPlaceResizeController, err = inplaceresize.NewInPlaceResizeController(
+		vca.clusterConfig,
+		vca.vmiInformer,
+		vca.kvPodInformer,
+		inPlaceResizeRecorder,
+		vca.clientSet,
+		vca.templateService,
+	)
 
 	recorder := vca.newRecorder(k8sv1.NamespaceAll, "node-controller")
 	vca.nodeController, err = node.NewController(vca.clientSet, vca.nodeInformer, vca.vmiInformer, recorder)
@@ -1042,6 +1130,16 @@ func (vca *VirtControllerApp) AddFlags() {
 	vca.BindAddress = defaultHost
 	vca.Port = defaultPort
 
+	vca.MetricsAuth = true
+	vca.MetricsAuthOptions = &auth.ResourceAttributes{
+		Group:       k8sappsv1.SchemeGroupVersion.Group,
+		Version:     k8sappsv1.SchemeGroupVersion.Version,
+		Resource:    "deployments",
+		Namespace:   "d8-virtualization",
+		Name:        "virt-controller",
+		Subresource: "prometheus-metrics",
+	}
+
 	vca.AddCommonFlags()
 
 	flag.StringVar(&vca.launcherImage, "launcher-image", launcherImage,
@@ -1074,6 +1172,12 @@ func (vca *VirtControllerApp) AddFlags() {
 
 	flag.IntVar(&vca.vmiControllerThreads, "vmi-controller-threads", defaultVMIControllerThreads,
 		"Number of goroutines to run for vmi controller")
+
+	flag.IntVar(&vca.draStatusControllerThreads, "dra-status-controller-threads", defaultControllerThreads,
+		"Number of goroutines to run for dra status controller")
+
+	flag.IntVar(&vca.inPlaceResizeControllerThreads, "in-place-resize-controller-threads", defaultControllerThreads,
+		"Number of goroutines to run for in-place resize controller")
 
 	flag.IntVar(&vca.rsControllerThreads, "rs-controller-threads", defaultControllerThreads,
 		"Number of goroutines to run for replicaset controller")
@@ -1135,6 +1239,8 @@ func (vca *VirtControllerApp) setupLeaderElector() (err error) {
 		return
 	}
 
+	vca.wrapConfigWithRewriteRules(clientConfig)
+
 	clientConfig.RateLimiter =
 		flowcontrol.NewTokenBucketRateLimiter(
 			virtconfig.DefaultVirtControllerQPS,
@@ -1174,4 +1280,59 @@ func (vca *VirtControllerApp) setupLeaderElector() (err error) {
 		})
 
 	return
+}
+
+// draIntegrationCheckPeriod is how often virt-controller checks whether resource.k8s.io/v1 is served.
+const draIntegrationCheckPeriod = time.Minute
+
+// draIntegrationEnabled reports whether the DRA integration can run: a DRA feature gate is
+// enabled and the cluster serves resource.k8s.io/v1, which Kubernetes before 1.34 does not.
+// Without the API the ResourceClaim and ResourceSlice informers would never sync and block
+// every controller, so the integration stays off there.
+func (vca *VirtControllerApp) draIntegrationEnabled() (bool, error) {
+	if !vca.clusterConfig.AnyDeviceDRAGateEnabled() {
+		return false, nil
+	}
+	return isResourceV1Served(vca.clientSet)
+}
+
+func isResourceV1Served(clientset kubecli.KubevirtClient) (bool, error) {
+	_, err := clientset.DiscoveryClient().ServerResourcesForGroupVersion(resourcev1.SchemeGroupVersion.String())
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// draIntegrationChanged reports whether the DRA integration should now run in the opposite state
+// to the one the controllers were started with. A failed check keeps the current state.
+func (vca *VirtControllerApp) draIntegrationChanged() bool {
+	newIsDRAEnabled, err := vca.draIntegrationEnabled()
+	if err != nil {
+		log.Log.Reason(err).Errorf("Failed to check if %s is available, keeping DRA integration as is", resourcev1.SchemeGroupVersion)
+		return false
+	}
+	if newIsDRAEnabled == vca.isDRAEnabled {
+		return false
+	}
+	if newIsDRAEnabled {
+		log.Log.Infof("Reinitialize virt-controller, DRA integration has been introduced")
+	} else {
+		log.Log.Infof("Reinitialize virt-controller, DRA integration has been removed")
+	}
+	return true
+}
+
+// watchDRAIntegration re-initializes virt-controller once resource.k8s.io/v1 appears or disappears.
+// A Kubernetes upgrade to 1.34 starts serving the API without touching the KubeVirt CR, so
+// configModificationCallback alone would keep the DRA integration off until a restart.
+func (vca *VirtControllerApp) watchDRAIntegration(stopCh <-chan struct{}) {
+	wait.Until(func() {
+		if vca.draIntegrationChanged() {
+			vca.reInitChan <- "reinit"
+		}
+	}, draIntegrationCheckPeriod, stopCh)
 }

@@ -28,8 +28,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	virtv1 "kubevirt.io/api/core/v1"
 	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+
+	virtv1 "kubevirt.io/api/core/v1"
 
 	"kubevirt.io/client-go/log"
 
@@ -140,25 +141,66 @@ func (c *Controller) processHotplugVolumeStatus(
 	pvcName string,
 	status *virtv1.VolumeStatus,
 	attachmentPod *k8sv1.Pod,
+	isContainerDisk bool,
+	isPVC bool,
 ) {
 	statusCopy := status.DeepCopy()
 
 	if statusCopy.HotplugVolume == nil {
 		statusCopy.HotplugVolume = &virtv1.HotplugVolumeStatus{}
 	}
+	if isContainerDisk && statusCopy.ContainerDiskVolume == nil {
+		statusCopy.ContainerDiskVolume = &virtv1.ContainerDiskInfo{}
+	}
 
 	usePVCStatus := false
 
 	if attachmentPod == nil {
-		if !c.volumeReady(statusCopy.Phase) {
+		// A hotplugged container disk has no PVC to fall back on, so the missing
+		// attachment pod is reported directly instead.
+		if isContainerDisk {
+			statusCopy.HotplugVolume.AttachPodUID = ""
+			statusCopy.Phase = virtv1.VolumePending
+			statusCopy.Message = "Attachment pod not found"
+			statusCopy.Reason = "AttachmentPodNotFound"
+		} else if !c.volumeReady(statusCopy.Phase) {
 			statusCopy.HotplugVolume.AttachPodUID = ""
 			// Volume is not hotplugged in VM and Pod is gone, or hasn't been created yet, check for the PVC associated with the volume to set phase and message
 			usePVCStatus = true
 		}
 	} else {
 		statusCopy.HotplugVolume.AttachPodName = attachmentPod.Name
-		if len(attachmentPod.Status.ContainerStatuses) == 1 && attachmentPod.Status.ContainerStatuses[0].Ready {
+		if isContainerDisk {
+			// The attachment pod carries one container per hotplugged disk, so the
+			// readiness of this volume's own container is what counts. Container names
+			// are mapped to volume names through the pod annotations.
+			for _, cs := range attachmentPod.Status.ContainerStatuses {
+				if volumeName == attachmentPod.GetAnnotations()[cs.Name] {
+					if cs.Ready {
+						statusCopy.HotplugVolume.AttachPodUID = attachmentPod.UID
+					}
+					break
+				}
+			}
+			// Otherwise latch the previous AttachPodUID. The container in the
+			// freshly (re)created attachment pod is not Ready yet, but the volume
+			// may still be served by the previous pod's bind mount. Zeroing the UID
+			// here would make virt-handler resolve an empty socket path and report a
+			// healthy volume as "container disk socket path not found".
+		} else if len(attachmentPod.Status.ContainerStatuses) == 1 && attachmentPod.Status.ContainerStatuses[0].Ready {
 			statusCopy.HotplugVolume.AttachPodUID = attachmentPod.UID
+		} else if isPVC {
+			// The attachment pod may also carry hotplugged container disks, so the PVC is
+			// ready once its own hotplug-disk container is.
+			statusCopy.HotplugVolume.AttachPodUID = ""
+			for _, cs := range attachmentPod.Status.ContainerStatuses {
+				if cs.Name == "d8v-hotplug-disk" {
+					if cs.Ready {
+						statusCopy.HotplugVolume.AttachPodUID = attachmentPod.UID
+					}
+					break
+				}
+			}
 		} else {
 			// Remove UID of old pod if a new one is available, but not yet ready
 			statusCopy.HotplugVolume.AttachPodUID = ""
@@ -175,7 +217,10 @@ func (c *Controller) processHotplugVolumeStatus(
 		// causing the new volume to inherit HotplugVolumeDetaching status from the previous
 		// hotplug instead of being reset. We reset the phase based on PVC status so it can
 		// properly transition through the normal attach flow on the next reconcile.
-		if statusCopy.Phase == virtv1.HotplugVolumeDetaching {
+		// The same applies to HotplugVolumeUnMounted: virt-handler sets it while the
+		// volume is out of the spec, and a re-add can land before this controller
+		// converts it to HotplugVolumeDetaching.
+		if statusCopy.Phase == virtv1.HotplugVolumeDetaching || statusCopy.Phase == virtv1.HotplugVolumeUnMounted {
 			usePVCStatus = true
 		}
 	}
@@ -246,7 +291,7 @@ func (c *Controller) updateVolumeStatus(vmi *virtv1.VirtualMachineInstance, virt
 		return err
 	}
 
-	attachmentPod, _ := getActiveAndOldAttachmentPods(hotplugVolumes, attachmentPods)
+	attachmentPod, _ := getActiveAndOldAttachmentPodsForVolumes(hotplugVolumes, attachmentPods)
 
 	newStatus := make([]virtv1.VolumeStatus, 0)
 
@@ -273,7 +318,7 @@ func (c *Controller) updateVolumeStatus(vmi *virtv1.VirtualMachineInstance, virt
 		} else {
 			status.Name = volume.Name
 		}
-		// Remove from map so I can detect existing volumes that have been removed from spec.
+		// Remove from the map, so I can detect existing volumes that have been removed from spec.
 		delete(oldStatusMap, volume.Name)
 
 		if volume.MemoryDump != nil && status.MemoryDumpVolume == nil {
@@ -284,7 +329,7 @@ func (c *Controller) updateVolumeStatus(vmi *virtv1.VirtualMachineInstance, virt
 		pvcName := storagetypes.PVCNameFromVirtVolume(&volume)
 
 		if _, ok := hotplugVolumesMap[volume.Name]; ok {
-			c.processHotplugVolumeStatus(vmi, volume.Name, pvcName, &status, attachmentPod)
+			c.processHotplugVolumeStatus(vmi, volume.Name, pvcName, &status, attachmentPod, volume.ContainerDisk != nil, volume.PersistentVolumeClaim != nil)
 		}
 		if volume.VolumeSource.PersistentVolumeClaim != nil || volume.VolumeSource.DataVolume != nil || volume.VolumeSource.MemoryDump != nil {
 			err = c.processPVCInfo(&status, pvcName, vmi.Namespace, false)
@@ -305,7 +350,7 @@ func (c *Controller) updateVolumeStatus(vmi *virtv1.VirtualMachineInstance, virt
 		}
 		// Remove from map so we can detect volumes removed from spec
 		delete(oldStatusMap, utilityVolume.Name)
-		c.processHotplugVolumeStatus(vmi, utilityVolume.Name, utilityVolume.ClaimName, &status, attachmentPod)
+		c.processHotplugVolumeStatus(vmi, utilityVolume.Name, utilityVolume.ClaimName, &status, attachmentPod, false, false)
 		err = c.processPVCInfo(&status, utilityVolume.ClaimName, vmi.Namespace, true)
 		if err != nil {
 			return err
@@ -373,6 +418,15 @@ func (c *Controller) getVolumePhaseMessageReason(claimName string, namespace str
 
 // getFilesystemOverhead retrieves the filesystem overhead for a PVC.
 func (c *Controller) getFilesystemOverhead(pvc *k8sv1.PersistentVolumeClaim) (virtv1.Percent, error) {
+	// Block volumes have no filesystem, so no overhead applies regardless of
+	// whether CDI is installed. Without this check the CDI-less fallback below
+	// reports 5.5% for block volumes too, which shrinks possibleGuestSize below
+	// the current disk size and makes virt-launcher silently skip online disk
+	// expansion after a small VirtualDisk resize.
+	if pvc != nil && storagetypes.IsPVCBlock(pvc.Spec.VolumeMode) {
+		return "0", nil
+	}
+
 	cdiInstances := len(c.cdiStore.List())
 	if cdiInstances != 1 {
 		if cdiInstances > 1 {
@@ -411,16 +465,24 @@ func (c *Controller) requireVolumesUpdate(vmi *virtv1.VirtualMachineInstance) bo
 	if controller.NewVirtualMachineInstanceConditionManager().HasCondition(vmi, virtv1.VirtualMachineInstanceVolumesChange) {
 		return false
 	}
-	migVolsMap := make(map[string]string)
+	sourceClaimsByVolumes := make(map[string]string)
 	for _, v := range vmi.Status.MigratedVolumes {
-		migVolsMap[v.SourcePVCInfo.ClaimName] = v.DestinationPVCInfo.ClaimName
+		sourceClaimsByVolumes[v.VolumeName] = v.SourcePVCInfo.ClaimName
 	}
 	for _, v := range vmi.Spec.Volumes {
-		claim := storagetypes.PVCNameFromVirtVolume(&v)
-		if claim == "" {
+		specClaim := storagetypes.PVCNameFromVirtVolume(&v)
+		if specClaim == "" {
 			continue
 		}
-		if _, ok := migVolsMap[claim]; !ok {
+		sourceClaim, ok := sourceClaimsByVolumes[v.Name]
+		if !ok {
+			// This spec.volume was not migrated, so we should ignore it.
+			continue
+		}
+		if sourceClaim != specClaim {
+			// If at least one spec claim differs from the source claim,
+			// then spec.volumes have already been patched, the volumes were changed,
+			// and they should be migrated.
 			return true
 		}
 	}

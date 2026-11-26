@@ -69,6 +69,14 @@ func NewVolumeRenderer(imagePullPolicyGetter imagePullPolicyGetter, imageVolumeF
 
 func (vr *VolumeRenderer) Mounts() []k8sv1.VolumeMount {
 	volumeMounts := []k8sv1.VolumeMount{
+		mountPath(varRunVolumeName, varRun),
+		mountPath(varLogVolumeName, varLog),
+		mountPath(etcLibvirtVolumeName, etcLibvirt),
+		mountPath(varLibLibvirtVolumeName, varLibLibvirt),
+		mountPath(varCacheLibvirtVolumeName, varCacheLibvirt),
+		mountPath(tmpVolumeName, tmp),
+		mountPath(varLibSWTPMLocalCAVolumeName, varLibSWTPMLocalCA),
+		mountPath(devBusUsbVolumeName, devBusUsb),
 		mountPath("private", util.VirtPrivateDir),
 		mountPath("public", util.VirtShareDir),
 		mountPath("ephemeral-disks", vr.ephemeralDiskDir),
@@ -83,6 +91,14 @@ func (vr *VolumeRenderer) Mounts() []k8sv1.VolumeMount {
 
 func (vr *VolumeRenderer) Volumes() []k8sv1.Volume {
 	volumes := []k8sv1.Volume{
+		emptyDirVolume(varRunVolumeName),
+		emptyDirVolume(varLogVolumeName),
+		emptyDirVolume(etcLibvirtVolumeName),
+		emptyDirVolume(varLibLibvirtVolumeName),
+		emptyDirVolume(varCacheLibvirtVolumeName),
+		emptyDirVolume(tmpVolumeName),
+		emptyDirVolume(varLibSWTPMLocalCAVolumeName),
+		emptyDirVolume(devBusUsbVolumeName),
 		emptyDirVolume("private"),
 		emptyDirVolume("public"),
 		emptyDirVolume("sockets"),
@@ -344,7 +360,9 @@ func hotplugVolumes(vmiVolumeStatus []v1.VolumeStatus, vmiSpecVolumes []v1.Volum
 	}
 	// This detects hotplug volumes for a started but not ready VMI
 	for _, volume := range vmiSpecVolumes {
-		if (volume.DataVolume != nil && volume.DataVolume.Hotpluggable) || (volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.Hotpluggable) {
+		if (volume.DataVolume != nil && volume.DataVolume.Hotpluggable) ||
+			(volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.Hotpluggable) ||
+			(volume.ContainerDisk != nil && volume.ContainerDisk.Hotpluggable) {
 			hotplugVolumeSet[volume.Name] = struct{}{}
 		}
 	}

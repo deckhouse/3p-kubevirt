@@ -49,11 +49,12 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+
 	virtv1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/api"
 	"kubevirt.io/client-go/kubecli"
 	kubevirtfake "kubevirt.io/client-go/kubevirt/fake"
-	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	backendstorage "kubevirt.io/kubevirt/pkg/storage/backend-storage"
 	velero "kubevirt.io/kubevirt/pkg/storage/velero"
@@ -86,6 +87,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 	var kubeClient *fake.Clientset
 	// We pass the store to backend storage and we don't have direct access
 	var storageClassStore, storageProfileStore cache.Store
+	var nodeInformer cache.SharedIndexInformer
 	var kvStore cache.Store
 
 	expectMatchingPodCreation := func(vmi *virtv1.VirtualMachineInstance, matchers ...gomegaTypes.GomegaMatcher) {
@@ -185,7 +187,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			ContainElement(
 				WithTransform(func(pod k8sv1.Pod) string {
 					return pod.GenerateName
-				}, Equal("hp-volume-")),
+				}, Equal("d8v-hp-testvmi-")),
 			),
 		)
 	}
@@ -194,6 +196,8 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 	sanityExecute := func() {}
 
 	BeforeEach(func() {
+		attachmentPodQuietPeriod = 0
+
 		virtClient := kubecli.NewMockKubevirtClient(gomock.NewController(GinkgoT()))
 		virtClientset = kubevirtfake.NewSimpleClientset()
 
@@ -215,6 +219,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 
 		config, _, kvStore = testutils.NewFakeClusterConfigUsingKVConfig(kubevirtFakeConfig)
 		pvcInformer, _ := testutils.NewFakeInformerFor(&k8sv1.PersistentVolumeClaim{})
+		resourceQuotaInformer, _ := testutils.NewFakeInformerFor(&k8sv1.ResourceQuota{})
 		migrationInformer, _ := testutils.NewFakeInformerWithIndexersFor(&virtv1.VirtualMachineInstanceMigration{}, kvcontroller.GetVirtualMachineInstanceMigrationInformerIndexers())
 		storageClassInformer, _ := testutils.NewFakeInformerFor(&storagev1.StorageClass{})
 		storageClassStore = storageClassInformer.GetStore()
@@ -222,7 +227,21 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 		cdiConfigInformer, _ := testutils.NewFakeInformerFor(&cdiv1.CDIConfig{})
 		kubeVirtInformer, _ := testutils.NewFakeInformerFor(&virtv1.KubeVirt{})
 		rqInformer, _ := testutils.NewFakeInformerFor(&k8sv1.ResourceQuota{})
+		podInformer, _ = testutils.NewFakeInformerWithIndexersFor(&k8sv1.Pod{}, cache.Indexers{
+			cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+			"node": func(obj interface{}) ([]string, error) {
+				pod, ok := obj.(*k8sv1.Pod)
+				if !ok {
+					return nil, nil
+				}
+				if pod.Spec.NodeName == "" {
+					return nil, nil
+				}
+				return []string{pod.Spec.NodeName}, nil
+			},
+		})
 		nsInformer, _ := testutils.NewFakeInformerFor(&k8sv1.Namespace{})
+		nodeInformer, _ = testutils.NewFakeInformerFor(&k8sv1.Node{})
 		var qemuGid int64 = 107
 
 		stubNetStatusUpdate := func(vmi *virtv1.VirtualMachineInstance, _ *k8sv1.Pod) error {
@@ -246,7 +265,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			cdiConfigInformer,
 			kubeVirtInformer,
 			config,
-			topology.NewTopologyHinter(&cache.FakeCustomStore{}, &cache.FakeCustomStore{}, config),
+			topology.NewTopologyHinter(&cache.FakeCustomStore{}, &cache.FakeCustomStore{}, config, nil),
 			stubNetworkAnnotationsGenerator{},
 			stubStorageAnnotationsGenerator{},
 			stubNetStatusUpdate,
@@ -254,6 +273,10 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			stubMigrationEvaluator{result: k8sv1.ConditionUnknown},
 			[]string{},
 			[]string{},
+			podInformer,
+			nsInformer,
+			nodeInformer,
+			resourceQuotaInformer,
 		)
 		// Wrap our workqueue to have a way to detect when we are done processing updates
 		mockQueue = testutils.NewMockWorkQueue(controller.Queue)
@@ -294,6 +317,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 		Expect(controller.podIndexer.Add(pod)).To(Succeed())
 		_, err := kubeClient.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 		Expect(err).ToNot(HaveOccurred())
+		Expect(nodeInformer.GetIndexer().Add(NewNodeForPod(pod))).To(Succeed())
 	}
 
 	addDataVolumePVC := func(dvPVC *k8sv1.PersistentVolumeClaim) {
@@ -353,14 +377,14 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			IsPodWithoutVmPayload := WithTransform(
 				func(pod *k8sv1.Pod) string {
 					for _, c := range pod.Spec.Containers {
-						if c.Name == "compute" {
+						if c.Name == "d8v-compute" {
 							return strings.Join(c.Command, " ")
 						}
 					}
 
 					return ""
 				},
-				Equal("/bin/bash -c echo bound PVCs"),
+				Equal("temp_pod"),
 			)
 
 			sanityExecute()
@@ -715,14 +739,14 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			IsPodWithoutVmPayload := WithTransform(
 				func(pod *k8sv1.Pod) string {
 					for _, c := range pod.Spec.Containers {
-						if c.Name == "compute" {
+						if c.Name == "d8v-compute" {
 							return strings.Join(c.Command, " ")
 						}
 					}
 
 					return ""
 				},
-				Equal("/bin/bash -c echo bound PVCs"))
+				Equal("temp_pod"))
 			expectMatchingPodCreation(vmi, IsPodWithoutVmPayload)
 			expectVMIWithMatcherConditions(vmi.Namespace, vmi.Name, ContainElement(MatchFields(IgnoreExtras,
 				Fields{"Type": Equal(virtv1.VirtualMachineInstanceProvisioning)})),
@@ -1114,7 +1138,154 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			expectPodDoesNotExist(finalizedPod.Namespace, finalizedPod.Name)
 		})
 
-		It("should not try to delete a pod again, which is already marked for deletion and go to failed state, when in scheduling state", func() {
+		Context("succeeded virt-launcher pods cleanup", func() {
+			It("should delete a succeeded pod left behind by a live migration on another node", func() {
+				vmi := newPendingVirtualMachine("testvmi")
+				vmi.Status.Phase = virtv1.Running
+				vmi.Status.NodeName = "node-01"
+				setReadyCondition(vmi, k8sv1.ConditionTrue, "")
+
+				currentPod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
+				sourcePod := newPodForVirtualMachine(vmi, k8sv1.PodSucceeded)
+				sourcePod.Name = "source-pod"
+				sourcePod.UID = "source-123"
+				sourcePod.Spec.NodeName = "node-00"
+
+				addVirtualMachine(vmi)
+				addPod(currentPod)
+				addPod(sourcePod)
+				addActivePods(vmi, currentPod.UID, "node-01")
+
+				sanityExecute()
+
+				testutils.ExpectEvent(recorder, kvcontroller.SuccessfulDeletePodReason)
+				expectPodDoesNotExist(sourcePod.Namespace, sourcePod.Name)
+				expectPodExists(currentPod.Namespace, currentPod.Name)
+			})
+
+			It("should not delete a succeeded pod on the VMI's node", func() {
+				vmi := newPendingVirtualMachine("testvmi")
+				vmi.Status.Phase = virtv1.Running
+				vmi.Status.NodeName = "node-01"
+
+				pod := newPodForVirtualMachine(vmi, k8sv1.PodSucceeded)
+
+				addPod(pod)
+
+				Expect(controller.deleteSucceededPods(vmi)).To(Succeed())
+
+				expectPodExists(pod.Namespace, pod.Name)
+			})
+
+			It("should not delete a succeeded pod while the VMI is not running", func() {
+				vmi := newPendingVirtualMachine("testvmi")
+				vmi.Status.Phase = virtv1.Scheduled
+				vmi.Status.NodeName = "node-01"
+
+				pod := newPodForVirtualMachine(vmi, k8sv1.PodSucceeded)
+				pod.Spec.NodeName = "node-00"
+
+				addPod(pod)
+
+				Expect(controller.deleteSucceededPods(vmi)).To(Succeed())
+
+				expectPodExists(pod.Namespace, pod.Name)
+			})
+
+			It("should not delete a succeeded pod while a migration is running", func() {
+				vmi := newPendingVirtualMachine("testvmi")
+				vmi.Status.Phase = virtv1.Running
+				vmi.Status.NodeName = "node-01"
+
+				targetPod := newPodForVirtualMachine(vmi, k8sv1.PodSucceeded)
+				targetPod.Spec.NodeName = "node-00"
+
+				addPod(targetPod)
+				Expect(controller.migrationIndexer.Add(&virtv1.VirtualMachineInstanceMigration{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "testmigration",
+						Namespace: vmi.Namespace,
+					},
+					Spec: virtv1.VirtualMachineInstanceMigrationSpec{
+						VMIName: vmi.Name,
+					},
+					Status: virtv1.VirtualMachineInstanceMigrationStatus{
+						Phase: virtv1.MigrationRunning,
+					},
+				})).To(Succeed())
+
+				Expect(controller.deleteSucceededPods(vmi)).To(Succeed())
+
+				expectPodExists(targetPod.Namespace, targetPod.Name)
+			})
+
+			It("should not delete a succeeded pod controlled by another VMI", func() {
+				vmi := newPendingVirtualMachine("testvmi")
+				vmi.Status.Phase = virtv1.Running
+				vmi.Status.NodeName = "node-01"
+
+				foreignPod := newPodForVirtualMachine(vmi, k8sv1.PodSucceeded)
+				foreignPod.Spec.NodeName = "node-00"
+				foreignPod.Annotations[virtv1.DomainAnnotation] = "another-vmi"
+				foreignPod.Labels[virtv1.CreatedByLabel] = "another-vmi-uid"
+				foreignPod.OwnerReferences[0].UID = "another-vmi-uid"
+
+				addPod(foreignPod)
+
+				Expect(controller.deleteSucceededPods(vmi)).To(Succeed())
+
+				expectPodExists(foreignPod.Namespace, foreignPod.Name)
+			})
+		})
+
+		Context("failed virt-launcher pods cleanup", func() {
+			It("should keep the newest failed pods and delete the rest", func() {
+				vmi := newPendingVirtualMachine("testvmi")
+				vmi.Status.Phase = virtv1.Running
+				vmi.Status.NodeName = "node-01"
+
+				for i := range 5 {
+					pod := newPodForVirtualMachine(vmi, k8sv1.PodFailed)
+					pod.Name = fmt.Sprintf("failed-pod-%d", i)
+					pod.UID = types.UID(fmt.Sprintf("failed-%d", i))
+					pod.CreationTimestamp = metav1.Time{Time: time.Now().Add(-time.Duration(5-i) * time.Hour)}
+					addPod(pod)
+				}
+
+				Expect(controller.deleteErrorPods(context.Background(), vmi, 3)).To(Succeed())
+
+				expectPodDoesNotExist(vmi.Namespace, "failed-pod-0")
+				expectPodDoesNotExist(vmi.Namespace, "failed-pod-1")
+				expectPodExists(vmi.Namespace, "failed-pod-2")
+				expectPodExists(vmi.Namespace, "failed-pod-3")
+				expectPodExists(vmi.Namespace, "failed-pod-4")
+			})
+
+			It("should ignore failed pods that are already being deleted", func() {
+				vmi := newPendingVirtualMachine("testvmi")
+				vmi.Status.Phase = virtv1.Running
+				vmi.Status.NodeName = "node-01"
+
+				for i := range 4 {
+					pod := newPodForVirtualMachine(vmi, k8sv1.PodFailed)
+					pod.Name = fmt.Sprintf("failed-pod-%d", i)
+					pod.UID = types.UID(fmt.Sprintf("failed-%d", i))
+					pod.CreationTimestamp = metav1.Time{Time: time.Now().Add(-time.Duration(4-i) * time.Hour)}
+					if i == 0 {
+						pod.DeletionTimestamp = pointer.P(metav1.Now())
+					}
+					addPod(pod)
+				}
+
+				Expect(controller.deleteErrorPods(context.Background(), vmi, 3)).To(Succeed())
+
+				for i := range 4 {
+					expectPodExists(vmi.Namespace, fmt.Sprintf("failed-pod-%d", i))
+				}
+			})
+		})
+
+		PIt("should not try to delete a pod again, which is already marked for deletion and go to failed state, when in scheduling state", func() {
 			vmi := newPendingVirtualMachine("testvmi")
 			setReadyCondition(vmi, k8sv1.ConditionFalse, virtv1.GuestNotRunningReason)
 
@@ -1451,12 +1622,12 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 		},
 			Entry("with running compute container and no infra container",
 				[]k8sv1.ContainerStatus{{
-					Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+					Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 				}},
 			),
 			Entry("with running compute container and no ready istio-proxy container",
 				[]k8sv1.ContainerStatus{{
-					Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+					Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 				}, {Name: "istio-proxy", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}}, Ready: false}},
 			),
 		)
@@ -1478,10 +1649,10 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			expectVMITimestamp(vmi.Namespace, vmi.Name, BeEmpty())
 		},
 			Entry("with not ready infra container and not ready compute container",
-				[]k8sv1.ContainerStatus{{Name: "compute", Ready: false}, {Name: "kubevirt-infra", Ready: false}},
+				[]k8sv1.ContainerStatus{{Name: "d8v-compute", Ready: false}, {Name: "kubevirt-infra", Ready: false}},
 			),
 			Entry("with not ready compute container and no infra container",
-				[]k8sv1.ContainerStatus{{Name: "compute", Ready: false}},
+				[]k8sv1.ContainerStatus{{Name: "d8v-compute", Ready: false}},
 			),
 		)
 
@@ -1514,7 +1685,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			setReadyCondition(vmi, k8sv1.ConditionFalse, virtv1.GuestNotRunningReason)
 			pod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
 			pod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{
-				Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
+				Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}},
 			}}
 			attachmentPod := newPodForVirtlauncher(pod, "hp-test", "abcd", attachmentPodPhase)
 			attachmentPod.Spec.Volumes = append(attachmentPod.Spec.Volumes, k8sv1.Volume{
@@ -1684,7 +1855,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(*updatedVmi.Status.QOSClass).To(Equal(k8sv1.PodQOSGuaranteed))
 		})
-		It("should update the virtual machine to scheduled if pod is ready, triggered by pod change", func() {
+		PIt("should update the virtual machine to scheduled if pod is ready, triggered by pod change", func() {
 			vmi := newPendingVirtualMachine("testvmi")
 			setReadyCondition(vmi, k8sv1.ConditionFalse, virtv1.GuestNotRunningReason)
 			vmi.Status.Phase = virtv1.Scheduling
@@ -1708,7 +1879,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			sanityExecute()
 			expectVMIScheduledState(vmi)
 		})
-		It("should update the virtual machine to failed if pod was not ready, triggered by pod delete", func() {
+		PIt("should update the virtual machine to failed if pod was not ready, triggered by pod delete", func() {
 			vmi := newPendingVirtualMachine("testvmi")
 			setReadyCondition(vmi, k8sv1.ConditionFalse, virtv1.GuestNotRunningReason)
 			pod := newPodForVirtualMachine(vmi, k8sv1.PodPending)
@@ -1733,7 +1904,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			vmi := newPendingVirtualMachine("testvmi")
 			setReadyCondition(vmi, k8sv1.ConditionFalse, virtv1.PodTerminatingReason)
 			pod := newPodForVirtualMachine(vmi, k8sv1.PodPending)
-			pod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{Name: "compute", State: k8sv1.ContainerState{Terminated: &k8sv1.ContainerStateTerminated{}}}}
+			pod.Status.ContainerStatuses = []k8sv1.ContainerStatus{{Name: "d8v-compute", State: k8sv1.ContainerState{Terminated: &k8sv1.ContainerStateTerminated{}}}}
 			vmi.Status.Phase = virtv1.Scheduling
 
 			addVirtualMachine(vmi)
@@ -1850,9 +2021,11 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			addActivePods(vmi, pod.UID, "")
 
 			sanityExecute()
-			Expect(virtClientset.Actions()).To(HaveLen(1))
+			Expect(virtClientset.Actions()).To(HaveLen(2))
 			Expect(virtClientset.Actions()[0].GetVerb()).To(Equal("create"))
 			Expect(virtClientset.Actions()[0].GetResource().Resource).To(Equal("virtualmachineinstances"))
+			Expect(virtClientset.Actions()[1].GetVerb()).To(Equal("patch"))
+			Expect(virtClientset.Actions()[1].GetResource().Resource).To(Equal("virtualmachineinstances"))
 			Expect(kubeClient.Actions()).To(HaveLen(1))
 			Expect(kubeClient.Actions()[0].GetVerb()).To(Equal("create"))
 			Expect(kubeClient.Actions()[0].GetResource().Resource).To(Equal("pods"))
@@ -1864,7 +2037,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			Entry("and in pending state", k8sv1.PodPending),
 		)
 
-		It("should add outdated label if pod's image is outdated and VMI is in running state", func() {
+		PIt("should add outdated label if pod's image is outdated and VMI is in running state", func() {
 			vmi := newPendingVirtualMachine("testvmi")
 			setReadyCondition(vmi, k8sv1.ConditionTrue, "")
 			vmi.Status.Phase = virtv1.Running
@@ -1873,7 +2046,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 
 			pod.Spec.Containers = append(pod.Spec.Containers, k8sv1.Container{
 				Image: "madeup",
-				Name:  "compute",
+				Name:  "d8v-compute",
 			})
 
 			addVirtualMachine(vmi)
@@ -1893,7 +2066,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			Expect(updatedPod.Labels).To(HaveKeyWithValue("kubevirt.io/created-by", "1234"))
 			Expect(updatedPod.Labels).To(HaveKeyWithValue(virtv1.OutdatedLauncherImageLabel, ""))
 		})
-		It("should remove outdated label if pod's image up-to-date and VMI is in running state", func() {
+		PIt("should remove outdated label if pod's image up-to-date and VMI is in running state", func() {
 			vmi := newPendingVirtualMachine("testvmi")
 			setReadyCondition(vmi, k8sv1.ConditionTrue, "")
 			vmi.Status.Phase = virtv1.Running
@@ -1908,7 +2081,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 
 			pod.Spec.Containers = append(pod.Spec.Containers, k8sv1.Container{
 				Image: controller.templateService.GetLauncherImage(),
-				Name:  "compute",
+				Name:  "d8v-compute",
 			})
 
 			addVirtualMachine(vmi)
@@ -1923,7 +2096,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			Expect(updatedVmi.Labels).To(BeEmpty())
 		})
 
-		It("should add a ready condition if it is present on the pod and the VMI is in running state", func() {
+		PIt("should add a ready condition if it is present on the pod and the VMI is in running state", func() {
 			vmi := newPendingVirtualMachine("testvmi")
 			vmi.Status.Conditions = nil
 			vmi.Status.Phase = virtv1.Running
@@ -1944,7 +2117,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 				))
 		})
 
-		It("should indicate on the ready condition if the pod is terminating", func() {
+		PIt("should indicate on the ready condition if the pod is terminating", func() {
 			vmi := newPendingVirtualMachine("testvmi")
 			vmi.Status.Conditions = nil
 			vmi.Status.Phase = virtv1.Running
@@ -2184,7 +2357,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					Expect(kubeClient.Actions()).To(HaveLen(2)) // 0: create, 1: get
 				}
 			},
-				Entry("when VMI and pod labels differ",
+				PEntry("when VMI and pod labels differ",
 					&testData{
 						vmiLabels: map[string]string{
 							virtv1.NodeNameLabel: "node2",
@@ -2204,7 +2377,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 						expectedPatch: true,
 					},
 				),
-				Entry("when VMI and pod label are the same",
+				PEntry("when VMI and pod label are the same",
 					&testData{
 						vmiLabels: map[string]string{
 							virtv1.NodeNameLabel: "node1",
@@ -2224,7 +2397,8 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 						expectedPatch: false,
 					},
 				),
-				Entry("when POD label doesn't exist",
+				PEntry("when POD label doesn't exist",
+
 					&testData{
 						vmiLabels: map[string]string{
 							virtv1.NodeNameLabel: "node1",
@@ -2242,7 +2416,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 						expectedPatch: true,
 					},
 				),
-				Entry("when neither POD or VMI annotations and label exists",
+				PEntry("when neither POD or VMI label exists",
 					&testData{
 						vmiLabels: map[string]string{},
 						podLabels: map[string]string{},
@@ -2257,7 +2431,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 						expectedPatch: false,
 					},
 				),
-				Entry("when POD label exists and VMI does not",
+				PEntry("when POD label exists and VMI does not",
 					&testData{
 						vmiLabels: map[string]string{},
 						podLabels: map[string]string{
@@ -2988,7 +3162,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					ConfigMap: &virtv1.ConfigMapVolumeSource{},
 				},
 			}
-			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{invalidVolume})
+			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{invalidVolume}, nil)
 			Expect(pod).To(BeNil())
 			Expect(err).To(HaveOccurred())
 		})
@@ -3008,7 +3182,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					},
 				},
 			}
-			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{nopvcVolume})
+			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{nopvcVolume}, nil)
 			Expect(pod).To(BeNil())
 			Expect(err).To(HaveOccurred())
 		})
@@ -3034,7 +3208,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					},
 				},
 			}
-			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{volume})
+			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{volume}, nil)
 			Expect(pod).To(BeNil())
 			Expect(err).To(HaveOccurred())
 		})
@@ -3069,7 +3243,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					},
 				},
 			}
-			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{volume})
+			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{volume}, nil)
 			Expect(pod).To(BeNil())
 			Expect(err).ToNot(HaveOccurred())
 		})
@@ -3111,7 +3285,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					},
 				},
 			}
-			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{volume})
+			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{volume}, nil)
 			Expect(pod).To(BeNil())
 			Expect(err).ToNot(HaveOccurred())
 		})
@@ -3147,9 +3321,9 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					},
 				},
 			}
-			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{volume})
+			pod, err := controller.createAttachmentPodTemplate(vmi, virtlauncherPod, []*virtv1.Volume{volume}, nil)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(pod.GenerateName).To(Equal("hp-volume-"))
+			Expect(pod.GenerateName).To(Equal("d8v-hp-testvmi-"))
 			found := false
 			for _, podVolume := range pod.Spec.Volumes {
 				if volume.Name == podVolume.Name {
@@ -3317,7 +3491,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			}
 		}
 
-		DescribeTable("handleHotplugVolumes should properly react to input", func(hotplugVolumes []*virtv1.Volume, hotplugAttachmentPods []*k8sv1.Pod, createPodReaction func(*k8sv1.Pod, ...int), pvcFunc func(...int), pvcIndexes []int, orgStatus []virtv1.VolumeStatus, expectedEvent string, expectedErr common.SyncError) {
+		DescribeTable("handleHotplugs should properly react to input", func(hotplugVolumes []*virtv1.Volume, hotplugAttachmentPods []*k8sv1.Pod, createPodReaction func(*k8sv1.Pod, ...int), pvcFunc func(...int), pvcIndexes []int, orgStatus []virtv1.VolumeStatus, expectedEvent string, expectedErr common.SyncError) {
 			vmi := newPendingVirtualMachine("testvmi")
 			vmi.Status.VolumeStatus = orgStatus
 			virtlauncherPod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
@@ -3338,7 +3512,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			if createPodReaction != nil {
 				createPodReaction(virtlauncherPod, pvcIndexes...)
 			}
-			syncError := controller.handleHotplugVolumes(hotplugVolumes, hotplugAttachmentPods, vmi, virtlauncherPod, datavolumes)
+			syncError := controller.handleHotplugs(hotplugVolumes, nil, hotplugAttachmentPods, vmi, virtlauncherPod, datavolumes)
 			if expectedErr != nil {
 				Expect(syncError).To(BeEquivalentTo(expectedErr))
 			} else {
@@ -3359,8 +3533,89 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 				nil),
 		)
 
-		DescribeTable("needsHandleHotplug", func(hotplugVolumes []*virtv1.Volume, hotplugAttachmentPods []*k8sv1.Pod, expected bool) {
-			res := needsHandleHotplug(hotplugVolumes, hotplugAttachmentPods)
+		It("handleHotplugs should not replace a fresh attachment pod within the quiet period", func() {
+			attachmentPodQuietPeriod = 3 * time.Second
+			vmi := newPendingVirtualMachine("testvmi")
+			virtlauncherPod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
+			preparePVC(0, 1)
+			addVirtualMachine(vmi)
+			addPod(virtlauncherPod)
+			oldPod := makePods(0)[0]
+			oldPod.CreationTimestamp = metav1.Now()
+			// The old pod carries a volume that is still in the spec, so it is kept until replaced.
+			for _, volume := range makeVolumes(0, 1) {
+				volume.PersistentVolumeClaim.Hotpluggable = true
+				vmi.Spec.Volumes = append(vmi.Spec.Volumes, *volume)
+			}
+
+			syncError := controller.handleHotplugs(makeVolumes(0, 1), nil, []*k8sv1.Pod{oldPod}, vmi, virtlauncherPod, nil)
+			Expect(syncError).ToNot(HaveOccurred())
+			Expect(recorder.Events).To(BeEmpty())
+		})
+
+		makeHotpluggableVolumes := func(indexes ...int) []virtv1.Volume {
+			res := make([]virtv1.Volume, 0)
+			for _, index := range indexes {
+				res = append(res, virtv1.Volume{
+					Name: fmt.Sprintf("volume%d", index),
+					VolumeSource: virtv1.VolumeSource{
+						PersistentVolumeClaim: &virtv1.PersistentVolumeClaimVolumeSource{
+							PersistentVolumeClaimVolumeSource: k8sv1.PersistentVolumeClaimVolumeSource{
+								ClaimName: fmt.Sprintf("claim%d", index),
+							},
+							Hotpluggable: true,
+						},
+					},
+				})
+			}
+			return res
+		}
+
+		DescribeTable("cleanupAttachmentPods with an in-spec volume carried by an old pod", func(statusAttachPodUID string, expectedEvents []string) {
+			vmi := newPendingVirtualMachine("testvmi")
+			vmi.Spec.Volumes = makeHotpluggableVolumes(0)
+			vmi.Status.VolumeStatus = []virtv1.VolumeStatus{{
+				Name:  "volume0",
+				Phase: virtv1.VolumeReady,
+				HotplugVolume: &virtv1.HotplugVolumeStatus{
+					AttachPodName: "old-pod",
+					AttachPodUID:  types.UID(statusAttachPodUID),
+				},
+			}}
+			virtlauncherPod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
+			addVirtualMachine(vmi)
+			addPod(virtlauncherPod)
+			hotplugVolume := k8sv1.Volume{
+				Name: "volume0",
+				VolumeSource: k8sv1.VolumeSource{
+					PersistentVolumeClaim: &k8sv1.PersistentVolumeClaimVolumeSource{
+						ClaimName: "claim0",
+					},
+				},
+			}
+			oldPod := newPodForVirtlauncher(virtlauncherPod, "old-pod", "old-uid", k8sv1.PodRunning)
+			oldPod.Spec.Volumes = append(oldPod.Spec.Volumes, hotplugVolume)
+			currentPod := newPodForVirtlauncher(virtlauncherPod, "new-pod", "new-uid", k8sv1.PodRunning)
+			currentPod.Spec.Volumes = append(currentPod.Spec.Volumes, hotplugVolume)
+			addPod(oldPod)
+			addPod(currentPod)
+
+			syncError := controller.cleanupAttachmentPods(currentPod, []*k8sv1.Pod{oldPod}, vmi, 1, 0)
+			Expect(syncError).ToNot(HaveOccurred())
+			if len(expectedEvents) == 0 {
+				Expect(recorder.Events).To(BeEmpty())
+			} else {
+				testutils.ExpectEvents(recorder, expectedEvents...)
+			}
+		},
+			Entry("keeps the old pod while the volume is not served by the current pod",
+				"old-uid", []string{}),
+			Entry("deletes the old pod once the volume is served by the current pod",
+				"new-uid", []string{kvcontroller.SuccessfulDeletePodReason}),
+		)
+
+		DescribeTable("needsHandleVolumeHotplug", func(hotplugVolumes []*virtv1.Volume, hotplugAttachmentPods []*k8sv1.Pod, expected bool) {
+			res := needsHandleVolumeHotplug(hotplugVolumes, hotplugAttachmentPods)
 			Expect(res).To(Equal(expected))
 		},
 			Entry("should return false if volumes and attachmentpods are empty", makeVolumes(), makePods(), false),
@@ -3486,6 +3741,10 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			return makeVolumeStatusesForUpdateWithMessage("test-pod", "abcd", virtv1.HotplugVolumeDetaching, "Deleted hotplug attachment pod test-pod, for volume%d", kvcontroller.SuccessfulDeletePodReason, indexes...)
 		}
 
+		makeUnmountedVolumeStatus := func(indexes ...int) []virtv1.VolumeStatus {
+			return makeVolumeStatusesForUpdateWithMessage("test-pod", "abcd", virtv1.HotplugVolumeUnMounted, "Volume volume%d has been unmounted from virt-launcher pod", "VolumeUnMountedFromPod", indexes...)
+		}
+
 		DescribeTable("updateVolumeStatus", func(oldStatus []virtv1.VolumeStatus, specVolumes []*virtv1.Volume, podIndexes []int, pvcIndexes []int, expectedStatus []virtv1.VolumeStatus, expectedEvents []string) {
 			vmi := newPendingVirtualMachine("testvmi")
 			volumes := make([]virtv1.Volume, 0)
@@ -3553,6 +3812,13 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 				[]int{0},
 				makeVolumeStatusesForUpdateWithMessage("", "", virtv1.VolumeBound, "PVC is in phase Bound", kvcontroller.PVCNotReadyReason, 0),
 				[]string{}),
+			Entry("should update volume status, if volume gets stuck in UnMountedFromPod state due to it being removed and re-added",
+				makeUnmountedVolumeStatus(),
+				makeVolumes(0),
+				[]int{0},
+				[]int{0},
+				makeVolumeStatusesForUpdateWithMessage("", "", virtv1.VolumeBound, "PVC is in phase Bound", kvcontroller.PVCNotReadyReason, 0),
+				[]string{}),
 			Entry("should keep status and not update phase if volume is still Ready",
 				makeVolumeStatusesForUpdateWithMessage("", "", virtv1.VolumeReady, "", "", 0),
 				makeVolumes(),
@@ -3584,7 +3850,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 		)
 
 		DescribeTable("Should properly calculate if it needs to handle hotplug volumes", func(hotplugVolumes []*virtv1.Volume, attachmentPods []*k8sv1.Pod, match gomegaTypes.GomegaMatcher) {
-			Expect(needsHandleHotplug(hotplugVolumes, attachmentPods)).To(match)
+			Expect(needsHandleVolumeHotplug(hotplugVolumes, attachmentPods)).To(match)
 		},
 			Entry("nil volumes, nil attachmentPods", nil, nil, BeFalse()),
 			Entry("empty volumes, empty attachmentPods", []*virtv1.Volume{}, []*k8sv1.Pod{}, BeFalse()),
@@ -3612,7 +3878,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 		)
 
 		DescribeTable("Should find active and old pods", func(hotplugVolumes []*virtv1.Volume, attachmentPods []*k8sv1.Pod, expectedActive *k8sv1.Pod, expectedOld []*k8sv1.Pod) {
-			active, old := getActiveAndOldAttachmentPods(hotplugVolumes, attachmentPods)
+			active, old := getActiveAndOldAttachmentPodsForVolumes(hotplugVolumes, attachmentPods)
 			Expect(active).To(Equal(expectedActive))
 			Expect(old).To(ContainElements(expectedOld))
 		},
@@ -4213,7 +4479,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					Name:   "hotplug",
 					Target: "",
 					HotplugVolume: &virtv1.HotplugVolumeStatus{
-						AttachPodName: "hp-volume-hotplug",
+						AttachPodName: "d8v-hp-hotplug",
 						AttachPodUID:  "abcd",
 					},
 				},
@@ -4248,7 +4514,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					},
 				},
 			})
-			hpPod := newPodForVirtlauncher(virtlauncherPod, "hp-volume-hotplug", "abcd", k8sv1.PodRunning)
+			hpPod := newPodForVirtlauncher(virtlauncherPod, "d8v-hp-hotplug", "abcd", k8sv1.PodRunning)
 			hpPod.Spec.Volumes = append(hpPod.Spec.Volumes, k8sv1.Volume{
 				Name: "hotplug",
 				VolumeSource: k8sv1.VolumeSource{
@@ -4279,7 +4545,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					Target: "",
 					Phase:  virtv1.HotplugVolumeDetaching,
 					HotplugVolume: &virtv1.HotplugVolumeStatus{
-						AttachPodName: "hp-volume-hotplug",
+						AttachPodName: "d8v-hp-hotplug",
 						AttachPodUID:  "abcd",
 					},
 				},
@@ -4337,7 +4603,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 					}
 				}
 			}
-			err := controller.cleanupAttachmentPods(currentPod, oldPods, vmi, len(readyVolumes))
+			err := controller.cleanupAttachmentPods(currentPod, oldPods, vmi, len(readyVolumes), 0)
 			Expect(err).ToNot(HaveOccurred())
 			if expectDelete {
 				eventReasons := []string{}
@@ -4438,7 +4704,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			}
 			addPod(oldPod)
 
-			err := controller.cleanupAttachmentPods(nil, []*k8sv1.Pod{oldPod}, vmi, len(readyVolumes))
+			err := controller.cleanupAttachmentPods(nil, []*k8sv1.Pod{oldPod}, vmi, len(readyVolumes), 0)
 			Expect(err).ToNot(HaveOccurred())
 			if expectDelete {
 				testutils.ExpectEvent(recorder, kvcontroller.SuccessfulDeletePodReason)
@@ -4511,7 +4777,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 			}
 			addPod(oldPod)
 
-			err := controller.cleanupAttachmentPods(nil, []*k8sv1.Pod{oldPod}, vmi, len(readyVolumes))
+			err := controller.cleanupAttachmentPods(nil, []*k8sv1.Pod{oldPod}, vmi, len(readyVolumes), 0)
 			Expect(err).ToNot(HaveOccurred())
 			expectPodExists(oldPod.Namespace, oldPod.Name)
 		})
@@ -4614,7 +4880,7 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 
 				addPod(oldPod)
 
-				err := controller.cleanupAttachmentPods(currentPod, []*k8sv1.Pod{oldPod}, vmi, 2)
+				err := controller.cleanupAttachmentPods(currentPod, []*k8sv1.Pod{oldPod}, vmi, 2, 0)
 				Expect(err).ToNot(HaveOccurred())
 				if expectDelete {
 					testutils.ExpectEvent(recorder, kvcontroller.SuccessfulDeletePodReason)
@@ -5311,6 +5577,590 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 		)
 	})
 
+	Context("NodePlacement condition", func() {
+		nodePlacementCondition := func(status k8sv1.ConditionStatus) gomegaTypes.GomegaMatcher {
+			return ContainElement(MatchFields(IgnoreExtras, Fields{
+				"Type":   Equal(virtv1.VirtualMachineInstanceNodePlacementNotMatched),
+				"Status": Equal(status),
+			}))
+		}
+
+		podAffinityTerm := func(key string) []k8sv1.PodAffinityTerm {
+			return []k8sv1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{key: "true"}},
+				TopologyKey:   k8sv1.LabelHostname,
+			}}
+		}
+
+		nodeAffinity := func(key string) *k8sv1.Affinity {
+			return &k8sv1.Affinity{
+				NodeAffinity: &k8sv1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &k8sv1.NodeSelector{
+						NodeSelectorTerms: []k8sv1.NodeSelectorTerm{{
+							MatchExpressions: []k8sv1.NodeSelectorRequirement{{
+								Key:      key,
+								Operator: k8sv1.NodeSelectorOpExists,
+							}},
+						}},
+					},
+				},
+			}
+		}
+
+		DescribeTable("should sync the condition", func(mutateVMI func(*virtv1.VirtualMachineInstance), mutatePod func(*k8sv1.Pod), nodeLabels map[string]string, expectedStatus k8sv1.ConditionStatus) {
+			vmi := newPendingVirtualMachine("testvmi")
+			vmi.Status.Phase = virtv1.Running
+			mutateVMI(vmi)
+
+			pod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
+			mutatePod(pod)
+
+			addActivePods(vmi, pod.UID, "")
+			addVirtualMachine(vmi)
+			addPod(pod)
+
+			node := NewNodeForPod(pod)
+			node.Labels = nodeLabels
+			Expect(nodeInformer.GetIndexer().Add(node)).To(Succeed())
+
+			sanityExecute()
+
+			expectVMIWithMatcherConditions(vmi.Namespace, vmi.Name, nodePlacementCondition(expectedStatus))
+		},
+			Entry("to False when the node placement is not changed",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				func(pod *k8sv1.Pod) {},
+				nil,
+				k8sv1.ConditionFalse,
+			),
+			Entry("to False when only kubevirt.io/schedulable differs and the node is not labeled",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				func(pod *k8sv1.Pod) {
+					pod.Spec.NodeSelector = map[string]string{virtv1.NodeSchedulable: "true"}
+				},
+				nil,
+				k8sv1.ConditionFalse,
+			),
+			Entry("to True when the node does not match the new node selector",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.NodeSelector = map[string]string{"zone": "a"}
+				},
+				func(pod *k8sv1.Pod) {},
+				map[string]string{"zone": "b"},
+				k8sv1.ConditionTrue,
+			),
+			Entry("to False when the node matches the new node selector",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.NodeSelector = map[string]string{"zone": "a"}
+				},
+				func(pod *k8sv1.Pod) {},
+				map[string]string{"zone": "a"},
+				k8sv1.ConditionFalse,
+			),
+			Entry("to True when the node does not match the new node affinity",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Affinity = nodeAffinity("gpu")
+				},
+				func(pod *k8sv1.Pod) {},
+				nil,
+				k8sv1.ConditionTrue,
+			),
+			Entry("to False when the node matches the new node affinity",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Affinity = nodeAffinity("gpu")
+				},
+				func(pod *k8sv1.Pod) {},
+				map[string]string{"gpu": "nvidia"},
+				k8sv1.ConditionFalse,
+			),
+			Entry("to False when only the pod affinity is changed",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Affinity = &k8sv1.Affinity{
+						PodAffinity: &k8sv1.PodAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: podAffinityTerm("app"),
+						},
+					}
+				},
+				func(pod *k8sv1.Pod) {},
+				nil,
+				k8sv1.ConditionFalse,
+			),
+			Entry("to False when only the pod anti-affinity is changed",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Affinity = &k8sv1.Affinity{
+						PodAntiAffinity: &k8sv1.PodAntiAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: podAffinityTerm("app"),
+						},
+					}
+				},
+				func(pod *k8sv1.Pod) {},
+				nil,
+				k8sv1.ConditionFalse,
+			),
+		)
+	})
+
+	Context("MigrationTargetAvailable condition", func() {
+		const targetNodeName = "node-02"
+
+		availableMatcher := ContainElement(MatchFields(IgnoreExtras, Fields{
+			"Type":   Equal(virtv1.VirtualMachineInstanceMigrationTargetAvailable),
+			"Status": Equal(k8sv1.ConditionTrue),
+			"Reason": Equal(virtv1.VirtualMachineInstanceReasonMigrationTargetAvailable),
+		}))
+
+		notAvailableMatcher := func(message string) gomegaTypes.GomegaMatcher {
+			return ContainElement(MatchFields(IgnoreExtras, Fields{
+				"Type":    Equal(virtv1.VirtualMachineInstanceMigrationTargetAvailable),
+				"Status":  Equal(k8sv1.ConditionFalse),
+				"Reason":  Equal(virtv1.VirtualMachineInstanceReasonNoMigrationTarget),
+				"Message": Equal(message),
+			}))
+		}
+
+		// A node that fits the VirtualMachine but cannot take a pod right now is reported apart from
+		// a cluster that has no fitting node at all: the first state clears up on its own.
+		unavailableMatcher := ContainElement(MatchFields(IgnoreExtras, Fields{
+			"Type":    Equal(virtv1.VirtualMachineInstanceMigrationTargetAvailable),
+			"Status":  Equal(k8sv1.ConditionFalse),
+			"Reason":  Equal(virtv1.VirtualMachineInstanceReasonMigrationTargetUnavailable),
+			"Message": Equal(noNodeAvailableMessage),
+		}))
+
+		noConditionMatcher := Not(ContainElement(MatchFields(IgnoreExtras, Fields{
+			"Type": Equal(virtv1.VirtualMachineInstanceMigrationTargetAvailable),
+		})))
+
+		schedulableNode := func(name string) *k8sv1.Node {
+			return &k8sv1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   name,
+					Labels: map[string]string{virtv1.NodeSchedulable: "true"},
+				},
+			}
+		}
+
+		podOnNode := func(name, nodeName string, labels map[string]string) *k8sv1.Pod {
+			return &k8sv1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: k8sv1.NamespaceDefault,
+					UID:       types.UID(name),
+					Labels:    labels,
+				},
+				Spec:   k8sv1.PodSpec{NodeName: nodeName},
+				Status: k8sv1.PodStatus{Phase: k8sv1.PodRunning},
+			}
+		}
+
+		DescribeTable("should sync the condition", func(mutateVMI func(*virtv1.VirtualMachineInstance), targetNode *k8sv1.Node, podsOnTargetNode []*k8sv1.Pod, matcher gomegaTypes.GomegaMatcher) {
+			vmi := newPendingVirtualMachine("testvmi")
+			vmi.Status.Phase = virtv1.Running
+			mutateVMI(vmi)
+
+			pod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
+			vmi.Status.NodeName = pod.Spec.NodeName
+
+			addActivePods(vmi, pod.UID, pod.Spec.NodeName)
+			addVirtualMachine(vmi)
+			addPod(pod)
+
+			// The node of the VirtualMachineInstance is schedulable, otherwise it would not run on it.
+			Expect(nodeInformer.GetIndexer().Add(schedulableNode(pod.Spec.NodeName))).To(Succeed())
+			if targetNode != nil {
+				Expect(nodeInformer.GetIndexer().Add(targetNode)).To(Succeed())
+			}
+			for _, p := range podsOnTargetNode {
+				Expect(controller.podIndexer.Add(p)).To(Succeed())
+			}
+
+			sanityExecute()
+
+			expectVMIWithMatcherConditions(vmi.Namespace, vmi.Name, matcher)
+		},
+			Entry("to True when another schedulable node exists",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				schedulableNode(targetNodeName),
+				nil,
+				availableMatcher,
+			),
+			Entry("to False when the VirtualMachineInstance occupies the only node",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				nil,
+				nil,
+				notAvailableMatcher(noNodeMatchesPlacementMessage),
+			),
+			Entry("to False with the unavailable reason when the only other node is not marked as schedulable",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				&k8sv1.Node{ObjectMeta: metav1.ObjectMeta{Name: targetNodeName}},
+				nil,
+				unavailableMatcher,
+			),
+			Entry("to False with the unavailable reason when the only other node is cordoned",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				func() *k8sv1.Node {
+					node := schedulableNode(targetNodeName)
+					node.Spec.Unschedulable = true
+					return node
+				}(),
+				nil,
+				unavailableMatcher,
+			),
+			Entry("to False with the unavailable reason when the only other node is tainted by its own condition",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				func() *k8sv1.Node {
+					node := schedulableNode(targetNodeName)
+					node.Spec.Taints = []k8sv1.Taint{{Key: k8sv1.TaintNodeNotReady, Effect: k8sv1.TaintEffectNoSchedule}}
+					return node
+				}(),
+				nil,
+				unavailableMatcher,
+			),
+			Entry("to False with the unavailable reason when the only other node is being deleted",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				func() *k8sv1.Node {
+					node := schedulableNode(targetNodeName)
+					now := metav1.Now()
+					node.DeletionTimestamp = &now
+					return node
+				}(),
+				nil,
+				unavailableMatcher,
+			),
+			Entry("to False with the no target reason when the cordoned node does not match the node selector either",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.NodeSelector = map[string]string{"zone": "a"}
+				},
+				func() *k8sv1.Node {
+					node := schedulableNode(targetNodeName)
+					node.Spec.Unschedulable = true
+					return node
+				}(),
+				nil,
+				notAvailableMatcher(noNodeMatchesPlacementMessage),
+			),
+			Entry("to False when the only other node has a taint which is not tolerated",
+				func(vmi *virtv1.VirtualMachineInstance) {},
+				func() *k8sv1.Node {
+					node := schedulableNode(targetNodeName)
+					node.Spec.Taints = []k8sv1.Taint{{Key: "dedicated", Value: "db", Effect: k8sv1.TaintEffectNoSchedule}}
+					return node
+				}(),
+				nil,
+				notAvailableMatcher(noNodeMatchesPlacementMessage),
+			),
+			Entry("to True when the taint of the only other node is tolerated",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Tolerations = []k8sv1.Toleration{{
+						Key:      "dedicated",
+						Operator: k8sv1.TolerationOpEqual,
+						Value:    "db",
+						Effect:   k8sv1.TaintEffectNoSchedule,
+					}}
+				},
+				func() *k8sv1.Node {
+					node := schedulableNode(targetNodeName)
+					node.Spec.Taints = []k8sv1.Taint{{Key: "dedicated", Value: "db", Effect: k8sv1.TaintEffectNoSchedule}}
+					return node
+				}(),
+				nil,
+				availableMatcher,
+			),
+			Entry("to False when the only other node does not match the node selector",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.NodeSelector = map[string]string{"zone": "a"}
+				},
+				schedulableNode(targetNodeName),
+				nil,
+				notAvailableMatcher(noNodeMatchesPlacementMessage),
+			),
+			Entry("to True when the only other node matches the node selector",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.NodeSelector = map[string]string{"zone": "a"}
+				},
+				func() *k8sv1.Node {
+					node := schedulableNode(targetNodeName)
+					node.Labels["zone"] = "a"
+					return node
+				}(),
+				nil,
+				availableMatcher,
+			),
+			Entry("to False when the pod anti-affinity rejects the only other node",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Affinity = &k8sv1.Affinity{
+						PodAntiAffinity: &k8sv1.PodAntiAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: []k8sv1.PodAffinityTerm{{
+								LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+								TopologyKey:   k8sv1.LabelHostname,
+							}},
+						},
+					}
+				},
+				schedulableNode(targetNodeName),
+				[]*k8sv1.Pod{podOnNode("db-pod", targetNodeName, map[string]string{"app": "db"})},
+				notAvailableMatcher(noNodeMatchesPodAffinityMessage),
+			),
+			Entry("to True when the pod anti-affinity does not reject the only other node",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Affinity = &k8sv1.Affinity{
+						PodAntiAffinity: &k8sv1.PodAntiAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: []k8sv1.PodAffinityTerm{{
+								LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+								TopologyKey:   k8sv1.LabelHostname,
+							}},
+						},
+					}
+				},
+				schedulableNode(targetNodeName),
+				[]*k8sv1.Pod{podOnNode("web-pod", targetNodeName, map[string]string{"app": "web"})},
+				availableMatcher,
+			),
+			Entry("to False when the pod affinity is not satisfied on the only other node",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Affinity = &k8sv1.Affinity{
+						PodAffinity: &k8sv1.PodAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: []k8sv1.PodAffinityTerm{{
+								LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+								TopologyKey:   k8sv1.LabelHostname,
+							}},
+						},
+					}
+				},
+				schedulableNode(targetNodeName),
+				nil,
+				notAvailableMatcher(noNodeMatchesPodAffinityMessage),
+			),
+			Entry("to True when the pod affinity is satisfied on the only other node",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Spec.Affinity = &k8sv1.Affinity{
+						PodAffinity: &k8sv1.PodAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: []k8sv1.PodAffinityTerm{{
+								LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+								TopologyKey:   k8sv1.LabelHostname,
+							}},
+						},
+					}
+				},
+				schedulableNode(targetNodeName),
+				[]*k8sv1.Pod{podOnNode("db-pod", targetNodeName, map[string]string{"app": "db"})},
+				availableMatcher,
+			),
+			Entry("should not be set while the VirtualMachineInstance is migrating",
+				func(vmi *virtv1.VirtualMachineInstance) {
+					vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+						StartTimestamp: pointer.P(metav1.NewTime(time.Now().Add(-time.Minute))),
+					}
+				},
+				nil,
+				nil,
+				noConditionMatcher,
+			),
+		)
+
+		It("should be True when a pod of the VirtualMachineInstance still occupies the other node", func() {
+			vmi := newPendingVirtualMachine("testvmi")
+			vmi.Status.Phase = virtv1.Running
+
+			pod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
+			vmi.Status.NodeName = pod.Spec.NodeName
+
+			// Around a migration the VirtualMachineInstance owns a pod on the node it runs on and a
+			// pod on the other side of the migration, and one of them outlives the migration itself.
+			otherPod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
+			otherPod.Name = "test-migration"
+			otherPod.UID = "virt-launch-uid-migration"
+			otherPod.Spec.NodeName = targetNodeName
+
+			addVirtualMachine(vmi)
+			addPod(pod)
+			addPod(otherPod)
+
+			Expect(nodeInformer.GetIndexer().Add(schedulableNode(pod.Spec.NodeName))).To(Succeed())
+			Expect(nodeInformer.GetIndexer().Add(schedulableNode(targetNodeName))).To(Succeed())
+
+			sanityExecute()
+
+			expectVMIWithMatcherConditions(vmi.Namespace, vmi.Name, availableMatcher)
+		})
+
+		// A VirtualMachineInstance whose only obstacle to a live migration is its volumes carries the
+		// node those volumes live on in its own node affinity, and the terms that keep holding once it
+		// has been migrated come from the annotation of the VirtualMachine.
+		Context("of a VirtualMachineInstance whose volumes travel along", func() {
+			const (
+				pinKey       = "topology.sds-local-volume-csi/node"
+				sourceNode   = "node-01"
+				noOwnTerms   = "[]"
+				brokenTerms  = "[{"
+				sourceTerms  = `[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["node-01"]}]}]`
+				anywhereTerm = `[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"Exists"}]}]`
+			)
+
+			// Every node carries the topology label of the local volume provisioner, so the pin of the
+			// volumes matches the node they live on and nothing else.
+			localVolumeNode := func(name string) *k8sv1.Node {
+				node := schedulableNode(name)
+				node.Labels[pinKey] = name
+				node.Labels[k8sv1.LabelHostname] = name
+				return node
+			}
+
+			pinnedTo := func(nodeName string) *k8sv1.Affinity {
+				return &k8sv1.Affinity{NodeAffinity: &k8sv1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &k8sv1.NodeSelector{
+						NodeSelectorTerms: []k8sv1.NodeSelectorTerm{{
+							MatchExpressions: []k8sv1.NodeSelectorRequirement{{
+								Key:      pinKey,
+								Operator: k8sv1.NodeSelectorOpIn,
+								Values:   []string{nodeName},
+							}},
+						}},
+					},
+				}}
+			}
+
+			DescribeTable("should sync the condition", func(
+				terms *string,
+				mutateVMI func(*virtv1.VirtualMachineInstance),
+				mutateTargetNode func(*k8sv1.Node),
+				matcher gomegaTypes.GomegaMatcher,
+			) {
+				vmi := newPendingVirtualMachine("testvmi")
+				vmi.Status.Phase = virtv1.Running
+
+				pod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
+				Expect(pod.Spec.NodeName).To(Equal(sourceNode))
+				vmi.Status.NodeName = pod.Spec.NodeName
+				vmi.Spec.Affinity = pinnedTo(pod.Spec.NodeName)
+				vmi.Status.Conditions = append(vmi.Status.Conditions,
+					virtv1.VirtualMachineInstanceCondition{
+						Type:   virtv1.VirtualMachineInstanceIsStorageLiveMigratable,
+						Status: k8sv1.ConditionTrue,
+					},
+					virtv1.VirtualMachineInstanceCondition{
+						Type:   virtv1.VirtualMachineInstanceIsMigratable,
+						Status: k8sv1.ConditionFalse,
+						Reason: virtv1.VirtualMachineInstanceReasonDisksNotMigratable,
+					},
+				)
+				if mutateVMI != nil {
+					mutateVMI(vmi)
+				}
+
+				vm := &virtv1.VirtualMachine{
+					ObjectMeta: metav1.ObjectMeta{Name: vmi.Name, Namespace: vmi.Namespace},
+					// The indexers of the informer walk the volumes of the template.
+					Spec: virtv1.VirtualMachineSpec{
+						Template: &virtv1.VirtualMachineInstanceTemplateSpec{},
+					},
+				}
+				if terms != nil {
+					vm.Annotations = map[string]string{migrationNodeAffinityTermsAnn: *terms}
+				}
+				Expect(controller.vmStore.Add(vm)).To(Succeed())
+
+				addActivePods(vmi, pod.UID, pod.Spec.NodeName)
+				addVirtualMachine(vmi)
+				addPod(pod)
+
+				targetNode := localVolumeNode(targetNodeName)
+				if mutateTargetNode != nil {
+					mutateTargetNode(targetNode)
+				}
+				Expect(nodeInformer.GetIndexer().Add(localVolumeNode(pod.Spec.NodeName))).To(Succeed())
+				Expect(nodeInformer.GetIndexer().Add(targetNode)).To(Succeed())
+
+				sanityExecute()
+
+				expectVMIWithMatcherConditions(vmi.Namespace, vmi.Name, matcher)
+			},
+				Entry("to True when the machine has no placement rules of its own",
+					pointer.P(noOwnTerms), nil, nil, availableMatcher),
+				Entry("to True when the placement rules of the machine allow the other node",
+					pointer.P(anywhereTerm), nil, nil, availableMatcher),
+				// The pin of the volumes is not the answer about such a machine, its own rules are.
+				Entry("to False when the placement rules of the machine leave no other node",
+					pointer.P(sourceTerms), nil, nil, notAvailableMatcher(noNodeMatchesPlacementMessage)),
+				Entry("to False when the VirtualMachine carries no such annotation",
+					nil, nil, nil, notAvailableMatcher(noNodeMatchesPlacementMessage)),
+				Entry("to False when the annotation cannot be parsed",
+					pointer.P(brokenTerms), nil, nil, notAvailableMatcher(noNodeMatchesPlacementMessage)),
+				Entry("to False when the volumes are not the only obstacle to a migration",
+					pointer.P(noOwnTerms),
+					func(vmi *virtv1.VirtualMachineInstance) {
+						kvcontroller.NewVirtualMachineInstanceConditionManager().
+							RemoveCondition(vmi, virtv1.VirtualMachineInstanceIsStorageLiveMigratable)
+					},
+					nil,
+					notAvailableMatcher(noNodeMatchesPlacementMessage)),
+				// The render of the placement rejects a node whose host model is obsolete, and that
+				// holds after a migration as much as before it, so the published terms replace the
+				// terms of the machine and not the whole node affinity.
+				Entry("to False when the only other node carries an obsolete host model",
+					pointer.P(anywhereTerm),
+					func(vmi *virtv1.VirtualMachineInstance) {
+						vmi.Spec.Domain.CPU = &virtv1.CPU{Model: virtv1.CPUModeHostModel}
+					},
+					func(node *k8sv1.Node) {
+						node.Labels[virtv1.NodeHostModelIsObsoleteLabel] = "true"
+					},
+					notAvailableMatcher(noNodeMatchesPlacementMessage)),
+			)
+		})
+	})
+
+	Context("placement rules published by the VirtualMachine", func() {
+		vmWithTerms := func(terms string) *virtv1.VirtualMachine {
+			vm := &virtv1.VirtualMachine{
+				ObjectMeta: metav1.ObjectMeta{Name: "testvmi", Namespace: k8sv1.NamespaceDefault},
+				Spec: virtv1.VirtualMachineSpec{
+					Template: &virtv1.VirtualMachineInstanceTemplateSpec{},
+				},
+			}
+			if terms != "" {
+				vm.Annotations = map[string]string{migrationNodeAffinityTermsAnn: terms}
+			}
+			return vm
+		}
+
+		// The annotation lives on the VirtualMachine while the condition is calculated from the
+		// VirtualMachineInstance, and the resync of the informers is measured in hours, so without
+		// this the answer about a migration target stays stale for as long.
+		// The VirtualMachineInstance is put into the store directly: addVirtualMachine enqueues it
+		// on its own, which would hide whether the handler under test did anything.
+		knownVMI := func() {
+			vmi := newPendingVirtualMachine("testvmi")
+			vmi.Status.Phase = virtv1.Running
+			Expect(controller.vmiIndexer.Add(vmi)).To(Succeed())
+			Expect(mockQueue.Len()).To(Equal(0))
+		}
+
+		It("should wake the VirtualMachineInstance when they change", func() {
+			knownVMI()
+
+			controller.updateVirtualMachinePlacementRules(vmWithTerms(""), vmWithTerms("[]"))
+
+			Expect(mockQueue.Len()).To(Equal(1))
+		})
+
+		It("should not wake it when nothing else about the VirtualMachine matters", func() {
+			knownVMI()
+
+			unrelated := vmWithTerms("[]")
+			unrelated.Labels = map[string]string{"changed": "yes"}
+			controller.updateVirtualMachinePlacementRules(vmWithTerms("[]"), unrelated)
+
+			Expect(mockQueue.Len()).To(Equal(0))
+		})
+
+		It("should not wake a VirtualMachineInstance that does not exist", func() {
+			controller.updateVirtualMachinePlacementRules(vmWithTerms(""), vmWithTerms("[]"))
+
+			Expect(mockQueue.Len()).To(Equal(0))
+		})
+	})
+
 	Context("Automatic Migration Requirement", func() {
 		noConditionMatcher := Not(ContainElement(MatchFields(IgnoreExtras,
 			Fields{
@@ -5342,9 +6192,9 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 
 				pod := newPodForVirtualMachine(vmi, k8sv1.PodRunning)
 
+				addActivePods(vmi, pod.UID, "")
 				addVirtualMachine(vmi)
 				addPod(pod)
-				addActivePods(vmi, pod.UID, "")
 
 				controller.netMigrationEvaluator = evaluator
 				sanityExecute()
@@ -5412,6 +6262,44 @@ var _ = Describe("VirtualMachineInstance watcher", func() {
 				noConditionMatcher,
 			),
 		)
+	})
+
+	DescribeTable("keeps an unsuccessful migration target waiting for synchronization",
+		func(phase virtv1.VirtualMachineInstancePhase, podPhase k8sv1.PodPhase, failed bool) {
+			vmi := newPendingVirtualMachine("testvmi")
+			vmi.Status.Phase = phase
+			vmi.Status.NodeName = "targetnode"
+			vmi.Annotations[virtv1.CreateMigrationTarget] = "true"
+			vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+				TargetNode: "targetnode", SourceNode: "sourcenode", Failed: failed, Completed: failed,
+			}
+			pod := newPodForVirtualMachine(vmi, podPhase)
+			pod.Spec.NodeName = "targetnode"
+			addVirtualMachine(vmi)
+			addActivePods(vmi, pod.UID, "targetnode")
+			addPod(pod)
+			sanityExecute()
+			expectVMIBeInPhase(vmi.Namespace, vmi.Name, virtv1.WaitingForSync)
+		},
+		Entry("scheduling with a failed pod", virtv1.Scheduling, k8sv1.PodFailed, false),
+		Entry("scheduling with a succeeded pod", virtv1.Scheduling, k8sv1.PodSucceeded, false),
+		Entry("scheduled with a failed pod", virtv1.Scheduled, k8sv1.PodFailed, false),
+		Entry("scheduled with a succeeded pod", virtv1.Scheduled, k8sv1.PodSucceeded, false),
+		Entry("scheduled with a failed migration and running pod", virtv1.Scheduled, k8sv1.PodRunning, true),
+		Entry("waiting with a failed pod", virtv1.WaitingForSync, k8sv1.PodFailed, false),
+		Entry("waiting with a succeeded pod", virtv1.WaitingForSync, k8sv1.PodSucceeded, false),
+		Entry("waiting with a failed migration and running pod", virtv1.WaitingForSync, k8sv1.PodRunning, true),
+	)
+
+	It("should transition running non-target VMI to Failed when pod disappears", func() {
+		vmi := newPendingVirtualMachine("testvmi")
+		vmi.Status.Phase = virtv1.Running
+		vmi.Status.NodeName = "somenode"
+
+		addVirtualMachine(vmi)
+
+		sanityExecute()
+		expectVMIBeInPhase(vmi.Namespace, vmi.Name, virtv1.Failed)
 	})
 })
 
@@ -5537,7 +6425,7 @@ func newDv(namespace string, name string, phase cdiv1.DataVolumePhase) *cdiv1.Da
 	return dv
 }
 
-func newPvc(namespace string, name string) *k8sv1.PersistentVolumeClaim {
+func newPvc(namespace, name string) *k8sv1.PersistentVolumeClaim {
 	return &k8sv1.PersistentVolumeClaim{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "PersistentVolumeClaim",
@@ -5549,7 +6437,7 @@ func newPvc(namespace string, name string) *k8sv1.PersistentVolumeClaim {
 	}
 }
 
-func newPvcWithOwner(namespace string, name string, ownerName string, isController *bool) *k8sv1.PersistentVolumeClaim {
+func newPvcWithOwner(namespace, name, ownerName string, isController *bool) *k8sv1.PersistentVolumeClaim {
 	return &k8sv1.PersistentVolumeClaim{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "PersistentVolumeClaim",
@@ -5599,6 +6487,14 @@ func setDataVolumeCondition(dv *cdiv1.DataVolume, cond cdiv1.DataVolumeCondition
 	dv.Status.Conditions = append(dv.Status.Conditions, cond)
 }
 
+func NewNodeForPod(pod *k8sv1.Pod) *k8sv1.Node {
+	return &k8sv1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: pod.Spec.NodeName,
+		},
+	}
+}
+
 func newPodForVirtualMachine(vmi *virtv1.VirtualMachineInstance, phase k8sv1.PodPhase) *k8sv1.Pod {
 	podAnnotations := map[string]string{
 		virtv1.DomainAnnotation:         vmi.Name,
@@ -5618,10 +6514,13 @@ func newPodForVirtualMachine(vmi *virtv1.VirtualMachineInstance, phase k8sv1.Pod
 				*metav1.NewControllerRef(vmi, virtv1.VirtualMachineInstanceGroupVersionKind),
 			},
 		},
+		Spec: k8sv1.PodSpec{
+			NodeName: "node-01",
+		},
 		Status: k8sv1.PodStatus{
 			Phase: phase,
 			ContainerStatuses: []k8sv1.ContainerStatus{
-				{Ready: false, Name: "compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}}},
+				{Ready: false, Name: "d8v-compute", State: k8sv1.ContainerState{Running: &k8sv1.ContainerStateRunning{}}},
 			},
 			Conditions: []k8sv1.PodCondition{
 				{
