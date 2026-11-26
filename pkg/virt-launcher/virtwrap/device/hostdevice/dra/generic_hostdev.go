@@ -33,6 +33,7 @@ import (
 const (
 	failedCreateGenericHostDevicesFmt = "failed to create dra generic host-devices: %v"
 	DRAHostDeviceAliasPrefix          = "dra-hostdevice-"
+	DRAHotplugHostDeviceAliasPrefix   = "dra-hotplug-hostdevice-"
 )
 
 // CreateDRAHostDevices creates host devices for HostDevices allocated via DRA.
@@ -42,12 +43,18 @@ func CreateDRAHostDevices(vmi *v1.VirtualMachineInstance, basePath string) ([]ap
 		return hostDevices, nil
 	}
 
+	// Devices of hotpluggable claims are attached to the running domain by HotplugHostDevices.
+	hotpluggable := hotpluggableResourceClaimNames(vmi)
+
 	for _, hd := range vmi.Spec.Domain.Devices.HostDevices {
 		if !drautil.IsHostDeviceDRA(hd) {
 			continue
 		}
+		if _, ok := hotpluggable[hd.Name]; ok {
+			continue
+		}
 
-		hostDevice, err := createHostDeviceForHostDevice(hd, basePath, vmi.Spec)
+		hostDevice, err := createHostDeviceForHostDevice(hd, hostDeviceStatusAttributes(vmi, hd.Name), basePath, vmi.Spec)
 		if err != nil {
 			return nil, fmt.Errorf(failedCreateGenericHostDevicesFmt, err)
 		}
@@ -56,16 +63,20 @@ func CreateDRAHostDevices(vmi *v1.VirtualMachineInstance, basePath string) ([]ap
 		}
 	}
 
-	if err := validateCreationOfDRAHostDevices(vmi.Spec.Domain.Devices.HostDevices, hostDevices); err != nil {
+	if err := validateCreationOfDRAHostDevices(vmi.Spec.Domain.Devices.HostDevices, hostDevices, hotpluggable); err != nil {
 		return nil, fmt.Errorf(failedCreateGenericHostDevicesFmt, err)
 	}
 
 	return hostDevices, nil
 }
 
-func createHostDeviceForHostDevice(hd v1.HostDevice, basePath string, vmiSpecs v1.VirtualMachineInstanceSpec) (*api.HostDevice, error) {
+func createHostDeviceForHostDevice(hd v1.HostDevice, statusAttrs *v1.DeviceAttribute, basePath string, vmiSpecs v1.VirtualMachineInstanceSpec) (*api.HostDevice, error) {
 	if hd.ClaimRequest == nil || hd.ClaimRequest.ClaimName == "" || hd.ClaimRequest.RequestName == "" {
 		return nil, fmt.Errorf("HostDevice %s has incomplete ClaimRequest", hd.Name)
+	}
+
+	if usbHostDevice := usbHostDeviceFromStatus(hd.Name, statusAttrs); usbHostDevice != nil {
+		return usbHostDevice, nil
 	}
 
 	claimName := hd.ClaimRequest.ClaimName
@@ -75,7 +86,7 @@ func createHostDeviceForHostDevice(hd v1.HostDevice, basePath string, vmiSpecs v
 	// Check mdevUUID first: a device with both pciBusID and mdevUUID is a
 	// mediated (vGPU) device whose parent happens to expose pciBusID. Treating
 	// it as PCI passthrough would be incorrect.
-	mdevUUID, mdevErr := drautil.GetMDevUUIDForClaim(basePath, resourceClaims, claimName, requestName)
+	mdevUUID, mdevErr := getMDevUUID(statusAttrs, basePath, resourceClaims, claimName, requestName)
 	if mdevErr == nil {
 		log.Log.V(2).Infof("Adding DRA MDEV HostDevice for %s", hd.Name)
 		model := "vfio-pci"
@@ -95,7 +106,7 @@ func createHostDeviceForHostDevice(hd v1.HostDevice, basePath string, vmiSpecs v
 		}, nil
 	}
 
-	pciAddr, pciErr := drautil.GetPCIAddressForClaim(basePath, resourceClaims, claimName, requestName)
+	pciAddr, pciErr := getPCIAddress(statusAttrs, basePath, resourceClaims, claimName, requestName)
 	if pciErr == nil {
 		log.Log.V(2).Infof("Adding DRA PCI HostDevice for %s", hd.Name)
 		hostAddr, err := device.NewPciAddressField(pciAddr)
@@ -113,10 +124,10 @@ func createHostDeviceForHostDevice(hd v1.HostDevice, basePath string, vmiSpecs v
 	return nil, fmt.Errorf("HostDevice %s has no mdevUUID or pciBusID in metadata for claim %s request %s (mdev: %v, pci: %v)", hd.Name, claimName, requestName, mdevErr, pciErr)
 }
 
-func validateCreationOfDRAHostDevices(genericHostDevices []v1.HostDevice, hostDevices []api.HostDevice) error {
+func validateCreationOfDRAHostDevices(genericHostDevices []v1.HostDevice, hostDevices []api.HostDevice, hotpluggable map[string]struct{}) error {
 	var hostDevsWithDRA []v1.HostDevice
 	for _, hd := range genericHostDevices {
-		if drautil.IsHostDeviceDRA(hd) {
+		if _, ok := hotpluggable[hd.Name]; !ok && drautil.IsHostDeviceDRA(hd) {
 			hostDevsWithDRA = append(hostDevsWithDRA, hd)
 		}
 	}
@@ -134,4 +145,14 @@ func hasHostDevicesWithDRA(vmi *v1.VirtualMachineInstance) bool {
 		}
 	}
 	return false
+}
+
+func hotpluggableResourceClaimNames(vmi *v1.VirtualMachineInstance) map[string]struct{} {
+	names := make(map[string]struct{})
+	for _, resourceClaim := range vmi.Spec.ResourceClaims {
+		if resourceClaim.Hotpluggable {
+			names[resourceClaim.Name] = struct{}{}
+		}
+	}
+	return names
 }

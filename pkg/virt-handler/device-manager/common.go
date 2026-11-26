@@ -191,6 +191,10 @@ func (h *DeviceUtilsHandler) ReadMDEVAvailableInstances(mdevType string, parentI
 		return 0, err
 	}
 
+	if len(lines) == 0 {
+		return 0, fmt.Errorf("no data found in %s", path)
+	}
+
 	i, err := strconv.Atoi(string(lines[0]))
 	if err != nil {
 		return 0, err
@@ -259,7 +263,7 @@ func gRPCConnect(socketPath string, timeout time.Duration) (*grpc.ClientConn, er
 }
 
 func SocketPath(deviceName string) string {
-	return filepath.Join(v1beta1.DevicePluginPath, fmt.Sprintf("kubevirt-%s.sock", deviceName))
+	return filepath.Join(v1beta1.DevicePluginPath, fmt.Sprintf("virtualization-deckhouse-%s.sock", deviceName))
 }
 
 func IsChanClosed(ch <-chan struct{}) bool {
