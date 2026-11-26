@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -55,6 +56,10 @@ import (
 	clientutil "kubevirt.io/client-go/util"
 	virtversion "kubevirt.io/client-go/version"
 
+	golog "log"
+
+	k8sappsv1 "k8s.io/api/apps/v1"
+
 	"kubevirt.io/kubevirt/pkg/certificates/bootstrap"
 	"kubevirt.io/kubevirt/pkg/controller"
 	"kubevirt.io/kubevirt/pkg/healthz"
@@ -63,6 +68,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/monitoring/profiler"
 	netadmitter "kubevirt.io/kubevirt/pkg/network/admitter"
 	mime "kubevirt.io/kubevirt/pkg/rest"
+	"kubevirt.io/kubevirt/pkg/rest/auth"
 	"kubevirt.io/kubevirt/pkg/rest/filter"
 	"kubevirt.io/kubevirt/pkg/service"
 	"kubevirt.io/kubevirt/pkg/util"
@@ -95,6 +101,9 @@ const (
 	httpStatusNotFoundMessage     = "Not Found"
 	httpStatusBadRequestMessage   = "Bad Request"
 	httpStatusInternalServerError = "Internal Server Error"
+
+	VirtAPIRateLimiterQPSEnvVar   = "VIRT_API_RATE_LIMITER_QPS"
+	VirtAPIRateLimiterBurstEnvVar = "VIRT_API_RATE_LIMITER_BURST"
 )
 
 type VirtApi interface {
@@ -148,6 +157,16 @@ func NewVirtApi() VirtApi {
 	app := &virtAPIApp{}
 	app.BindAddress = defaultHost
 	app.Port = defaultPort
+
+	app.MetricsAuth = true
+	app.MetricsAuthOptions = &auth.ResourceAttributes{
+		Group:       k8sappsv1.SchemeGroupVersion.Group,
+		Version:     k8sappsv1.SchemeGroupVersion.Version,
+		Resource:    "deployments",
+		Namespace:   "d8-virtualization",
+		Name:        "virt-api",
+		Subresource: "prometheus-metrics",
+	}
 
 	return app
 }
@@ -360,6 +379,11 @@ func (app *virtAPIApp) composeSubresources() {
 			Param(definitions.PreserveSessionParam(subws)).
 			Operation(version.Version + "VNC").
 			Doc("Open a websocket connection to connect to VNC on the specified VirtualMachineInstance."))
+		subws.Route(subws.GET(definitions.NamespacedResourcePath(subresourcesvmiGVR) + definitions.SubResourcePath("spice")).
+			To(subresourceApp.SPICERequestHandler).
+			Param(definitions.NamespaceParam(subws)).Param(definitions.NameParam(subws)).
+			Operation(version.Version + "SPICE").
+			Doc("Open a websocket connection to connect to SPICE on the specified VirtualMachineInstance."))
 		subws.Route(subws.GET(definitions.NamespacedResourcePath(subresourcesvmiGVR) + definitions.SubResourcePath("vnc/screenshot")).
 			To(subresourceApp.ScreenshotRequestHandler).
 			Param(definitions.NamespaceParam(subws)).
@@ -601,7 +625,7 @@ func (app *virtAPIApp) composeSubresources() {
 			Returns(http.StatusOK, "OK", "").
 			Returns(http.StatusBadRequest, httpStatusBadRequestMessage, ""))
 
-		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmGVR)+definitions.SubResourcePath("evacuate/cancel")).
+		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmGVR)+definitions.SubResourcePath("evacuatecancel")).
 			To(subresourceApp.EvacuateCancelHandler(subresourceApp.FetchVirtualMachineInstanceForVM)).
 			Consumes(mime.MIME_ANY).
 			Reads(v1.EvacuateCancelOptions{}).
@@ -613,7 +637,7 @@ func (app *virtAPIApp) composeSubresources() {
 			Returns(http.StatusBadRequest, httpStatusBadRequestMessage, "").
 			Returns(http.StatusInternalServerError, httpStatusInternalServerError, ""))
 
-		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmiGVR)+definitions.SubResourcePath("evacuate/cancel")).
+		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmiGVR)+definitions.SubResourcePath("evacuatecancel")).
 			To(subresourceApp.EvacuateCancelHandler(subresourceApp.FetchVirtualMachineInstance)).
 			Consumes(mime.MIME_ANY).
 			Reads(v1.EvacuateCancelOptions{}).
@@ -645,6 +669,46 @@ func (app *virtAPIApp) composeSubresources() {
 			Doc("Redefine a checkpoint for a VirtualMachineInstance.").
 			Returns(http.StatusOK, "OK", "").
 			Returns(http.StatusNotFound, httpStatusNotFoundMessage, "").
+			Returns(http.StatusBadRequest, httpStatusBadRequestMessage, ""))
+
+		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmiGVR)+definitions.SubResourcePath("addresourceclaim")).
+			To(subresourceApp.VMIAddResourceClaimRequestHandler).
+			Consumes(mime.MIME_ANY).
+			Reads(v1.AddResourceClaimOptions{}).
+			Param(definitions.NamespaceParam(subws)).Param(definitions.NameParam(subws)).
+			Operation(version.Version+"vmi-addresourceclaim").
+			Doc("Add a resource claim and host device to a running Virtual Machine Instance").
+			Returns(http.StatusOK, "OK", "").
+			Returns(http.StatusBadRequest, httpStatusBadRequestMessage, ""))
+
+		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmiGVR)+definitions.SubResourcePath("removeresourceclaim")).
+			To(subresourceApp.VMIRemoveResourceClaimRequestHandler).
+			Consumes(mime.MIME_ANY).
+			Reads(v1.RemoveResourceClaimOptions{}).
+			Param(definitions.NamespaceParam(subws)).Param(definitions.NameParam(subws)).
+			Operation(version.Version+"vmi-removeresourceclaim").
+			Doc("Removes a resource claim and host device from a running Virtual Machine Instance").
+			Returns(http.StatusOK, "OK", "").
+			Returns(http.StatusBadRequest, httpStatusBadRequestMessage, ""))
+
+		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmGVR)+definitions.SubResourcePath("addresourceclaim")).
+			To(subresourceApp.VMAddResourceClaimRequestHandler).
+			Consumes(mime.MIME_ANY).
+			Reads(v1.AddResourceClaimOptions{}).
+			Param(definitions.NamespaceParam(subws)).Param(definitions.NameParam(subws)).
+			Operation(version.Version+"vm-addresourceclaim").
+			Doc("Add a resource claim and host device to a running Virtual Machine.").
+			Returns(http.StatusOK, "OK", "").
+			Returns(http.StatusBadRequest, httpStatusBadRequestMessage, ""))
+
+		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmGVR)+definitions.SubResourcePath("removeresourceclaim")).
+			To(subresourceApp.VMRemoveResourceClaimRequestHandler).
+			Consumes(mime.MIME_ANY).
+			Reads(v1.RemoveResourceClaimOptions{}).
+			Param(definitions.NamespaceParam(subws)).Param(definitions.NameParam(subws)).
+			Operation(version.Version+"vm-removeresourceclaim").
+			Doc("Removes a resource claim and host device from a running Virtual Machine.").
+			Returns(http.StatusOK, "OK", "").
 			Returns(http.StatusBadRequest, httpStatusBadRequestMessage, ""))
 
 		// Return empty api resource list.
@@ -734,11 +798,19 @@ func (app *virtAPIApp) composeSubresources() {
 						Namespaced: true,
 					},
 					{
+						Name:       "virtualmachines/evacuatecancel",
+						Namespaced: true,
+					},
+					{
 						Name:       "virtualmachines/objectgraph",
 						Namespaced: true,
 					},
 					{
-						Name:       "virtualmachines/evacuate/cancel",
+						Name:       "virtualmachines/addresourceclaim",
+						Namespaced: true,
+					},
+					{
+						Name:       "virtualmachines/removeresourceclaim",
 						Namespaced: true,
 					},
 					{
@@ -782,7 +854,15 @@ func (app *virtAPIApp) composeSubresources() {
 						Namespaced: true,
 					},
 					{
-						Name:       "virtualmachineinstances/evacuate/cancel",
+						Name:       "virtualmachineinstances/evacuatecancel",
+						Namespaced: true,
+					},
+					{
+						Name:       "virtualmachineinstances/addresourceclaim",
+						Namespaced: true,
+					},
+					{
+						Name:       "virtualmachineinstances/removeresourceclaim",
 						Namespaced: true,
 					},
 				}
@@ -1072,7 +1152,7 @@ func (app *virtAPIApp) registerMutatingWebhook(informers *webhooks.Informers) {
 	})
 }
 
-func (app *virtAPIApp) setupTLS(k8sCAManager kvtls.KubernetesCAManager, kubevirtCAManager kvtls.ClientCAManager) {
+func (app *virtAPIApp) setupTLS(k8sCAManager kvtls.KubernetesCAManager, kubevirtCAManager, virtualizationCAManager kvtls.ClientCAManager) {
 
 	// A VerifyClientCertIfGiven request means we're not guaranteed
 	// a client has been authenticated unless they provide a peer
@@ -1089,7 +1169,7 @@ func (app *virtAPIApp) setupTLS(k8sCAManager kvtls.KubernetesCAManager, kubevirt
 	// response is given. That status request won't send a peer cert regardless
 	// if the TLS handshake requests it. As a result, the TLS handshake fails
 	// and our aggregated endpoint never becomes available.
-	app.tlsConfig = kvtls.SetupTLSWithCertManager(k8sCAManager, app.certmanager, tls.VerifyClientCertIfGiven, app.clusterConfig)
+	app.tlsConfig = kvtls.SetupTLSWithVirtualizationCAManager(k8sCAManager, virtualizationCAManager, app.certmanager, tls.VerifyClientCertIfGiven, app.clusterConfig)
 	app.handlerTLSConfiguration = kvtls.SetupTLSForVirtHandlerClients(kubevirtCAManager, app.handlerCertManager, app.externallyManaged)
 }
 
@@ -1107,14 +1187,32 @@ func (app *virtAPIApp) startTLS(informerFactory controller.KubeInformerFactory) 
 
 	authConfigMapInformer := informerFactory.ApiAuthConfigMap()
 	kubevirtCAConfigInformer := informerFactory.KubeVirtCAConfigMap()
+	virtualizationCAConfigInformer := informerFactory.VirtualizationCA()
 
 	k8sCAManager := kvtls.NewKubernetesClientCAManager(authConfigMapInformer.GetStore())
 	kubevirtCAInformer := kvtls.NewCAManager(kubevirtCAConfigInformer.GetStore(), app.namespace, app.caConfigMapName)
-	app.setupTLS(k8sCAManager, kubevirtCAInformer)
+	virtualizationCAInformer := kvtls.NewCAManager(virtualizationCAConfigInformer.GetStore(), app.namespace, "virtualization-ca")
+	app.setupTLS(k8sCAManager, kubevirtCAInformer, virtualizationCAInformer)
 
 	app.Compose()
 
-	http.Handle("/metrics", promhttp.Handler())
+	if app.MetricsAuth {
+		log.Log.Infof("metrics: auth enabled")
+		if app.MetricsAuthOptions == nil {
+			golog.Fatal("metrics auth options are required")
+		}
+		if err := app.MetricsAuthOptions.Validate(); err != nil {
+			golog.Fatalf("invalid metrics auth options: %v", err)
+		}
+		log.Log.Infof("metrics: auth options: %v", app.MetricsAuthOptions)
+
+		handler := auth.NewMiddlewareFromKubevirtClient(app.virtCli, *app.MetricsAuthOptions).Handler(promhttp.Handler())
+		http.Handle("/metrics", handler)
+	} else {
+		log.Log.Infof("metrics: auth disabled")
+		http.Handle("/metrics", promhttp.Handler())
+	}
+
 	server := &http.Server{
 		Addr:      fmt.Sprintf("%s:%d", app.BindAddress, app.Port),
 		TLSConfig: app.tlsConfig,
@@ -1202,6 +1300,7 @@ func (app *virtAPIApp) Run() {
 
 	kubeInformerFactory.ApiAuthConfigMap()
 	kubeInformerFactory.KubeVirtCAConfigMap()
+	kubeInformerFactory.VirtualizationCA()
 	crdInformer := kubeInformerFactory.CRD()
 	vmiPresetInformer := kubeInformerFactory.VirtualMachinePreset()
 	vmRestoreInformer := kubeInformerFactory.VirtualMachineRestore()
@@ -1288,8 +1387,29 @@ func (app *virtAPIApp) shouldChangeLogVerbosity() {
 // Update virt-handler rate limiter
 func (app *virtAPIApp) shouldChangeRateLimiter() {
 	config := app.clusterConfig.GetConfig()
+
 	qps := config.APIConfiguration.RestClient.RateLimiter.TokenBucketRateLimiter.QPS
+	if os.Getenv(VirtAPIRateLimiterQPSEnvVar) != "" {
+		qpsFromEnv, err := strconv.ParseFloat(os.Getenv(VirtAPIRateLimiterQPSEnvVar), 32)
+		if err != nil {
+			log.Log.Errorf("failed to parse %s: %s, will use default QPS burst %v", VirtAPIRateLimiterQPSEnvVar, err, qps)
+		} else {
+			qps = float32(qpsFromEnv)
+			log.Log.V(2).Infof("use rate limiter QPS %v from %s", qps, VirtAPIRateLimiterQPSEnvVar)
+		}
+	}
+
 	burst := config.APIConfiguration.RestClient.RateLimiter.TokenBucketRateLimiter.Burst
+	if os.Getenv(VirtAPIRateLimiterBurstEnvVar) != "" {
+		burstFromEnv, err := strconv.ParseInt(os.Getenv(VirtAPIRateLimiterBurstEnvVar), 10, 32)
+		if err != nil {
+			log.Log.Errorf("failed to parse %s: %s, will use default burst %d", VirtAPIRateLimiterBurstEnvVar, err, burst)
+		} else {
+			burst = int(burstFromEnv)
+			log.Log.V(2).Infof("use rate limiter burst %v from %s", burst, VirtAPIRateLimiterBurstEnvVar)
+		}
+	}
+
 	app.reloadableRateLimiter.Set(flowcontrol.NewTokenBucketRateLimiter(qps, burst))
 	log.Log.V(2).Infof("setting rate limiter for the API to %v QPS and %v Burst", qps, burst)
 	qps = config.WebhookConfiguration.RestClient.RateLimiter.TokenBucketRateLimiter.QPS

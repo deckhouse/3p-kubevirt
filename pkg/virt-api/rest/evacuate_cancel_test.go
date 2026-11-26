@@ -194,19 +194,35 @@ var _ = Describe("EvacuateCancel Subresource API", func() {
 			vmi.SetOwnerReferences([]metav1.OwnerReference{{UID: vm.UID}})
 			vmi = createVMI(vmi)
 
+			request.Request.Body = newEvacuateCancelBody(&v1.EvacuateCancelOptions{EvacuationNodeName: workerNodeWithTaint})
 			app.EvacuateCancelHandler(app.FetchVirtualMachineInstanceForVM)(request, response)
 			Expect(response.StatusCode()).To(Equal(http.StatusBadRequest))
 		})
 
-		It("Should fail because opts is empty(invalid)", func() {
+		It("should cancel the evacuation of a drained node when the node is not named", func() {
+			vmi := newVMI(true, workerNodeWithTaint)
+			vm := createVM(newVM(vmi))
+			vmi.SetOwnerReferences([]metav1.OwnerReference{{UID: vm.UID}})
+			vmi = createVMI(vmi)
+
+			request.Request.Body = newEvacuateCancelBody(&v1.EvacuateCancelOptions{})
+			app.EvacuateCancelHandler(app.FetchVirtualMachineInstanceForVM)(request, response)
+			Expect(response.StatusCode()).To(Equal(http.StatusOK))
+
+			vmi, err := virtClient.VirtualMachineInstance(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(vmi.Status.EvacuationNodeName).To(BeEmpty())
+		})
+
+		It("should reject a node that does not match the evacuation", func() {
 			vmi := newVMI(true, workerNode)
 			vm := createVM(newVM(vmi))
 			vmi.SetOwnerReferences([]metav1.OwnerReference{{UID: vm.UID}})
 			vmi = createVMI(vmi)
 
-			opt := &v1.EvacuateCancelOptions{}
+			opt := &v1.EvacuateCancelOptions{EvacuationNodeName: "other-node"}
 
-			//empty opts is invalid
+			// The patch must not cancel an evacuation on another node.
 			request.Request.Body = newEvacuateCancelBody(opt)
 			app.EvacuateCancelHandler(app.FetchVirtualMachineInstanceForVM)(request, response)
 			Expect(response.StatusCode()).To(Equal(http.StatusInternalServerError))
@@ -246,8 +262,19 @@ var _ = Describe("EvacuateCancel Subresource API", func() {
 
 		It("should fail because the node has taint", func() {
 			createVMI(newVMI(false, workerNodeWithTaint))
+			request.Request.Body = newEvacuateCancelBody(&v1.EvacuateCancelOptions{EvacuationNodeName: workerNodeWithTaint})
 			app.EvacuateCancelHandler(app.FetchVirtualMachineInstance)(request, response)
 			Expect(response.StatusCode()).To(Equal(http.StatusBadRequest))
+		})
+
+		It("should cancel the evacuation without a body", func() {
+			vmi := createVMI(newVMI(true, workerNode))
+			app.EvacuateCancelHandler(app.FetchVirtualMachineInstance)(request, response)
+			Expect(response.StatusCode()).To(Equal(http.StatusOK))
+
+			vmi, err := virtClient.VirtualMachineInstance(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(vmi.Status.EvacuationNodeName).To(BeEmpty())
 		})
 
 		It("Should fail because opts is invalid", func() {

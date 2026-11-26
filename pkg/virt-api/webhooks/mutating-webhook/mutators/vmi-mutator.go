@@ -37,6 +37,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/defaults"
 	kvpointer "kubevirt.io/kubevirt/pkg/pointer"
 	"kubevirt.io/kubevirt/pkg/util"
+	hwutil "kubevirt.io/kubevirt/pkg/util/hardware"
 	webhookutils "kubevirt.io/kubevirt/pkg/util/webhooks"
 	"kubevirt.io/kubevirt/pkg/virt-api/webhooks"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
@@ -124,6 +125,34 @@ func (mutator *VMIsMutator) Mutate(ar *admissionv1.AdmissionReview) *admissionv1
 			return webhookutils.ToAdmissionResponseError(err)
 		}
 
+		// To maintain backward compatibility, a mutation webhook was added.
+		// This ensures that if a VMI is created by another controller within KubeVirt (instead of a user), the serial number is automatically truncated to MaxSCSISerialLen.
+		// This prevents issues where an existing VM with an invalid serial length would fail validation when starting a VMI.
+		// Without this, such a VM could break due to the validation webhook rejecting the creation of VMI, effectively blocking its startup.
+		for _, ref := range newVMI.OwnerReferences {
+			if ref.APIVersion == v1.SchemeGroupVersion.String() {
+				for i := range newVMI.Spec.Domain.Devices.Disks {
+					d := &newVMI.Spec.Domain.Devices.Disks[i]
+					if d.Disk != nil && d.Disk.Bus == v1.DiskBusSCSI {
+						d.Serial = hwutil.TruncateSCSIDiskSerial(d.Serial)
+					}
+				}
+				break
+			}
+		}
+
+		if newVMI.Spec.Domain.CPU.IsolateEmulatorThread {
+			_, emulatorThreadCompleteToEvenParityAnnotationExists := mutator.ClusterConfig.GetConfigFromKubeVirtCR().Annotations[v1.EmulatorThreadCompleteToEvenParity]
+			if emulatorThreadCompleteToEvenParityAnnotationExists &&
+				mutator.ClusterConfig.AlignCPUsEnabled() {
+				log.Log.V(4).Infof("Copy %s annotation from Kubevirt CR", v1.EmulatorThreadCompleteToEvenParity)
+				if newVMI.Annotations == nil {
+					newVMI.Annotations = map[string]string{}
+				}
+				newVMI.Annotations[v1.EmulatorThreadCompleteToEvenParity] = ""
+			}
+		}
+
 		// Add foreground finalizer
 		newVMI.Finalizers = append(newVMI.Finalizers, v1.VirtualMachineInstanceFinalizer)
 
@@ -148,6 +177,7 @@ func (mutator *VMIsMutator) Mutate(ar *admissionv1.AdmissionReview) *admissionv1
 		// the status subresource. Until then we need to update Status and Metadata labels in parallel for e.g. Migrations.
 		if !equality.Semantic.DeepEqual(newVMI.Status, oldVMI.Status) {
 			if _, isKubeVirtServiceAccount := mutator.KubeVirtServiceAccounts[ar.Request.UserInfo.Username]; !isKubeVirtServiceAccount {
+				log.Log.Infof("Ignore status update for unknown service account %s, ", ar.Request.UserInfo.Username)
 				patchSet.AddOption(patch.WithReplace("/status", oldVMI.Status))
 			}
 		}
@@ -182,7 +212,7 @@ func (mutator *VMIsMutator) Mutate(ar *admissionv1.AdmissionReview) *admissionv1
 }
 
 func markAsNonroot(vmi *v1.VirtualMachineInstance) {
-	vmi.Status.RuntimeUser = 107
+	vmi.Status.RuntimeUser = util.NonRootUID
 }
 
 // setDefaultPciTopologyVersion sets the PCI topology version annotation to v3
