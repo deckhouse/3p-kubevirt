@@ -231,18 +231,6 @@ func newApiServerClusterRole() *rbacv1.ClusterRole {
 			},
 			{
 				APIGroups: []string{
-					"cdi.kubevirt.io",
-				},
-				Resources: []string{
-					"datasources",
-					"datavolumes",
-				},
-				Verbs: []string{
-					"get", "list", "watch",
-				},
-			},
-			{
-				APIGroups: []string{
 					"",
 				},
 				Resources: []string{
@@ -341,7 +329,7 @@ func newApiServerAuthDelegatorClusterRoleBinding(namespace string) *rbacv1.Clust
 			Kind:       "ClusterRoleBinding",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "kubevirt-apiserver-auth-delegator",
+			Name: "kubevirt-internal-virtualization-apiserver-auth-delegator",
 			Labels: map[string]string{
 				virtv1.AppLabel: "",
 			},

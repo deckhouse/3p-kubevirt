@@ -22,6 +22,7 @@ package apply
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +40,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
-	apiregv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
@@ -341,6 +341,18 @@ type Reconciler struct {
 	aggregatorclient install.APIServiceInterface
 	expectations     *util.Expectations
 	recorder         record.EventRecorder
+
+	// Set once Sync got as far as the certificates, so a caller that keeps them
+	// rotated on its own knows this Sync already did.
+	certificatesReached bool
+}
+
+// CertificatesReached reports whether Sync got as far as applying the
+// certificates. A caller must not rotate them itself when it did: the full sync
+// evaluates the secrets through the same informer cache, which cannot have
+// observed a write made earlier in the very same reconcile.
+func (r *Reconciler) CertificatesReached() bool {
+	return r.certificatesReached
 }
 
 func NewReconciler(kv *v1.KubeVirt, targetStrategy install.StrategyInterface, stores util.Stores, config util.OperatorConfig, virtClient kubecli.KubevirtClient, k8sClient kubernetes.Interface, aggregatorclient install.APIServiceInterface, expectations *util.Expectations, recorder record.EventRecorder) (*Reconciler, error) {
@@ -394,7 +406,7 @@ func (r *Reconciler) Sync(queue workqueue.TypedRateLimitingInterface[string]) (b
 	apiDeploymentsRolledOver := haveApiDeploymentsRolledOver(r.targetStrategy, r.kv, r.stores)
 	controllerDeploymentsRolledOver := haveControllerDeploymentsRolledOver(r.targetStrategy, r.kv, r.stores)
 
-	exportProxyDeploymentsRolledOver := haveExportProxyDeploymentsRolledOver(r.targetStrategy, r.kv, r.stores)
+	exportProxyDeploymentsRolledOver := !r.exportProxyEnabled() || haveExportProxyDeploymentsRolledOver(r.targetStrategy, r.kv, r.stores)
 	synchronizationControllerEnabled := r.isFeatureGateEnabled(featuregate.DecentralizedLiveMigration)
 	synchronizationControllerDeploymentRolledOver := !synchronizationControllerEnabled || haveSynchronizationControllerDeploymentsRolledOver(r.targetStrategy, r.kv, r.stores)
 	virtTemplateDeploymentEnabled := r.virtTemplateDeploymentEnabled()
@@ -493,6 +505,7 @@ func (r *Reconciler) Sync(queue workqueue.TypedRateLimitingInterface[string]) (b
 		return false, err
 	}
 
+	r.certificatesReached = true
 	err = r.createOrUpdateComponentsWithCertificates(queue)
 	if err != nil {
 		return false, err
@@ -517,10 +530,11 @@ func (r *Reconciler) Sync(queue workqueue.TypedRateLimitingInterface[string]) (b
 		}
 	}
 
-	err = r.syncKubevirtNamespaceLabels()
-	if err != nil {
-		return false, err
-	}
+	// Disable sync kubevirt namespace labels
+	// err = r.syncKubevirtNamespaceLabels()
+	// if err != nil {
+	//	 return false, err
+	// }
 
 	if !infrastructureRolledOver {
 		// still waiting on roll out before cleaning up.
@@ -601,6 +615,12 @@ func (r *Reconciler) createOrRollBackSystem(apiDeploymentsRolledOver bool) (bool
 
 	// create/update ExportProxy Deployments
 	for _, deployment := range r.targetStrategy.ExportProxyDeployments() {
+		if !r.exportProxyEnabled() {
+			if err := r.deleteDeployment(deployment); err != nil {
+				return false, err
+			}
+			continue
+		}
 		deployment, err := r.syncDeployment(deployment)
 		if err != nil {
 			return false, err
@@ -735,31 +755,6 @@ func (r *Reconciler) deleteObjectsNotInInstallStrategy() error {
 					if err != nil {
 						r.expectations.MutatingWebhook.DeletionObserved(r.kvKey, key)
 						log.Log.Errorf("Failed to delete webhook %+v: %v", webhook, err)
-						return err
-					}
-				}
-			}
-		}
-	}
-
-	// remove unused APIServices
-	objects = r.stores.APIServiceCache.List()
-	for _, obj := range objects {
-		if apiService, ok := obj.(*apiregv1.APIService); ok && apiService.DeletionTimestamp == nil {
-			found := false
-			for _, targetAPIService := range r.targetStrategy.APIServices() {
-				if targetAPIService.Name == apiService.Name {
-					found = true
-					break
-				}
-			}
-			if !found {
-				if key, err := controller.KeyFunc(apiService); err == nil {
-					r.expectations.APIService.AddExpectedDeletion(r.kvKey, key)
-					err := r.aggregatorclient.Delete(context.Background(), apiService.Name, deleteOptions)
-					if err != nil {
-						r.expectations.APIService.DeletionObserved(r.kvKey, key)
-						log.Log.Errorf("Failed to delete apiService %+v: %v", apiService, err)
 						return err
 					}
 				}
@@ -1235,6 +1230,14 @@ func (r *Reconciler) deleteObjectsNotInInstallStrategy() error {
 
 func (r *Reconciler) isFeatureGateEnabled(fg string) bool {
 	return featuregate.IsEnabled(fg, r.kv.Spec.Configuration.DeveloperConfiguration)
+}
+
+// exportProxyEnabled reports whether virt-exportproxy is deployed. VMExport is GA since
+// KubeVirt 1.9, but the proxy is still deployed only when the gate is listed explicitly,
+// as before 1.9: the platform does not use VM exports and does not ship the proxy image.
+func (r *Reconciler) exportProxyEnabled() bool {
+	devConfig := r.kv.Spec.Configuration.DeveloperConfiguration
+	return devConfig != nil && slices.Contains(devConfig.FeatureGates, featuregate.VMExportGate)
 }
 
 func (r *Reconciler) commonInstancetypesDeploymentEnabled() bool {

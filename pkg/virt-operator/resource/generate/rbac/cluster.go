@@ -39,14 +39,14 @@ import (
 
 const (
 	// ClusterRoleAdmin is the name of the ClusterRole that aggregates to the default admin role
-	ClusterRoleAdmin = "kubevirt.io:admin"
+	ClusterRoleAdmin = "kubevirt.internal.virtualization.deckhouse.io:admin"
 	// ClusterRoleEdit is the name of the ClusterRole that aggregates to the default edit role
-	ClusterRoleEdit = "kubevirt.io:edit"
+	ClusterRoleEdit = "kubevirt.internal.virtualization.deckhouse.io:edit"
 	// ClusterRoleView is the name of the ClusterRole that aggregates to the default view role
-	ClusterRoleView = "kubevirt.io:view"
+	ClusterRoleView = "kubevirt.internal.virtualization.deckhouse.io:view"
 
-	defaultClusterRoleName          = "kubevirt.io:default"
-	instancetypeViewClusterRoleName = "instancetype.kubevirt.io:view"
+	defaultClusterRoleName          = "kubevirt.internal.virtualization.deckhouse.io:default"
+	instancetypeViewClusterRoleName = "instancetype.kubevirt.internal.virtualization.deckhouse.io:view"
 
 	apiVersion            = "version"
 	apiGuestFs            = "guestfs"
@@ -67,17 +67,19 @@ const (
 	apiVMClones           = "virtualmachineclones"
 	apiVMPools            = "virtualmachinepools"
 
-	apiVMExpandSpec     = "virtualmachines/expand-spec"
-	apiVMPortForward    = "virtualmachines/portforward"
-	apiVMStart          = "virtualmachines/start"
-	apiVMStop           = "virtualmachines/stop"
-	apiVMRestart        = "virtualmachines/restart"
-	apiVMAddVolume      = "virtualmachines/addvolume"
-	apiVMRemoveVolume   = "virtualmachines/removevolume"
-	apiVMMigrate        = "virtualmachines/migrate"
-	apiVMMemoryDump     = "virtualmachines/memorydump"
-	apiVMObjectGraph    = "virtualmachines/objectgraph"
-	apiVMEvacuateCancel = "virtualmachines/evacuate/cancel"
+	apiVMExpandSpec          = "virtualmachines/expand-spec"
+	apiVMPortForward         = "virtualmachines/portforward"
+	apiVMStart               = "virtualmachines/start"
+	apiVMStop                = "virtualmachines/stop"
+	apiVMRestart             = "virtualmachines/restart"
+	apiVMAddVolume           = "virtualmachines/addvolume"
+	apiVMRemoveVolume        = "virtualmachines/removevolume"
+	apiVMMigrate             = "virtualmachines/migrate"
+	apiVMMemoryDump          = "virtualmachines/memorydump"
+	apiVMObjectGraph         = "virtualmachines/objectgraph"
+	apiVMEvacuateCancel      = "virtualmachines/evacuatecancel"
+	apiVMAddResourceClaim    = "virtualmachines/addresourceclaim"
+	apiVMRemoveResourceClaim = "virtualmachines/removeresourceclaim"
 
 	apiVMInstancesConsole                   = "virtualmachineinstances/console"
 	apiVMInstancesVNC                       = "virtualmachineinstances/vnc"
@@ -87,6 +89,8 @@ const (
 	apiVMInstancesUnpause                   = "virtualmachineinstances/unpause"
 	apiVMInstancesAddVolume                 = "virtualmachineinstances/addvolume"
 	apiVMInstancesRemoveVolume              = "virtualmachineinstances/removevolume"
+	apiVMInstancesAddResourceClaim          = "virtualmachineinstances/addresourceclaim"
+	apiVMInstancesRemoveResourceClaim       = "virtualmachineinstances/removeresourceclaim"
 	apiVMInstancesFreeze                    = "virtualmachineinstances/freeze"
 	apiVMInstancesUnfreeze                  = "virtualmachineinstances/unfreeze"
 	apiVMInstancesSoftReboot                = "virtualmachineinstances/softreboot"
@@ -100,7 +104,7 @@ const (
 	apiVMInstancesSEVInjectLaunchSecret     = "virtualmachineinstances/sev/injectlaunchsecret"
 	apiVMInstancesUSBRedir                  = "virtualmachineinstances/usbredir"
 	apiVMInstancesObjectGraph               = "virtualmachineinstances/objectgraph"
-	apiVMInstancesEvacuateCancel            = "virtualmachineinstances/evacuate/cancel"
+	apiVMInstancesEvacuateCancel            = "virtualmachineinstances/evacuatecancel"
 )
 
 func GetAllCluster() []runtime.Object {
@@ -235,6 +239,8 @@ func newAdminClusterRole() *rbacv1.ClusterRole {
 					apiVMInstancesUnpause,
 					apiVMInstancesAddVolume,
 					apiVMInstancesRemoveVolume,
+					apiVMInstancesAddResourceClaim,
+					apiVMInstancesRemoveResourceClaim,
 					apiVMInstancesFreeze,
 					apiVMInstancesUnfreeze,
 					apiVMInstancesSoftReboot,
@@ -269,6 +275,8 @@ func newAdminClusterRole() *rbacv1.ClusterRole {
 					apiVMRestart,
 					apiVMAddVolume,
 					apiVMRemoveVolume,
+					apiVMAddResourceClaim,
+					apiVMRemoveResourceClaim,
 					apiVMMemoryDump,
 					apiVMEvacuateCancel,
 				},
@@ -454,6 +462,8 @@ func newEditClusterRole() *rbacv1.ClusterRole {
 					apiVMInstancesUnpause,
 					apiVMInstancesAddVolume,
 					apiVMInstancesRemoveVolume,
+					apiVMInstancesAddResourceClaim,
+					apiVMInstancesRemoveResourceClaim,
 					apiVMInstancesFreeze,
 					apiVMInstancesUnfreeze,
 					apiVMInstancesSoftReboot,
@@ -488,6 +498,8 @@ func newEditClusterRole() *rbacv1.ClusterRole {
 					apiVMRestart,
 					apiVMAddVolume,
 					apiVMRemoveVolume,
+					apiVMAddResourceClaim,
+					apiVMRemoveResourceClaim,
 					apiVMMemoryDump,
 					apiVMEvacuateCancel,
 				},
@@ -636,9 +648,10 @@ func newMigrateClusterRole() *rbacv1.ClusterRole {
 			Kind:       "ClusterRole",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "kubevirt.io:migrate",
+			Name: "kubevirt.internal.virtualization.deckhouse.io:migrate",
 			Labels: map[string]string{
 				virtv1.AppLabel: "",
+				"rbac.authorization.k8s.io/aggregate-to-edit": "true",
 			},
 		},
 		Rules: []rbacv1.PolicyRule{

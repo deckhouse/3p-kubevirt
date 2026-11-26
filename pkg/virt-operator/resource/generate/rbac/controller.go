@@ -266,6 +266,17 @@ func baseControllerClusterRole() *rbacv1.ClusterRole {
 					"",
 				},
 				Resources: []string{
+					"pods/resize",
+				},
+				Verbs: []string{
+					"update",
+				},
+			},
+			{
+				APIGroups: []string{
+					"",
+				},
+				Resources: []string{
 					"nodes",
 				},
 				Verbs: []string{
@@ -424,6 +435,20 @@ func baseControllerClusterRole() *rbacv1.ClusterRole {
 			},
 			{
 				APIGroups: []string{
+					"subresources.virtualization.deckhouse.io",
+				},
+				Resources: []string{
+					"virtualmachines/addvolume",
+					"virtualmachines/removevolume",
+					"virtualmachines/addresourceclaim",
+					"virtualmachines/removeresourceclaim",
+				},
+				Verbs: []string{
+					"update",
+				},
+			},
+			{
+				APIGroups: []string{
 					"subresources.kubevirt.io",
 				},
 				Resources: []string{
@@ -432,6 +457,8 @@ func baseControllerClusterRole() *rbacv1.ClusterRole {
 					"virtualmachineinstances/removevolume",
 					"virtualmachineinstances/backup",
 					"virtualmachineinstances/redefine-checkpoint",
+					"virtualmachineinstances/addresourceclaim",
+					"virtualmachineinstances/removeresourceclaim",
 					"virtualmachineinstances/freeze",
 					"virtualmachineinstances/unfreeze",
 					"virtualmachineinstances/reset",
@@ -441,17 +468,6 @@ func baseControllerClusterRole() *rbacv1.ClusterRole {
 				},
 				Verbs: []string{
 					"update",
-				},
-			},
-			{
-				APIGroups: []string{
-					"cdi.kubevirt.io",
-				},
-				Resources: []string{
-					"*",
-				},
-				Verbs: []string{
-					"*",
 				},
 			},
 			{

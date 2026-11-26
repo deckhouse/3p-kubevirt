@@ -88,7 +88,6 @@ type StrategyInterface interface {
 	DaemonSets() []*appsv1.DaemonSet
 	ValidatingWebhookConfigurations() []*admissionregistrationv1.ValidatingWebhookConfiguration
 	MutatingWebhookConfigurations() []*admissionregistrationv1.MutatingWebhookConfiguration
-	APIServices() []*apiregv1.APIService
 	CertificateSecrets() []*corev1.Secret
 	SCCs() []*secv1.SecurityContextConstraints
 	ServiceMonitors() []*promv1.ServiceMonitor
@@ -118,7 +117,6 @@ type Strategy struct {
 	daemonSets                        []*appsv1.DaemonSet
 	validatingWebhookConfigurations   []*admissionregistrationv1.ValidatingWebhookConfiguration
 	mutatingWebhookConfigurations     []*admissionregistrationv1.MutatingWebhookConfiguration
-	apiServices                       []*apiregv1.APIService
 	certificateSecrets                []*corev1.Secret
 	sccs                              []*secv1.SecurityContextConstraints
 	serviceMonitors                   []*promv1.ServiceMonitor
@@ -237,10 +235,6 @@ func (ins *Strategy) MutatingWebhookConfigurations() []*admissionregistrationv1.
 	return ins.mutatingWebhookConfigurations
 }
 
-func (ins *Strategy) APIServices() []*apiregv1.APIService {
-	return ins.apiServices
-}
-
 func (ins *Strategy) CertificateSecrets() []*corev1.Secret {
 	return ins.certificateSecrets
 }
@@ -334,7 +328,7 @@ func NewInstallStrategyConfigMap(config *operatorutil.KubeVirtDeploymentConfig, 
 			GenerateName: "kubevirt-install-strategy-",
 			Namespace:    config.GetNamespace(),
 			Labels: map[string]string{
-				v1.ManagedByLabel:       v1.ManagedByLabelOperatorValue,
+				v1.ManagedByLabel:       "virt-operator-internal-virtualization",
 				v1.InstallStrategyLabel: "",
 			},
 			Annotations: map[string]string{
@@ -452,9 +446,6 @@ func dumpInstallStrategyToBytes(strategy *Strategy) []byte {
 	for _, entry := range strategy.validatingAdmissionPolicies {
 		marshalutil.MarshallObject(entry, writer)
 	}
-	for _, entry := range strategy.apiServices {
-		marshalutil.MarshallObject(entry, writer)
-	}
 	for _, entry := range strategy.deployments {
 		marshalutil.MarshallObject(entry, writer)
 	}
@@ -492,8 +483,8 @@ func GenerateCurrentInstallStrategy(config *operatorutil.KubeVirtDeploymentConfi
 	strategy := &Strategy{}
 
 	functions := []func() (*extv1.CustomResourceDefinition, error){
-		components.NewVirtualMachineInstanceCrd, components.NewPresetCrd, components.NewReplicaSetCrd,
-		components.NewVirtualMachineCrd, components.NewVirtualMachineInstanceMigrationCrd,
+		components.NewPresetCrd, components.NewReplicaSetCrd,
+		components.NewVirtualMachineInstanceMigrationCrd,
 		components.NewVirtualMachineSnapshotCrd, components.NewVirtualMachineSnapshotContentCrd,
 		components.NewVirtualMachineRestoreCrd, components.NewVirtualMachineInstancetypeCrd,
 		components.NewVirtualMachineClusterInstancetypeCrd, components.NewVirtualMachinePoolCrd,
@@ -623,7 +614,6 @@ func GenerateCurrentInstallStrategy(config *operatorutil.KubeVirtDeploymentConfi
 
 	strategy.daemonSets = append(strategy.daemonSets, handler)
 	strategy.sccs = append(strategy.sccs, components.GetAllSCC(config.GetNamespace())...)
-	strategy.apiServices = components.NewVirtAPIAPIServices(config.GetNamespace())
 	strategy.certificateSecrets = components.NewCertSecrets(config.GetNamespace(), operatorNamespace)
 	strategy.certificateSecrets = append(strategy.certificateSecrets, components.NewCACertSecrets(operatorNamespace)...)
 	strategy.configMaps = append(strategy.configMaps, components.NewCAConfigMaps(operatorNamespace)...)
@@ -674,7 +664,6 @@ func GenerateCurrentInstallStrategy(config *operatorutil.KubeVirtDeploymentConfi
 		strategy.validatingAdmissionPolicies = append(strategy.validatingAdmissionPolicies, resources.ValidatingAdmissionPolicies...)
 		strategy.validatingAdmissionPolicyBindings = append(strategy.validatingAdmissionPolicyBindings, resources.ValidatingAdmissionPolicyBindings...)
 		strategy.validatingWebhookConfigurations = append(strategy.validatingWebhookConfigurations, resources.ValidatingWebhookConfigurations...)
-		strategy.apiServices = append(strategy.apiServices, resources.APIServices...)
 		strategy.certificateSecrets = append(strategy.certificateSecrets, components.NewVirtTemplateCertSecrets(config.GetNamespace())...)
 	}
 
@@ -685,6 +674,17 @@ func GenerateCurrentInstallStrategy(config *operatorutil.KubeVirtDeploymentConfi
 	}
 
 	return strategy, nil
+}
+
+// NewCertsOnlyStrategy returns a strategy containing only the non-CA
+// certificate secrets. They are generated locally, without the install
+// strategy config map, so this strategy is available even while the install
+// strategy is pending. It is used to keep certificates rotated when the full
+// sync cannot run.
+func NewCertsOnlyStrategy(installNamespace string, operatorNamespace string) *Strategy {
+	return &Strategy{
+		certificateSecrets: components.NewCertSecrets(installNamespace, operatorNamespace),
+	}
 }
 
 func getVirtHandlerServiceAccount(namespace string) string {
@@ -813,12 +813,6 @@ func loadInstallStrategyFromBytes(data string) (*Strategy, error) {
 			}
 			validatingAdmissionPolicy.TypeMeta = obj
 			strategy.validatingAdmissionPolicies = append(strategy.validatingAdmissionPolicies, validatingAdmissionPolicy)
-		case "APIService":
-			apiService := &apiregv1.APIService{}
-			if err := yaml.Unmarshal([]byte(entry), &apiService); err != nil {
-				return nil, err
-			}
-			strategy.apiServices = append(strategy.apiServices, apiService)
 		case "Secret":
 			secret := &corev1.Secret{}
 			if err := yaml.Unmarshal([]byte(entry), &secret); err != nil {

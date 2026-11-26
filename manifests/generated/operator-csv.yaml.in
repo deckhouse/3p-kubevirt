@@ -478,15 +478,6 @@ spec:
           - list
           - watch
         - apiGroups:
-          - cdi.kubevirt.io
-          resources:
-          - datasources
-          - datavolumes
-          verbs:
-          - get
-          - list
-          - watch
-        - apiGroups:
           - ""
           resources:
           - namespaces
@@ -594,6 +585,12 @@ spec:
           - pods/status
           verbs:
           - patch
+        - apiGroups:
+          - ""
+          resources:
+          - pods/resize
+          verbs:
+          - update
         - apiGroups:
           - ""
           resources:
@@ -730,6 +727,15 @@ spec:
           verbs:
           - update
         - apiGroups:
+          - subresources.virtualization.deckhouse.io
+          resources:
+          - virtualmachines/addvolume
+          - virtualmachines/removevolume
+          - virtualmachines/addresourceclaim
+          - virtualmachines/removeresourceclaim
+          verbs:
+          - update
+        - apiGroups:
           - subresources.kubevirt.io
           resources:
           - virtualmachines/stop
@@ -737,6 +743,8 @@ spec:
           - virtualmachineinstances/removevolume
           - virtualmachineinstances/backup
           - virtualmachineinstances/redefine-checkpoint
+          - virtualmachineinstances/addresourceclaim
+          - virtualmachineinstances/removeresourceclaim
           - virtualmachineinstances/freeze
           - virtualmachineinstances/unfreeze
           - virtualmachineinstances/reset
@@ -745,12 +753,6 @@ spec:
           - virtualmachineinstances/sev/injectlaunchsecret
           verbs:
           - update
-        - apiGroups:
-          - cdi.kubevirt.io
-          resources:
-          - '*'
-          verbs:
-          - '*'
         - apiGroups:
           - apiextensions.k8s.io
           resources:
@@ -868,6 +870,7 @@ spec:
           - update
           - list
           - watch
+          - patch
         - apiGroups:
           - ""
           resources:
@@ -933,6 +936,14 @@ spec:
           - get
           - list
           - watch
+        - apiGroups:
+          - ""
+          resources:
+          - pods
+          verbs:
+          - get
+          - list
+          - patch
         - apiGroups:
           - export.kubevirt.io
           resources:
@@ -1031,13 +1042,15 @@ spec:
           - virtualmachineinstances/unpause
           - virtualmachineinstances/addvolume
           - virtualmachineinstances/removevolume
+          - virtualmachineinstances/addresourceclaim
+          - virtualmachineinstances/removeresourceclaim
           - virtualmachineinstances/freeze
           - virtualmachineinstances/unfreeze
           - virtualmachineinstances/softreboot
           - virtualmachineinstances/reset
           - virtualmachineinstances/sev/setupsession
           - virtualmachineinstances/sev/injectlaunchsecret
-          - virtualmachineinstances/evacuate/cancel
+          - virtualmachineinstances/evacuatecancel
           verbs:
           - update
         - apiGroups:
@@ -1055,8 +1068,10 @@ spec:
           - virtualmachines/restart
           - virtualmachines/addvolume
           - virtualmachines/removevolume
+          - virtualmachines/addresourceclaim
+          - virtualmachines/removeresourceclaim
           - virtualmachines/memorydump
-          - virtualmachines/evacuate/cancel
+          - virtualmachines/evacuatecancel
           verbs:
           - update
         - apiGroups:
@@ -1217,13 +1232,15 @@ spec:
           - virtualmachineinstances/unpause
           - virtualmachineinstances/addvolume
           - virtualmachineinstances/removevolume
+          - virtualmachineinstances/addresourceclaim
+          - virtualmachineinstances/removeresourceclaim
           - virtualmachineinstances/freeze
           - virtualmachineinstances/unfreeze
           - virtualmachineinstances/softreboot
           - virtualmachineinstances/reset
           - virtualmachineinstances/sev/setupsession
           - virtualmachineinstances/sev/injectlaunchsecret
-          - virtualmachineinstances/evacuate/cancel
+          - virtualmachineinstances/evacuatecancel
           verbs:
           - update
         - apiGroups:
@@ -1241,8 +1258,10 @@ spec:
           - virtualmachines/restart
           - virtualmachines/addvolume
           - virtualmachines/removevolume
+          - virtualmachines/addresourceclaim
+          - virtualmachines/removeresourceclaim
           - virtualmachines/memorydump
-          - virtualmachines/evacuate/cancel
+          - virtualmachines/evacuatecancel
           verbs:
           - update
         - apiGroups:
@@ -1613,6 +1632,7 @@ spec:
                   capabilities:
                     drop:
                     - ALL
+                  readOnlyRootFilesystem: true
                   seccompProfile:
                     type: RuntimeDefault
                 terminationMessagePolicy: FallbackToLogsOnError

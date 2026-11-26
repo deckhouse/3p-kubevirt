@@ -769,6 +769,34 @@ spec:
                       Can be overridden for specific groups of VMs though migration policies.
                       Visit https://kubevirt.io/user-guide/operations/migration_policies/ for more information.
                     properties:
+                      activeInboundMigrationsPerNode:
+                        description: |-
+                          ActiveInboundMigrationsPerNode is the maximum number of live migrations that transfer
+                          memory to a node at the same time. Not limited when unset.
+                        format: int32
+                        type: integer
+                      activeMigrationsPerCluster:
+                        description: |-
+                          ActiveMigrationsPerCluster is the maximum number of live migrations that transfer
+                          memory in the whole cluster at the same time. Unlike ParallelMigrationsPerCluster, it
+                          does not count migrations that wait for their turn with a prepared target. Not
+                          limited when unset.
+                        format: int32
+                        type: integer
+                      activeMigrationsPerNode:
+                        description: |-
+                          ActiveMigrationsPerNode is the maximum number of live migrations that transfer memory
+                          to or from a node at the same time, in any direction. When set, it replaces
+                          ActiveOutboundMigrationsPerNode and ActiveInboundMigrationsPerNode.
+                        format: int32
+                        type: integer
+                      activeOutboundMigrationsPerNode:
+                        description: |-
+                          ActiveOutboundMigrationsPerNode is the maximum number of live migrations that transfer
+                          memory from a node at the same time. A migration that has prepared its target waits
+                          for a free slot before it starts transferring. Not limited when unset.
+                        format: int32
+                        type: integer
                       allowAutoConverge:
                         description: |-
                           AllowAutoConverge allows the platform to compromise performance/availability of VMIs to
@@ -801,7 +829,7 @@ spec:
                         description: |-
                           CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.
                           If the timeout is reached, the migration will be either paused, switched
-                          to post-copy or cancelled depending on other settings. Defaults to 150
+                          to post-copy or canceled depending on other settings. Defaults to 150
                         format: int64
                         type: integer
                       disableTLS:
@@ -850,7 +878,7 @@ spec:
                         description: |-
                           ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.
                           Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is
-                          then considered stuck and therefore cancelled. Defaults to 150
+                          then considered stuck and therefore canceled. Defaults to 150
                         format: int64
                         type: integer
                       unsafeMigrationOverride:
@@ -3522,9 +3550,6 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    deprecated: true
-    deprecationWarning: kubevirt.io/v1alpha3 is now deprecated and will be removed
-      in a future release.
     name: v1alpha3
     schema:
       openAPIV3Schema:
@@ -4269,6 +4294,34 @@ spec:
                       Can be overridden for specific groups of VMs though migration policies.
                       Visit https://kubevirt.io/user-guide/operations/migration_policies/ for more information.
                     properties:
+                      activeInboundMigrationsPerNode:
+                        description: |-
+                          ActiveInboundMigrationsPerNode is the maximum number of live migrations that transfer
+                          memory to a node at the same time. Not limited when unset.
+                        format: int32
+                        type: integer
+                      activeMigrationsPerCluster:
+                        description: |-
+                          ActiveMigrationsPerCluster is the maximum number of live migrations that transfer
+                          memory in the whole cluster at the same time. Unlike ParallelMigrationsPerCluster, it
+                          does not count migrations that wait for their turn with a prepared target. Not
+                          limited when unset.
+                        format: int32
+                        type: integer
+                      activeMigrationsPerNode:
+                        description: |-
+                          ActiveMigrationsPerNode is the maximum number of live migrations that transfer memory
+                          to or from a node at the same time, in any direction. When set, it replaces
+                          ActiveOutboundMigrationsPerNode and ActiveInboundMigrationsPerNode.
+                        format: int32
+                        type: integer
+                      activeOutboundMigrationsPerNode:
+                        description: |-
+                          ActiveOutboundMigrationsPerNode is the maximum number of live migrations that transfer
+                          memory from a node at the same time. A migration that has prepared its target waits
+                          for a free slot before it starts transferring. Not limited when unset.
+                        format: int32
+                        type: integer
                       allowAutoConverge:
                         description: |-
                           AllowAutoConverge allows the platform to compromise performance/availability of VMIs to
@@ -4301,7 +4354,7 @@ spec:
                         description: |-
                           CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.
                           If the timeout is reached, the migration will be either paused, switched
-                          to post-copy or cancelled depending on other settings. Defaults to 150
+                          to post-copy or canceled depending on other settings. Defaults to 150
                         format: int64
                         type: integer
                       disableTLS:
@@ -4350,7 +4403,7 @@ spec:
                         description: |-
                           ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.
                           Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is
-                          then considered stuck and therefore cancelled. Defaults to 150
+                          then considered stuck and therefore canceled. Defaults to 150
                         format: int64
                         type: integer
                       unsafeMigrationOverride:

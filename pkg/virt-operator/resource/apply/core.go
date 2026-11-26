@@ -474,12 +474,6 @@ func (r *Reconciler) createOrUpdateComponentsWithCertificates(queue workqueue.Ty
 		return err
 	}
 
-	// create/update APIServices
-	err = r.createOrUpdateAPIServices(caBundle)
-	if err != nil {
-		return err
-	}
-
 	// create/update Routes
 	err = r.createOrUpdateRoutes(caBundle)
 	if err != nil {
@@ -537,6 +531,18 @@ func generateServicePatch(
 	service.Spec.Type = cachedService.Spec.Type
 	if service.Spec.SessionAffinity == "" {
 		service.Spec.SessionAffinity = cachedService.Spec.SessionAffinity
+	}
+	if service.Spec.InternalTrafficPolicy == nil {
+		service.Spec.InternalTrafficPolicy = cachedService.Spec.InternalTrafficPolicy
+	}
+	if service.Spec.ClusterIPs == nil {
+		service.Spec.ClusterIPs = cachedService.Spec.ClusterIPs
+	}
+	if service.Spec.IPFamilies == nil {
+		service.Spec.IPFamilies = cachedService.Spec.IPFamilies
+	}
+	if service.Spec.IPFamilyPolicy == nil {
+		service.Spec.IPFamilyPolicy = cachedService.Spec.IPFamilyPolicy
 	}
 
 	// If the Specs don't equal each other, replace it

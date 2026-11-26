@@ -362,7 +362,7 @@ func NewVirtAPIValidatingWebhookConfiguration(installNamespace string) *admissio
 				MatchConditions: []admissionregistrationv1.MatchCondition{
 					{
 						Name:       "only-vms",
-						Expression: `object.metadata.name.startsWith("virt-launcher")`,
+						Expression: `object.metadata.name.startsWith("d8v-vm-") || object.metadata.name.startsWith("virt-launcher-")`,
 					},
 				},
 			},
@@ -393,7 +393,7 @@ func NewVirtAPIValidatingWebhookConfiguration(installNamespace string) *admissio
 				MatchConditions: []admissionregistrationv1.MatchCondition{
 					{
 						Name:       "only-hotplug-pods",
-						Expression: `object.metadata.name.startsWith("hp-volume-")`,
+						Expression: `object.metadata.name.startsWith("d8v-hp-") || object.metadata.name.startsWith("hp-volume-")`,
 					},
 				},
 			},
@@ -976,15 +976,15 @@ const VirtTemplateWebhookServiceName = "virt-template-webhook-service"
 
 const VirtTemplateControllerMetricsServiceName = "virt-template-controller-manager-metrics-service"
 
-const VirtAPIValidatingWebhookName = "virt-api-validator"
+const VirtAPIValidatingWebhookName = "virt-internal-virtualization-api-validator"
 
 const VirtOperatorServiceName = "kubevirt-operator-webhook"
 
-const VirtAPIMutatingWebhookName = "virt-api-mutator"
+const VirtAPIMutatingWebhookName = "virt-internal-virtualization-api-mutator"
 
 const KubevirtOperatorWebhookServiceName = "kubevirt-operator-webhook"
 
-const KubeVirtOperatorValidatingWebhookName = "virt-operator-validator"
+const KubeVirtOperatorValidatingWebhookName = "virt-internal-virtualization-operator-validator"
 
 const VMSnapshotValidatePath = "/virtualmachinesnapshots-validate"
 
@@ -1018,7 +1018,7 @@ const VMCloneCreateMutatePath = "/vm-clone-mutate-create"
 
 const VirtLauncherPodMutatePath = "/virt-launcher-pod-mutate"
 
-const VirtLauncherPodMutatingWebhookName = "virt-launcher-pod-mutator"
+const VirtLauncherPodMutatingWebhookName = "virt-internal-virtualization-launcher-pod-mutator"
 
 func NewVirtLauncherPodMutatingWebhookConfiguration(installNamespace string) *admissionregistrationv1.MutatingWebhookConfiguration {
 	path := VirtLauncherPodMutatePath

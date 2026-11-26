@@ -1372,6 +1372,34 @@ var CRDsValidation map[string]string = map[string]string{
                 Can be overridden for specific groups of VMs though migration policies.
                 Visit https://kubevirt.io/user-guide/operations/migration_policies/ for more information.
               properties:
+                activeInboundMigrationsPerNode:
+                  description: |-
+                    ActiveInboundMigrationsPerNode is the maximum number of live migrations that transfer
+                    memory to a node at the same time. Not limited when unset.
+                  format: int32
+                  type: integer
+                activeMigrationsPerCluster:
+                  description: |-
+                    ActiveMigrationsPerCluster is the maximum number of live migrations that transfer
+                    memory in the whole cluster at the same time. Unlike ParallelMigrationsPerCluster, it
+                    does not count migrations that wait for their turn with a prepared target. Not
+                    limited when unset.
+                  format: int32
+                  type: integer
+                activeMigrationsPerNode:
+                  description: |-
+                    ActiveMigrationsPerNode is the maximum number of live migrations that transfer memory
+                    to or from a node at the same time, in any direction. When set, it replaces
+                    ActiveOutboundMigrationsPerNode and ActiveInboundMigrationsPerNode.
+                  format: int32
+                  type: integer
+                activeOutboundMigrationsPerNode:
+                  description: |-
+                    ActiveOutboundMigrationsPerNode is the maximum number of live migrations that transfer
+                    memory from a node at the same time. A migration that has prepared its target waits
+                    for a free slot before it starts transferring. Not limited when unset.
+                  format: int32
+                  type: integer
                 allowAutoConverge:
                   description: |-
                     AllowAutoConverge allows the platform to compromise performance/availability of VMIs to
@@ -1404,7 +1432,7 @@ var CRDsValidation map[string]string = map[string]string{
                   description: |-
                     CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.
                     If the timeout is reached, the migration will be either paused, switched
-                    to post-copy or cancelled depending on other settings. Defaults to 150
+                    to post-copy or canceled depending on other settings. Defaults to 150
                   format: int64
                   type: integer
                 disableTLS:
@@ -1453,7 +1481,7 @@ var CRDsValidation map[string]string = map[string]string{
                   description: |-
                     ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.
                     Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is
-                    then considered stuck and therefore cancelled. Defaults to 150
+                    then considered stuck and therefore canceled. Defaults to 150
                   format: int64
                   type: integer
                 unsafeMigrationOverride:
@@ -6599,7 +6627,7 @@ var CRDsValidation map[string]string = map[string]string{
                                   bus:
                                     description: |-
                                       Bus indicates the type of disk device to emulate.
-                                      supported values: virtio, sata, scsi.
+                                      supported values: virtio, sata, scsi, ide.
                                     type: string
                                   readonly:
                                     description: |-
@@ -6630,7 +6658,7 @@ var CRDsValidation map[string]string = map[string]string{
                                   bus:
                                     description: |-
                                       Bus indicates the type of disk device to emulate.
-                                      supported values: virtio, sata, scsi, usb.
+                                      supported values: virtio, sata, scsi, usb, ide.
                                     type: string
                                   pciAddress:
                                     description: 'If specified, the virtual disk will
@@ -7089,7 +7117,7 @@ var CRDsValidation map[string]string = map[string]string{
                               type: boolean
                             persistent:
                               description: |-
-                                Persistent indicates the state of the TPM device should be kept accross reboots
+                                Persistent indicates the state of the TPM device should be kept across reboots
                                 Defaults to false
                               type: boolean
                           type: object
@@ -7462,7 +7490,7 @@ var CRDsValidation map[string]string = map[string]string{
                           description: Settings to set the kernel for booting.
                           properties:
                             container:
-                              description: Container defines the container that containes
+                              description: Container defines the container that contains
                                 kernel artifacts
                               properties:
                                 image:
@@ -8069,6 +8097,11 @@ var CRDsValidation map[string]string = map[string]string{
                     This feature is in alpha.
                   items:
                     properties:
+                      hotpluggable:
+                        description: |-
+                          Hotpluggable marks a claim that is attached to a running VMI through an attachment pod
+                          instead of the virt-launcher pod.
+                        type: boolean
                       name:
                         description: |-
                           Name uniquely identifies this resource claim inside the VMI.
@@ -8127,7 +8160,7 @@ var CRDsValidation map[string]string = map[string]string{
                     no matter if the vmi itself can pick up a hostname.
                   type: string
                 terminationGracePeriodSeconds:
-                  description: Grace period observed after signalling a VirtualMachineInstance
+                  description: Grace period observed after signaling a VirtualMachineInstance
                     to stop after which the VirtualMachineInstance is force terminated.
                   format: int64
                   type: integer
@@ -8528,6 +8561,8 @@ var CRDsValidation map[string]string = map[string]string{
                           ContainerDisk references a docker image, embedding a qcow or raw disk.
                           More info: https://kubevirt.gitbooks.io/user-guide/registry-disk.html
                         properties:
+                          hotpluggable:
+                            type: boolean
                           image:
                             description: Image is the name of the image with the embedded
                               disk.
@@ -9106,6 +9141,133 @@ var CRDsValidation map[string]string = map[string]string{
         ready:
           description: Ready indicates if the virtual machine is running and ready
           type: boolean
+        resourceClaimRequests:
+          description: |-
+            ResourceClaimRequests indicates a list of resource claims add or remove from the VMI template and
+            hotplug on an active running VMI.
+          items:
+            properties:
+              addResourceClaimOptions:
+                description: |-
+                  AddResourceClaimOptions when set indicates a resource claim should be added.
+                  The details within this field specify how to add the resource claim
+                properties:
+                  dryRun:
+                    description: |-
+                      When present, indicates that modifications should not be
+                      persisted. An invalid or unrecognized dryRun directive will
+                      result in an error response and no further processing of the
+                      request. Valid values are:
+                      - All: all dry run stages will be processed
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  hostDevice:
+                    description: HostDevice represents the host device that will be
+                      plugged into the running VMI
+                    properties:
+                      claimName:
+                        description: |-
+                          ClaimName references the name of an entry in the
+                          VMI's spec.resourceClaims[] array. The referenced
+                          entry may use either resourceClaimName or
+                          resourceClaimTemplateName.
+                        type: string
+                      deviceName:
+                        description: DeviceName is the name of the device provisioned
+                          by device-plugins
+                        type: string
+                      name:
+                        type: string
+                      requestName:
+                        description: |-
+                          RequestName specifies which request from the
+                          ResourceClaim/ResourceClaimTemplate spec.devices.requests array this
+                          claim request corresponds to.
+                        type: string
+                      tag:
+                        description: If specified, the virtual network interface address
+                          and its tag will be provided to the guest via config drive
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  name:
+                    description: |-
+                      Name represents the name that will be used to map the
+                      device to the corresponding resource claim. This overrides any name
+                      that is set in the Device struct itself.
+                    type: string
+                  resourceClaim:
+                    description: ResourceClaim represents the resource claim to map
+                      to the host device
+                    properties:
+                      hotpluggable:
+                        description: |-
+                          Hotpluggable marks a claim that is attached to a running VMI through an attachment pod
+                          instead of the virt-launcher pod.
+                        type: boolean
+                      name:
+                        description: |-
+                          Name uniquely identifies this resource claim inside the VMI.
+                          This field is required and must be a DNS_LABEL.
+                        type: string
+                      resourceClaimName:
+                        description: |-
+                          ResourceClaimName is the name of a ResourceClaim object in the same
+                          namespace as this VMI.
+
+                          Exactly one of ResourceClaimName and ResourceClaimTemplateName must
+                          be set.
+                        type: string
+                      resourceClaimTemplateName:
+                        description: |-
+                          ResourceClaimTemplateName is the name of a ResourceClaimTemplate
+                          object in the same namespace as this VMI.
+
+                          The template name is passed through to the generated virt-launcher Pod
+                          spec. From the Pod spec, the template is used to create a new
+                          ResourceClaim, which is bound to the virt-launcher Pod. When the
+                          virt-launcher Pod is deleted, the ResourceClaim is also deleted. The
+                          generated ResourceClaim name is unique and is recorded in
+                          pod.status.resourceClaimStatuses.
+
+                          Exactly one of ResourceClaimName and ResourceClaimTemplateName must
+                          be set.
+                        type: string
+                    required:
+                    - name
+                    type: object
+                required:
+                - hostDevice
+                - name
+                - resourceClaim
+                type: object
+              removeResourceClaimOptions:
+                description: |-
+                  RemoveResourceClaimOptions when set indicates a resource claim should be removed.
+                  The details within this field specify how to remove the resource claim
+                properties:
+                  dryRun:
+                    description: |-
+                      When present, indicates that modifications should not be
+                      persisted. An invalid or unrecognized dryRun directive will
+                      result in an error response and no further processing of the
+                      request. Valid values are:
+                      - All: all dry run stages will be processed
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  name:
+                    type: string
+                required:
+                - name
+                type: object
+            type: object
+          type: array
+          x-kubernetes-list-type: atomic
         restoreInProgress:
           description: RestoreInProgress is the name of the VirtualMachineRestore
             currently executing
@@ -9222,7 +9384,7 @@ var CRDsValidation map[string]string = map[string]string{
                           bus:
                             description: |-
                               Bus indicates the type of disk device to emulate.
-                              supported values: virtio, sata, scsi.
+                              supported values: virtio, sata, scsi, ide.
                             type: string
                           readonly:
                             description: |-
@@ -9253,7 +9415,7 @@ var CRDsValidation map[string]string = map[string]string{
                           bus:
                             description: |-
                               Bus indicates the type of disk device to emulate.
-                              supported values: virtio, sata, scsi, usb.
+                              supported values: virtio, sata, scsi, usb, ide.
                             type: string
                           pciAddress:
                             description: 'If specified, the virtual disk will be placed
@@ -9332,6 +9494,35 @@ var CRDsValidation map[string]string = map[string]string{
                     description: VolumeSource represents the source of the volume
                       to map to the disk.
                     properties:
+                      containerDisk:
+                        description: Represents a docker image with an embedded disk.
+                        properties:
+                          hotpluggable:
+                            type: boolean
+                          image:
+                            description: Image is the name of the image with the embedded
+                              disk.
+                            type: string
+                          imagePullPolicy:
+                            description: |-
+                              Image pull policy.
+                              One of Always, Never, IfNotPresent.
+                              Defaults to Always if :latest tag is specified, or IfNotPresent otherwise.
+                              Cannot be updated.
+                              More info: https://kubernetes.io/docs/concepts/containers/images#updating-images
+                            type: string
+                          imagePullSecret:
+                            description: ImagePullSecret is the name of the Docker
+                              registry secret required to pull the image. The secret
+                              must already exist.
+                            type: string
+                          path:
+                            description: Path defines the path to disk file in the
+                              container
+                            type: string
+                        required:
+                        - image
+                        type: object
                       dataVolume:
                         description: |-
                           DataVolume represents the dynamic creation a PVC for this volume as well as
@@ -9584,7 +9775,7 @@ var CRDsValidation map[string]string = map[string]string{
           description: ForceFullBackup indicates that a full backup is desired
           type: boolean
         mode:
-          description: Mode specifies the way the backup output will be recieved
+          description: Mode specifies the way the backup output will be received
           enum:
           - Push
           - Pull
@@ -10661,7 +10852,7 @@ var CRDsValidation map[string]string = map[string]string{
                   type: boolean
                 persistent:
                   description: |-
-                    Persistent indicates the state of the TPM device should be kept accross reboots
+                    Persistent indicates the state of the TPM device should be kept across reboots
                     Defaults to false
                   type: boolean
               type: object
@@ -11053,7 +11244,7 @@ var CRDsValidation map[string]string = map[string]string{
           description: Subdomain of the VirtualMachineInstance
           type: string
         preferredTerminationGracePeriodSeconds:
-          description: Grace period observed after signalling a VirtualMachineInstance
+          description: Grace period observed after signaling a VirtualMachineInstance
             to stop after which the VirtualMachineInstance is force terminated.
           format: int64
           type: integer
@@ -12832,7 +13023,7 @@ var CRDsValidation map[string]string = map[string]string{
                           bus:
                             description: |-
                               Bus indicates the type of disk device to emulate.
-                              supported values: virtio, sata, scsi.
+                              supported values: virtio, sata, scsi, ide.
                             type: string
                           readonly:
                             description: |-
@@ -12863,7 +13054,7 @@ var CRDsValidation map[string]string = map[string]string{
                           bus:
                             description: |-
                               Bus indicates the type of disk device to emulate.
-                              supported values: virtio, sata, scsi, usb.
+                              supported values: virtio, sata, scsi, usb, ide.
                             type: string
                           pciAddress:
                             description: 'If specified, the virtual disk will be placed
@@ -13317,7 +13508,7 @@ var CRDsValidation map[string]string = map[string]string{
                       type: boolean
                     persistent:
                       description: |-
-                        Persistent indicates the state of the TPM device should be kept accross reboots
+                        Persistent indicates the state of the TPM device should be kept across reboots
                         Defaults to false
                       type: boolean
                   type: object
@@ -13685,8 +13876,8 @@ var CRDsValidation map[string]string = map[string]string{
                   description: Settings to set the kernel for booting.
                   properties:
                     container:
-                      description: Container defines the container that containes
-                        kernel artifacts
+                      description: Container defines the container that contains kernel
+                        artifacts
                       properties:
                         image:
                           description: Image that contains initrd / kernel files.
@@ -14287,6 +14478,11 @@ var CRDsValidation map[string]string = map[string]string{
             This feature is in alpha.
           items:
             properties:
+              hotpluggable:
+                description: |-
+                  Hotpluggable marks a claim that is attached to a running VMI through an attachment pod
+                  instead of the virt-launcher pod.
+                type: boolean
               name:
                 description: |-
                   Name uniquely identifies this resource claim inside the VMI.
@@ -14345,7 +14541,7 @@ var CRDsValidation map[string]string = map[string]string{
             no matter if the vmi itself can pick up a hostname.
           type: string
         terminationGracePeriodSeconds:
-          description: Grace period observed after signalling a VirtualMachineInstance
+          description: Grace period observed after signaling a VirtualMachineInstance
             to stop after which the VirtualMachineInstance is force terminated.
           format: int64
           type: integer
@@ -14743,6 +14939,8 @@ var CRDsValidation map[string]string = map[string]string{
                   ContainerDisk references a docker image, embedding a qcow or raw disk.
                   More info: https://kubevirt.gitbooks.io/user-guide/registry-disk.html
                 properties:
+                  hotpluggable:
+                    type: boolean
                   image:
                     description: Image is the name of the image with the embedded
                       disk.
@@ -15222,6 +15420,182 @@ var CRDsValidation map[string]string = map[string]string{
               format: int32
               type: integer
           type: object
+        deviceStatus:
+          description: |-
+            DeviceStatus reflects the state of devices requested in spec.domain.devices. This is an optional field available
+            only when DRA feature gate is enabled
+            This field will only be populated if one of the feature-gates GPUsWithDRA or HostDevicesWithDRA is enabled.
+            This feature is in alpha.
+          properties:
+            gpuStatuses:
+              description: GPUStatuses reflects the state of GPUs requested in spec.domain.devices.gpus
+              items:
+                properties:
+                  address:
+                    type: string
+                  deviceResourceClaimStatus:
+                    description: DeviceResourceClaimStatus reflects the DRA related
+                      information for the device
+                    properties:
+                      allowMultipleAllocations:
+                        description: AllowMultipleAllocations is a flag to allow multiple
+                          allocations of the same device
+                        type: boolean
+                      attributes:
+                        description: |-
+                          Attributes are properties of the device that could be used by kubevirt and other copmonents to learn more
+                          about the device, like pciAddress or mdevUUID
+                        properties:
+                          mDevUUID:
+                            description: MDevUUID is the mediated device uuid of the
+                              allocated device
+                            type: string
+                          pciAddress:
+                            description: PCIAddress is the PCIe bus address of the
+                              allocated device
+                            type: string
+                          usbAddress:
+                            description: USBAddress is the USB bus address of the
+                              allocated device
+                            properties:
+                              bus:
+                                format: int64
+                                type: integer
+                              deviceNumber:
+                                format: int64
+                                type: integer
+                            required:
+                            - bus
+                            - deviceNumber
+                            type: object
+                        type: object
+                      bindsToNode:
+                        description: BindsToNode is a flag to bind the device to the
+                          node
+                        type: boolean
+                      name:
+                        description: Name is the name of actual device on the host
+                          provisioned by the driver as reflected in resourceclaim.status
+                        type: string
+                      resourceClaimName:
+                        description: ResourceClaimName is the name of the resource
+                          claims object used to provision this resource
+                        type: string
+                    type: object
+                  hotplug:
+                    properties:
+                      attachPodName:
+                        description: AttachPodName is the name of the pod used to
+                          attach the device to the node.
+                        type: string
+                      attachPodUID:
+                        description: AttachPodUID is the UID of the pod used to attach
+                          the device to the node.
+                        type: string
+                    type: object
+                  message:
+                    type: string
+                  name:
+                    description: Name of the device as specified in spec.domain.devices.gpus.name
+                      or spec.domain.devices.hostDevices.name
+                    type: string
+                  phase:
+                    description: DevicePhase indicates the current phase of the hotplug
+                      process.
+                    type: string
+                  reason:
+                    type: string
+                required:
+                - name
+                type: object
+              type: array
+              x-kubernetes-list-type: atomic
+            hostDeviceStatuses:
+              description: |-
+                HostDeviceStatuses reflects the state of GPUs requested in spec.domain.devices.hostDevices
+                DRA
+              items:
+                properties:
+                  address:
+                    type: string
+                  deviceResourceClaimStatus:
+                    description: DeviceResourceClaimStatus reflects the DRA related
+                      information for the device
+                    properties:
+                      allowMultipleAllocations:
+                        description: AllowMultipleAllocations is a flag to allow multiple
+                          allocations of the same device
+                        type: boolean
+                      attributes:
+                        description: |-
+                          Attributes are properties of the device that could be used by kubevirt and other copmonents to learn more
+                          about the device, like pciAddress or mdevUUID
+                        properties:
+                          mDevUUID:
+                            description: MDevUUID is the mediated device uuid of the
+                              allocated device
+                            type: string
+                          pciAddress:
+                            description: PCIAddress is the PCIe bus address of the
+                              allocated device
+                            type: string
+                          usbAddress:
+                            description: USBAddress is the USB bus address of the
+                              allocated device
+                            properties:
+                              bus:
+                                format: int64
+                                type: integer
+                              deviceNumber:
+                                format: int64
+                                type: integer
+                            required:
+                            - bus
+                            - deviceNumber
+                            type: object
+                        type: object
+                      bindsToNode:
+                        description: BindsToNode is a flag to bind the device to the
+                          node
+                        type: boolean
+                      name:
+                        description: Name is the name of actual device on the host
+                          provisioned by the driver as reflected in resourceclaim.status
+                        type: string
+                      resourceClaimName:
+                        description: ResourceClaimName is the name of the resource
+                          claims object used to provision this resource
+                        type: string
+                    type: object
+                  hotplug:
+                    properties:
+                      attachPodName:
+                        description: AttachPodName is the name of the pod used to
+                          attach the device to the node.
+                        type: string
+                      attachPodUID:
+                        description: AttachPodUID is the UID of the pod used to attach
+                          the device to the node.
+                        type: string
+                    type: object
+                  message:
+                    type: string
+                  name:
+                    description: Name of the device as specified in spec.domain.devices.gpus.name
+                      or spec.domain.devices.hostDevices.name
+                    type: string
+                  phase:
+                    description: DevicePhase indicates the current phase of the hotplug
+                      process.
+                    type: string
+                  reason:
+                    type: string
+                required:
+                - name
+                type: object
+              type: array
+              x-kubernetes-list-type: atomic
+          type: object
         evacuationNodeName:
           description: |-
             EvacuationNodeName is used to track the eviction process of a VMI. It stores the name of the node that we want
@@ -15509,6 +15883,23 @@ var CRDsValidation map[string]string = map[string]string{
             completed:
               description: Indicates the migration completed
               type: boolean
+            downtimeMilliseconds:
+              description: |-
+                DowntimeMilliseconds is how long the guest was actually paused by this
+                migration, as reported by the destination once it completed. It is the
+                outcome a downtime target is set against.
+
+                A migration that failed or was aborted leaves it unset rather than zero: a
+                reported zero would read as "the guest was never paused".
+              format: int64
+              type: integer
+            downtimeWithoutNetworkMilliseconds:
+              description: |-
+                DowntimeWithoutNetworkMilliseconds is the paused time excluding what was
+                spent transferring over the network. The gap to the total downtime is the
+                part a faster or less congested path would remove.
+              format: int64
+              type: integer
             endTimestamp:
               description: The time the migration action ended
               format: date-time
@@ -15555,7 +15946,7 @@ var CRDsValidation map[string]string = map[string]string{
                   description: |-
                     CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.
                     If the timeout is reached, the migration will be either paused, switched
-                    to post-copy or cancelled depending on other settings. Defaults to 150
+                    to post-copy or canceled depending on other settings. Defaults to 150
                   format: int64
                   type: integer
                 disableTLS:
@@ -15681,7 +16072,7 @@ var CRDsValidation map[string]string = map[string]string{
                   description: |-
                     ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.
                     Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is
-                    then considered stuck and therefore cancelled. Defaults to 150
+                    then considered stuck and therefore canceled. Defaults to 150
                   format: int64
                   type: integer
                 unsafeMigrationOverride:
@@ -15752,6 +16143,10 @@ var CRDsValidation map[string]string = map[string]string{
                 pod:
                   description: The source pod that the VMI is originated on
                   type: string
+                proxyPin:
+                  description: ProxyPin is the pin (sha256 of the public key) of the
+                    migration proxy key of this side, generated for this migration.
+                  type: string
                 selinuxContext:
                   description: SELinuxContext is the actual SELinux context of the
                     pod
@@ -15759,6 +16154,11 @@ var CRDsValidation map[string]string = map[string]string{
                 syncAddress:
                   description: The ip address/fqdn:port combination to use to synchronize
                     the VMI with the target.
+                  type: string
+                syncPin:
+                  description: SyncPin is the pin (sha256 of the public key) of the
+                    synchronization controller key of this side, generated for this
+                    migration.
                   type: string
                 virtualMachineInstanceUID:
                   description: VirtualMachineInstanceUID is the UID of the target
@@ -15879,6 +16279,10 @@ var CRDsValidation map[string]string = map[string]string{
                 pod:
                   description: The source pod that the VMI is originated on
                   type: string
+                proxyPin:
+                  description: ProxyPin is the pin (sha256 of the public key) of the
+                    migration proxy key of this side, generated for this migration.
+                  type: string
                 selinuxContext:
                   description: SELinuxContext is the actual SELinux context of the
                     pod
@@ -15887,10 +16291,56 @@ var CRDsValidation map[string]string = map[string]string{
                   description: The ip address/fqdn:port combination to use to synchronize
                     the VMI with the target.
                   type: string
+                syncPin:
+                  description: SyncPin is the pin (sha256 of the public key) of the
+                    synchronization controller key of this side, generated for this
+                    migration.
+                  type: string
                 virtualMachineInstanceUID:
                   description: VirtualMachineInstanceUID is the UID of the target
                     virtual machine instance
                   type: string
+              type: object
+            transferPermitRequired:
+              description: |-
+                TransferPermitRequired is set by virt-controller when it hands the migration off to
+                the target with an active migration limit configured. The source then does not
+                start transferring memory before TransferPermitted is set.
+              type: boolean
+            transferPermitted:
+              description: |-
+                TransferPermitted is set by virt-controller once the migration fits the active
+                migration limits.
+              type: boolean
+            transferStatus:
+              description: TransferStatus contains migration transfer details reported
+                by the source runtime.
+              properties:
+                autoConvergeThrottle:
+                  description: AutoConvergeThrottle is the current auto-converge throttle
+                    reported by the source runtime.
+                  format: int32
+                  type: integer
+                dataProcessedBytes:
+                  description: DataProcessedBytes is the amount of migration data
+                    already processed by the source runtime.
+                  format: int64
+                  type: integer
+                dataRemainingBytes:
+                  description: DataRemainingBytes is the amount of migration data
+                    still remaining on the source runtime.
+                  format: int64
+                  type: integer
+                dataTotalBytes:
+                  description: DataTotalBytes is the total amount of migration data
+                    reported by the source runtime.
+                  format: int64
+                  type: integer
+                iteration:
+                  description: Iteration is the current migration iteration reported
+                    by the source runtime.
+                  format: int32
+                  type: integer
               type: object
           type: object
         migrationTransport:
@@ -16197,6 +16647,23 @@ var CRDsValidation map[string]string = map[string]string{
             completed:
               description: Indicates the migration completed
               type: boolean
+            downtimeMilliseconds:
+              description: |-
+                DowntimeMilliseconds is how long the guest was actually paused by this
+                migration, as reported by the destination once it completed. It is the
+                outcome a downtime target is set against.
+
+                A migration that failed or was aborted leaves it unset rather than zero: a
+                reported zero would read as "the guest was never paused".
+              format: int64
+              type: integer
+            downtimeWithoutNetworkMilliseconds:
+              description: |-
+                DowntimeWithoutNetworkMilliseconds is the paused time excluding what was
+                spent transferring over the network. The gap to the total downtime is the
+                part a faster or less congested path would remove.
+              format: int64
+              type: integer
             endTimestamp:
               description: The time the migration action ended
               format: date-time
@@ -16243,7 +16710,7 @@ var CRDsValidation map[string]string = map[string]string{
                   description: |-
                     CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.
                     If the timeout is reached, the migration will be either paused, switched
-                    to post-copy or cancelled depending on other settings. Defaults to 150
+                    to post-copy or canceled depending on other settings. Defaults to 150
                   format: int64
                   type: integer
                 disableTLS:
@@ -16369,7 +16836,7 @@ var CRDsValidation map[string]string = map[string]string{
                   description: |-
                     ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.
                     Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is
-                    then considered stuck and therefore cancelled. Defaults to 150
+                    then considered stuck and therefore canceled. Defaults to 150
                   format: int64
                   type: integer
                 unsafeMigrationOverride:
@@ -16440,6 +16907,10 @@ var CRDsValidation map[string]string = map[string]string{
                 pod:
                   description: The source pod that the VMI is originated on
                   type: string
+                proxyPin:
+                  description: ProxyPin is the pin (sha256 of the public key) of the
+                    migration proxy key of this side, generated for this migration.
+                  type: string
                 selinuxContext:
                   description: SELinuxContext is the actual SELinux context of the
                     pod
@@ -16447,6 +16918,11 @@ var CRDsValidation map[string]string = map[string]string{
                 syncAddress:
                   description: The ip address/fqdn:port combination to use to synchronize
                     the VMI with the target.
+                  type: string
+                syncPin:
+                  description: SyncPin is the pin (sha256 of the public key) of the
+                    synchronization controller key of this side, generated for this
+                    migration.
                   type: string
                 virtualMachineInstanceUID:
                   description: VirtualMachineInstanceUID is the UID of the target
@@ -16567,6 +17043,10 @@ var CRDsValidation map[string]string = map[string]string{
                 pod:
                   description: The source pod that the VMI is originated on
                   type: string
+                proxyPin:
+                  description: ProxyPin is the pin (sha256 of the public key) of the
+                    migration proxy key of this side, generated for this migration.
+                  type: string
                 selinuxContext:
                   description: SELinuxContext is the actual SELinux context of the
                     pod
@@ -16575,10 +17055,56 @@ var CRDsValidation map[string]string = map[string]string{
                   description: The ip address/fqdn:port combination to use to synchronize
                     the VMI with the target.
                   type: string
+                syncPin:
+                  description: SyncPin is the pin (sha256 of the public key) of the
+                    synchronization controller key of this side, generated for this
+                    migration.
+                  type: string
                 virtualMachineInstanceUID:
                   description: VirtualMachineInstanceUID is the UID of the target
                     virtual machine instance
                   type: string
+              type: object
+            transferPermitRequired:
+              description: |-
+                TransferPermitRequired is set by virt-controller when it hands the migration off to
+                the target with an active migration limit configured. The source then does not
+                start transferring memory before TransferPermitted is set.
+              type: boolean
+            transferPermitted:
+              description: |-
+                TransferPermitted is set by virt-controller once the migration fits the active
+                migration limits.
+              type: boolean
+            transferStatus:
+              description: TransferStatus contains migration transfer details reported
+                by the source runtime.
+              properties:
+                autoConvergeThrottle:
+                  description: AutoConvergeThrottle is the current auto-converge throttle
+                    reported by the source runtime.
+                  format: int32
+                  type: integer
+                dataProcessedBytes:
+                  description: DataProcessedBytes is the amount of migration data
+                    already processed by the source runtime.
+                  format: int64
+                  type: integer
+                dataRemainingBytes:
+                  description: DataRemainingBytes is the amount of migration data
+                    still remaining on the source runtime.
+                  format: int64
+                  type: integer
+                dataTotalBytes:
+                  description: DataTotalBytes is the total amount of migration data
+                    reported by the source runtime.
+                  format: int64
+                  type: integer
+                iteration:
+                  description: Iteration is the current migration iteration reported
+                    by the source runtime.
+                  format: int32
+                  type: integer
               type: object
           type: object
         phase:
@@ -16943,7 +17469,7 @@ var CRDsValidation map[string]string = map[string]string{
                           bus:
                             description: |-
                               Bus indicates the type of disk device to emulate.
-                              supported values: virtio, sata, scsi.
+                              supported values: virtio, sata, scsi, ide.
                             type: string
                           readonly:
                             description: |-
@@ -16974,7 +17500,7 @@ var CRDsValidation map[string]string = map[string]string{
                           bus:
                             description: |-
                               Bus indicates the type of disk device to emulate.
-                              supported values: virtio, sata, scsi, usb.
+                              supported values: virtio, sata, scsi, usb, ide.
                             type: string
                           pciAddress:
                             description: 'If specified, the virtual disk will be placed
@@ -17428,7 +17954,7 @@ var CRDsValidation map[string]string = map[string]string{
                       type: boolean
                     persistent:
                       description: |-
-                        Persistent indicates the state of the TPM device should be kept accross reboots
+                        Persistent indicates the state of the TPM device should be kept across reboots
                         Defaults to false
                       type: boolean
                   type: object
@@ -17796,8 +18322,8 @@ var CRDsValidation map[string]string = map[string]string{
                   description: Settings to set the kernel for booting.
                   properties:
                     container:
-                      description: Container defines the container that containes
-                        kernel artifacts
+                      description: Container defines the container that contains kernel
+                        artifacts
                       properties:
                         image:
                           description: Image that contains initrd / kernel files.
@@ -19536,7 +20062,7 @@ var CRDsValidation map[string]string = map[string]string{
                                   bus:
                                     description: |-
                                       Bus indicates the type of disk device to emulate.
-                                      supported values: virtio, sata, scsi.
+                                      supported values: virtio, sata, scsi, ide.
                                     type: string
                                   readonly:
                                     description: |-
@@ -19567,7 +20093,7 @@ var CRDsValidation map[string]string = map[string]string{
                                   bus:
                                     description: |-
                                       Bus indicates the type of disk device to emulate.
-                                      supported values: virtio, sata, scsi, usb.
+                                      supported values: virtio, sata, scsi, usb, ide.
                                     type: string
                                   pciAddress:
                                     description: 'If specified, the virtual disk will
@@ -20026,7 +20552,7 @@ var CRDsValidation map[string]string = map[string]string{
                               type: boolean
                             persistent:
                               description: |-
-                                Persistent indicates the state of the TPM device should be kept accross reboots
+                                Persistent indicates the state of the TPM device should be kept across reboots
                                 Defaults to false
                               type: boolean
                           type: object
@@ -20399,7 +20925,7 @@ var CRDsValidation map[string]string = map[string]string{
                           description: Settings to set the kernel for booting.
                           properties:
                             container:
-                              description: Container defines the container that containes
+                              description: Container defines the container that contains
                                 kernel artifacts
                               properties:
                                 image:
@@ -21006,6 +21532,11 @@ var CRDsValidation map[string]string = map[string]string{
                     This feature is in alpha.
                   items:
                     properties:
+                      hotpluggable:
+                        description: |-
+                          Hotpluggable marks a claim that is attached to a running VMI through an attachment pod
+                          instead of the virt-launcher pod.
+                        type: boolean
                       name:
                         description: |-
                           Name uniquely identifies this resource claim inside the VMI.
@@ -21064,7 +21595,7 @@ var CRDsValidation map[string]string = map[string]string{
                     no matter if the vmi itself can pick up a hostname.
                   type: string
                 terminationGracePeriodSeconds:
-                  description: Grace period observed after signalling a VirtualMachineInstance
+                  description: Grace period observed after signaling a VirtualMachineInstance
                     to stop after which the VirtualMachineInstance is force terminated.
                   format: int64
                   type: integer
@@ -21465,6 +21996,8 @@ var CRDsValidation map[string]string = map[string]string{
                           ContainerDisk references a docker image, embedding a qcow or raw disk.
                           More info: https://kubevirt.gitbooks.io/user-guide/registry-disk.html
                         properties:
+                          hotpluggable:
+                            type: boolean
                           image:
                             description: Image is the name of the image with the embedded
                               disk.
@@ -24705,7 +25238,7 @@ var CRDsValidation map[string]string = map[string]string{
                                           bus:
                                             description: |-
                                               Bus indicates the type of disk device to emulate.
-                                              supported values: virtio, sata, scsi.
+                                              supported values: virtio, sata, scsi, ide.
                                             type: string
                                           readonly:
                                             description: |-
@@ -24737,7 +25270,7 @@ var CRDsValidation map[string]string = map[string]string{
                                           bus:
                                             description: |-
                                               Bus indicates the type of disk device to emulate.
-                                              supported values: virtio, sata, scsi, usb.
+                                              supported values: virtio, sata, scsi, usb, ide.
                                             type: string
                                           pciAddress:
                                             description: 'If specified, the virtual
@@ -25212,7 +25745,7 @@ var CRDsValidation map[string]string = map[string]string{
                                       type: boolean
                                     persistent:
                                       description: |-
-                                        Persistent indicates the state of the TPM device should be kept accross reboots
+                                        Persistent indicates the state of the TPM device should be kept across reboots
                                         Defaults to false
                                       type: boolean
                                   type: object
@@ -25589,7 +26122,7 @@ var CRDsValidation map[string]string = map[string]string{
                                   properties:
                                     container:
                                       description: Container defines the container
-                                        that containes kernel artifacts
+                                        that contains kernel artifacts
                                       properties:
                                         image:
                                           description: Image that contains initrd
@@ -26202,6 +26735,11 @@ var CRDsValidation map[string]string = map[string]string{
                             This feature is in alpha.
                           items:
                             properties:
+                              hotpluggable:
+                                description: |-
+                                  Hotpluggable marks a claim that is attached to a running VMI through an attachment pod
+                                  instead of the virt-launcher pod.
+                                type: boolean
                               name:
                                 description: |-
                                   Name uniquely identifies this resource claim inside the VMI.
@@ -26260,7 +26798,7 @@ var CRDsValidation map[string]string = map[string]string{
                             no matter if the vmi itself can pick up a hostname.
                           type: string
                         terminationGracePeriodSeconds:
-                          description: Grace period observed after signalling a VirtualMachineInstance
+                          description: Grace period observed after signaling a VirtualMachineInstance
                             to stop after which the VirtualMachineInstance is force
                             terminated.
                           format: int64
@@ -26665,6 +27203,8 @@ var CRDsValidation map[string]string = map[string]string{
                                   ContainerDisk references a docker image, embedding a qcow or raw disk.
                                   More info: https://kubevirt.gitbooks.io/user-guide/registry-disk.html
                                 properties:
+                                  hotpluggable:
+                                    type: boolean
                                   image:
                                     description: Image is the name of the image with
                                       the embedded disk.
@@ -27377,7 +27917,7 @@ var CRDsValidation map[string]string = map[string]string{
                   type: boolean
                 persistent:
                   description: |-
-                    Persistent indicates the state of the TPM device should be kept accross reboots
+                    Persistent indicates the state of the TPM device should be kept across reboots
                     Defaults to false
                   type: boolean
               type: object
@@ -27769,7 +28309,7 @@ var CRDsValidation map[string]string = map[string]string{
           description: Subdomain of the VirtualMachineInstance
           type: string
         preferredTerminationGracePeriodSeconds:
-          description: Grace period observed after signalling a VirtualMachineInstance
+          description: Grace period observed after signaling a VirtualMachineInstance
             to stop after which the VirtualMachineInstance is force terminated.
           format: int64
           type: integer
@@ -30382,7 +30922,7 @@ var CRDsValidation map[string]string = map[string]string{
                                               bus:
                                                 description: |-
                                                   Bus indicates the type of disk device to emulate.
-                                                  supported values: virtio, sata, scsi.
+                                                  supported values: virtio, sata, scsi, ide.
                                                 type: string
                                               readonly:
                                                 description: |-
@@ -30414,7 +30954,7 @@ var CRDsValidation map[string]string = map[string]string{
                                               bus:
                                                 description: |-
                                                   Bus indicates the type of disk device to emulate.
-                                                  supported values: virtio, sata, scsi, usb.
+                                                  supported values: virtio, sata, scsi, usb, ide.
                                                 type: string
                                               pciAddress:
                                                 description: 'If specified, the virtual
@@ -30896,7 +31436,7 @@ var CRDsValidation map[string]string = map[string]string{
                                           type: boolean
                                         persistent:
                                           description: |-
-                                            Persistent indicates the state of the TPM device should be kept accross reboots
+                                            Persistent indicates the state of the TPM device should be kept across reboots
                                             Defaults to false
                                           type: boolean
                                       type: object
@@ -31275,7 +31815,7 @@ var CRDsValidation map[string]string = map[string]string{
                                       properties:
                                         container:
                                           description: Container defines the container
-                                            that containes kernel artifacts
+                                            that contains kernel artifacts
                                           properties:
                                             image:
                                               description: Image that contains initrd
@@ -31891,6 +32431,11 @@ var CRDsValidation map[string]string = map[string]string{
                                 This feature is in alpha.
                               items:
                                 properties:
+                                  hotpluggable:
+                                    description: |-
+                                      Hotpluggable marks a claim that is attached to a running VMI through an attachment pod
+                                      instead of the virt-launcher pod.
+                                    type: boolean
                                   name:
                                     description: |-
                                       Name uniquely identifies this resource claim inside the VMI.
@@ -31949,8 +32494,8 @@ var CRDsValidation map[string]string = map[string]string{
                                 no matter if the vmi itself can pick up a hostname.
                               type: string
                             terminationGracePeriodSeconds:
-                              description: Grace period observed after signalling
-                                a VirtualMachineInstance to stop after which the VirtualMachineInstance
+                              description: Grace period observed after signaling a
+                                VirtualMachineInstance to stop after which the VirtualMachineInstance
                                 is force terminated.
                               format: int64
                               type: integer
@@ -32360,6 +32905,8 @@ var CRDsValidation map[string]string = map[string]string{
                                       ContainerDisk references a docker image, embedding a qcow or raw disk.
                                       More info: https://kubevirt.gitbooks.io/user-guide/registry-disk.html
                                     properties:
+                                      hotpluggable:
+                                        type: boolean
                                       image:
                                         description: Image is the name of the image
                                           with the embedded disk.
@@ -32962,6 +33509,134 @@ var CRDsValidation map[string]string = map[string]string{
                       description: Ready indicates if the virtual machine is running
                         and ready
                       type: boolean
+                    resourceClaimRequests:
+                      description: |-
+                        ResourceClaimRequests indicates a list of resource claims add or remove from the VMI template and
+                        hotplug on an active running VMI.
+                      items:
+                        properties:
+                          addResourceClaimOptions:
+                            description: |-
+                              AddResourceClaimOptions when set indicates a resource claim should be added.
+                              The details within this field specify how to add the resource claim
+                            properties:
+                              dryRun:
+                                description: |-
+                                  When present, indicates that modifications should not be
+                                  persisted. An invalid or unrecognized dryRun directive will
+                                  result in an error response and no further processing of the
+                                  request. Valid values are:
+                                  - All: all dry run stages will be processed
+                                items:
+                                  type: string
+                                type: array
+                                x-kubernetes-list-type: atomic
+                              hostDevice:
+                                description: HostDevice represents the host device
+                                  that will be plugged into the running VMI
+                                properties:
+                                  claimName:
+                                    description: |-
+                                      ClaimName references the name of an entry in the
+                                      VMI's spec.resourceClaims[] array. The referenced
+                                      entry may use either resourceClaimName or
+                                      resourceClaimTemplateName.
+                                    type: string
+                                  deviceName:
+                                    description: DeviceName is the name of the device
+                                      provisioned by device-plugins
+                                    type: string
+                                  name:
+                                    type: string
+                                  requestName:
+                                    description: |-
+                                      RequestName specifies which request from the
+                                      ResourceClaim/ResourceClaimTemplate spec.devices.requests array this
+                                      claim request corresponds to.
+                                    type: string
+                                  tag:
+                                    description: If specified, the virtual network
+                                      interface address and its tag will be provided
+                                      to the guest via config drive
+                                    type: string
+                                required:
+                                - name
+                                type: object
+                              name:
+                                description: |-
+                                  Name represents the name that will be used to map the
+                                  device to the corresponding resource claim. This overrides any name
+                                  that is set in the Device struct itself.
+                                type: string
+                              resourceClaim:
+                                description: ResourceClaim represents the resource
+                                  claim to map to the host device
+                                properties:
+                                  hotpluggable:
+                                    description: |-
+                                      Hotpluggable marks a claim that is attached to a running VMI through an attachment pod
+                                      instead of the virt-launcher pod.
+                                    type: boolean
+                                  name:
+                                    description: |-
+                                      Name uniquely identifies this resource claim inside the VMI.
+                                      This field is required and must be a DNS_LABEL.
+                                    type: string
+                                  resourceClaimName:
+                                    description: |-
+                                      ResourceClaimName is the name of a ResourceClaim object in the same
+                                      namespace as this VMI.
+
+                                      Exactly one of ResourceClaimName and ResourceClaimTemplateName must
+                                      be set.
+                                    type: string
+                                  resourceClaimTemplateName:
+                                    description: |-
+                                      ResourceClaimTemplateName is the name of a ResourceClaimTemplate
+                                      object in the same namespace as this VMI.
+
+                                      The template name is passed through to the generated virt-launcher Pod
+                                      spec. From the Pod spec, the template is used to create a new
+                                      ResourceClaim, which is bound to the virt-launcher Pod. When the
+                                      virt-launcher Pod is deleted, the ResourceClaim is also deleted. The
+                                      generated ResourceClaim name is unique and is recorded in
+                                      pod.status.resourceClaimStatuses.
+
+                                      Exactly one of ResourceClaimName and ResourceClaimTemplateName must
+                                      be set.
+                                    type: string
+                                required:
+                                - name
+                                type: object
+                            required:
+                            - hostDevice
+                            - name
+                            - resourceClaim
+                            type: object
+                          removeResourceClaimOptions:
+                            description: |-
+                              RemoveResourceClaimOptions when set indicates a resource claim should be removed.
+                              The details within this field specify how to remove the resource claim
+                            properties:
+                              dryRun:
+                                description: |-
+                                  When present, indicates that modifications should not be
+                                  persisted. An invalid or unrecognized dryRun directive will
+                                  result in an error response and no further processing of the
+                                  request. Valid values are:
+                                  - All: all dry run stages will be processed
+                                items:
+                                  type: string
+                                type: array
+                                x-kubernetes-list-type: atomic
+                              name:
+                                type: string
+                            required:
+                            - name
+                            type: object
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
                     restoreInProgress:
                       description: RestoreInProgress is the name of the VirtualMachineRestore
                         currently executing
@@ -33083,7 +33758,7 @@ var CRDsValidation map[string]string = map[string]string{
                                       bus:
                                         description: |-
                                           Bus indicates the type of disk device to emulate.
-                                          supported values: virtio, sata, scsi.
+                                          supported values: virtio, sata, scsi, ide.
                                         type: string
                                       readonly:
                                         description: |-
@@ -33115,7 +33790,7 @@ var CRDsValidation map[string]string = map[string]string{
                                       bus:
                                         description: |-
                                           Bus indicates the type of disk device to emulate.
-                                          supported values: virtio, sata, scsi, usb.
+                                          supported values: virtio, sata, scsi, usb, ide.
                                         type: string
                                       pciAddress:
                                         description: 'If specified, the virtual disk
@@ -33197,6 +33872,36 @@ var CRDsValidation map[string]string = map[string]string{
                                 description: VolumeSource represents the source of
                                   the volume to map to the disk.
                                 properties:
+                                  containerDisk:
+                                    description: Represents a docker image with an
+                                      embedded disk.
+                                    properties:
+                                      hotpluggable:
+                                        type: boolean
+                                      image:
+                                        description: Image is the name of the image
+                                          with the embedded disk.
+                                        type: string
+                                      imagePullPolicy:
+                                        description: |-
+                                          Image pull policy.
+                                          One of Always, Never, IfNotPresent.
+                                          Defaults to Always if :latest tag is specified, or IfNotPresent otherwise.
+                                          Cannot be updated.
+                                          More info: https://kubernetes.io/docs/concepts/containers/images#updating-images
+                                        type: string
+                                      imagePullSecret:
+                                        description: ImagePullSecret is the name of
+                                          the Docker registry secret required to pull
+                                          the image. The secret must already exist.
+                                        type: string
+                                      path:
+                                        description: Path defines the path to disk
+                                          file in the container
+                                        type: string
+                                    required:
+                                    - image
+                                    type: object
                                   dataVolume:
                                     description: |-
                                       DataVolume represents the dynamic creation a PVC for this volume as well as

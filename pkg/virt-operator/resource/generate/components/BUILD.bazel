@@ -3,7 +3,6 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "go_default_library",
     srcs = [
-        "apiservices.go",
         "crds.go",
         "daemonsets.go",
         "deployments.go",
@@ -77,13 +76,13 @@ go_library(
         "//vendor/k8s.io/client-go/kubernetes/scheme:go_default_library",
         "//vendor/k8s.io/kube-aggregator/pkg/apis/apiregistration/v1:go_default_library",
         "//vendor/k8s.io/kube-aggregator/pkg/client/clientset_generated/clientset/scheme:go_default_library",
+        "//vendor/k8s.io/utils/ptr:go_default_library",
     ],
 )
 
 go_test(
     name = "go_default_test",
     srcs = [
-        "apiservices_test.go",
         "components_suite_test.go",
         "crds_test.go",
         "daemonsets_test.go",
