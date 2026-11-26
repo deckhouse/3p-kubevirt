@@ -190,16 +190,28 @@ type DomainStatsMemory struct {
 // mimic existing structs, but data is taken from
 // DomainJobInfo
 type DomainJobInfo struct {
-	DataTotalSet     bool
-	DataTotal        uint64
-	DataProcessedSet bool
-	DataProcessed    uint64
-	MemoryBpsSet     bool
-	MemoryBps        uint64
-	DataRemainingSet bool
-	DataRemaining    uint64
-	MemDirtyRateSet  bool
-	MemDirtyRate     uint64
+	DataTotalSet            bool
+	DataTotal               uint64
+	DataProcessedSet        bool
+	DataProcessed           uint64
+	MemoryBpsSet            bool
+	MemoryBps               uint64
+	DataRemainingSet        bool
+	DataRemaining           uint64
+	MemDirtyRateSet         bool
+	MemDirtyRate            uint64
+	IterationSet            bool
+	Iteration               uint32
+	AutoConvergeThrottleSet bool
+	AutoConvergeThrottle    uint32
+	// Downtime is how long the guest was actually paused, in milliseconds, and
+	// DowntimeNet the same without the time spent transferring over the network.
+	// Both are only known once a migration has finished, and only on the node the
+	// guest arrived at: the source domain is gone by then.
+	DowntimeSet    bool
+	Downtime       uint64
+	DowntimeNetSet bool
+	DowntimeNet    uint64
 }
 
 type DomainStatsDirtyRate struct {

@@ -23,7 +23,9 @@ import (
 	"encoding/xml"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"libvirt.org/go/libvirt"
@@ -35,6 +37,8 @@ import (
 
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/log"
+
+	"slices"
 
 	hostdisk "kubevirt.io/kubevirt/pkg/host-disk"
 	hotplugdisk "kubevirt.io/kubevirt/pkg/hotplug-disk"
@@ -48,7 +52,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/cli"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/converter/vcpu"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/cpudedicated"
-	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/device/hostdevice"
+	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/device/hostdevice/dra"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/device/hostdevice/sriov"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/disksource"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/stats"
@@ -98,6 +102,9 @@ type migrationMonitor struct {
 	progressWatermark  uint64
 	remainingData      uint64
 	progressTimeout    int64
+	// guestSuspended is set once the monitor has paused a running guest to
+	// complete the migration. migrate() reads it from its own goroutine.
+	guestSuspended atomic.Bool
 }
 
 var libvirtCompressionMethods = map[v1.MigrationCompression]string{
@@ -145,25 +152,34 @@ func generateMigrationFlags(isBlockMigration, migratePaused bool, options *cmdcl
 
 }
 
-func hotUnplugHostDevices(virConn cli.Connection, dom cli.VirDomain) error {
+func hotUnplugHostDevices(virConn cli.Connection, dom cli.VirDomain, hostDevicesForDetach map[string]struct{}) error {
 	domainSpec, err := util.GetDomainSpecWithFlags(dom, 0)
 	if err != nil {
 		return err
 	}
 
-	eventChan := make(chan interface{}, hostdevice.MaxConcurrentHotPlugDevicesEvents)
-	var callback libvirt.DomainEventDeviceRemovedCallback = func(c *libvirt.Connect, d *libvirt.Domain, event *libvirt.DomainEventDeviceRemoved) {
-		eventChan <- event.DevAlias
-	}
+	var hostDevices []api.HostDevice
 
-	if domainEvent := cli.NewDomainEventDeviceRemoved(virConn, dom, callback, eventChan); domainEvent != nil {
-		const waitForDetachTimeout = 30 * time.Second
-		err := sriov.SafelyDetachHostDevices(domainSpec, domainEvent, dom, waitForDetachTimeout)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	sriovDevices := sriov.FilterSRIOVHostDevicesByAlias(domainSpec.Devices.HostDevices)
+	log.DefaultLogger().Infof("SRIOV devices will be detached %v", sriovDevices)
+	hostDevices = append(hostDevices, sriovDevices...)
+
+	usbDevices := dra.FilterUSBHostDevicesByAlias(domainSpec.Devices.HostDevices, true)
+	usbDevices = retainDevicesForDetach(usbDevices, hostDevicesForDetach)
+	log.DefaultLogger().Infof("USB devices will be detached %v", usbDevices)
+	hostDevices = append(hostDevices, usbDevices...)
+
+	err = safelyDetachHostDevices(hostDevices, virConn, dom)
+	return err
+}
+
+func retainDevicesForDetach(devices []api.HostDevice, hostDevicesForDetach map[string]struct{}) []api.HostDevice {
+	devices = slices.DeleteFunc(devices, func(device api.HostDevice) bool {
+		name := strings.TrimPrefix(device.Alias.GetName(), dra.DRAHotplugHostDeviceAliasPrefix)
+		_, ok := hostDevicesForDetach[name]
+		return !ok
+	})
+	return devices
 }
 
 // This returns domain xml without the metadata section, as it is only relevant to the source domain
@@ -212,7 +228,23 @@ func migratableDomXML(dom cli.VirDomain, vmi *v1.VirtualMachineInstance, domSpec
 		return "", err
 	}
 
-	return domcfg.Marshal()
+	// Put back common model if specified in VMI.
+	vmiCPU := vmi.Spec.Domain.CPU
+	if vmiCPU != nil && vmiCPU.Model == "kvm64" {
+		if domcfg.CPU.Model != nil {
+			domcfg.CPU.Model.Value = vmiCPU.Model
+			domcfg.CPU.Model.Fallback = "allow"
+		}
+	}
+
+	xmlStr, err := domcfg.Marshal()
+	if err != nil {
+		return "", fmt.Errorf("marshalling domain xml failed: %w", err)
+	}
+
+	xmlStr = configureHotplugHostDevicesForMigrate(xmlStr, vmi)
+
+	return xmlStr, nil
 }
 
 func convertDisks(domSpec *api.DomainSpec, domcfg *libvirtxml.Domain) error {
@@ -290,8 +322,10 @@ func classifyVolumesForMigration(vmi *v1.VirtualMachineInstance) *migrationDisks
 			}
 		case volSrc.ConfigMap != nil || volSrc.Secret != nil || volSrc.DownwardAPI != nil ||
 			volSrc.ServiceAccount != nil || volSrc.CloudInitNoCloud != nil ||
-			volSrc.CloudInitConfigDrive != nil || volSrc.ContainerDisk != nil:
+			volSrc.CloudInitConfigDrive != nil:
 			disks.generated[volume.Name] = true
+		case volSrc.ContainerDisk != nil:
+			disks.shared[volume.Name] = true
 		}
 	}
 
@@ -774,13 +808,20 @@ func (m *migrationMonitor) handleLegacyConvergence(dom cli.VirDomain, elapsedNs 
 			m.l.updateVMIMigrationMode(v1.MigrationPaused)
 		} else {
 			logger.Info("Pausing the guest to allow migration to complete")
+			// A guest paused by the user stays paused whatever the migration outcome.
+			domState, _, err := dom.GetState()
+			if err != nil {
+				logger.Reason(err).Error(failedGetDomainState)
+				return
+			}
 			// if a migration has stalled too long, the guest will be paused
 			// to complete the migration when allowPostCopy is disabled
-			err := dom.Suspend()
+			err = dom.Suspend()
 			if err != nil {
 				logger.Reason(err).Error("Signalling suspension failed.")
 				return
 			}
+			m.guestSuspended.Store(domState != libvirt.DOMAIN_PAUSED)
 			logger.Infof("Signaled pause for %s", m.vmi.GetObjectMeta().GetName())
 
 			// update acceptableCompletionTime to prevent premature migration
@@ -1262,6 +1303,7 @@ func configureLocalDiskToMigrate(dom *libvirtxml.Domain, vmi *v1.VirtualMachineI
 		if err != nil {
 			return err
 		}
+
 		// Configure the slice to enable to migrate the volume to a destination with different size
 		// See suggestion in: https://issues.redhat.com/browse/RHEL-4607
 		var source *libvirtxml.DomainDiskSource
@@ -1271,7 +1313,9 @@ func configureLocalDiskToMigrate(dom *libvirtxml.Domain, vmi *v1.VirtualMachineI
 			source = dom.Devices.Disks[i].Source
 		}
 
-		if source.Slices == nil {
+		// Skip Slices configuration for qcow2 disks
+		isQcow2 := dom.Devices.Disks[i].Driver != nil && dom.Devices.Disks[i].Driver.Type == "qcow2"
+		if !isQcow2 && source.Slices == nil {
 			source.Slices = &libvirtxml.DomainDiskSlices{
 				Slices: []libvirtxml.DomainDiskSlice{
 					{
@@ -1309,6 +1353,91 @@ func configureLocalDiskToMigrate(dom *libvirtxml.Domain, vmi *v1.VirtualMachineI
 	return nil
 }
 
+var (
+	hostDeviceSourceTag = regexp.MustCompile(`<source(\s[^>]*)?>`)
+	// libvirtxml keeps the startupPolicy of a USB source since v1.12002.0, so the
+	// domain XML carries startupPolicy="mandatory" set on hotplug.
+	startupPolicyAttr = regexp.MustCompile(`\s+startupPolicy=("[^"]*"|'[^']*')`)
+)
+
+// find all hotplug host devices in destination domain xml and add startupPolicy='optional' to them
+func configureHotplugHostDevicesForMigrate(data string, vmi *v1.VirtualMachineInstance) string {
+	if vmi == nil || vmi.Status.DeviceStatus == nil {
+		return data
+	}
+
+	if v1.GetUSBMigrationStrategy(vmi) != v1.USBMigrationStrategyIgnore {
+		return data
+	}
+
+	nonMigratableHostDevices := make(map[string]struct{})
+	for _, status := range vmi.Status.DeviceStatus.HostDeviceStatuses {
+		if status.Hotplug != nil && status.DeviceResourceClaimStatus != nil {
+			if status.DeviceResourceClaimStatus.AllowMultipleAllocations && status.DeviceResourceClaimStatus.BindsToNode {
+				nonMigratableHostDevices[status.Name] = struct{}{}
+			}
+		}
+	}
+
+	prefix := api.UserAliasPrefix + dra.DRAHotplugHostDeviceAliasPrefix
+
+	parts := strings.Split(data, "<hostdev")
+	for i := range parts {
+		if i == 0 {
+			continue
+		}
+		endIdx := strings.Index(parts[i], "</hostdev>")
+		if endIdx == -1 {
+			continue
+		}
+		openTagEnd := strings.Index(parts[i], ">")
+		if openTagEnd == -1 || openTagEnd > endIdx {
+			continue
+		}
+
+		beforeContent := parts[i][:openTagEnd+1]
+		content := parts[i][openTagEnd+1 : endIdx]
+
+		name := ""
+		aliasIdx := strings.Index(content, "<alias")
+		if aliasIdx != -1 {
+			tagEnd := strings.Index(content[aliasIdx:], ">")
+			if tagEnd != -1 {
+				aliasTag := content[aliasIdx : aliasIdx+tagEnd]
+
+				nameIdx := strings.Index(aliasTag, "name=\"")
+				if nameIdx != -1 {
+					start := nameIdx + len("name='")
+					end := strings.Index(aliasTag[start:], "\"")
+					if end != -1 {
+						name = aliasTag[start : start+end]
+					}
+				}
+			}
+		}
+
+		if name == "" || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		name = strings.TrimPrefix(name, prefix)
+		_, ok := nonMigratableHostDevices[name]
+		if !ok {
+			continue
+		}
+
+		afterContent := parts[i][endIdx:]
+
+		content = hostDeviceSourceTag.ReplaceAllStringFunc(content, func(tag string) string {
+			attrs := startupPolicyAttr.ReplaceAllString(strings.TrimSuffix(strings.TrimPrefix(tag, "<source"), ">"), "")
+			return "<source" + attrs + " startupPolicy='optional'>"
+		})
+
+		parts[i] = beforeContent + content + afterContent
+	}
+
+	return strings.Join(parts, "<hostdev")
+}
+
 func (l *LibvirtDomainManager) migrateHelper(vmi *v1.VirtualMachineInstance, options *cmdclient.MigrationOptions) error {
 
 	var err error
@@ -1333,7 +1462,10 @@ func (l *LibvirtDomainManager) migrateHelper(vmi *v1.VirtualMachineInstance, opt
 		l.domainModifyLock.Lock()
 		defer l.domainModifyLock.Unlock()
 
-		if err := prepareDomainForMigration(l.virConn, dom); err != nil {
+		hostDevicesForDetach := getHostDevicesForDetach(vmi)
+		log.DefaultLogger().Infof("Host devices for detach %v", hostDevicesForDetach)
+
+		if err := prepareDomainForMigration(l.virConn, dom, hostDevicesForDetach); err != nil {
 			return fmt.Errorf("error encountered during preparing domain for migration: %v", err)
 		}
 		domSpec, err := l.getDomainSpec(dom)
@@ -1370,10 +1502,37 @@ func (l *LibvirtDomainManager) migrateHelper(vmi *v1.VirtualMachineInstance, opt
 	return nil
 }
 
+func getHostDevicesForDetach(vmi *v1.VirtualMachineInstance) map[string]struct{} {
+	switch v1.GetUSBMigrationStrategy(vmi) {
+	case v1.USBMigrationStrategyPrevent, v1.USBMigrationStrategyIgnore:
+		return nil
+	}
+
+	hostDevices := make(map[string]struct{})
+
+	if vmi.Status.DeviceStatus != nil {
+		for _, deviceStatus := range vmi.Status.DeviceStatus.HostDeviceStatuses {
+			if shouldBeDetachedHostDevice(deviceStatus) {
+				log.DefaultLogger().Infof("Device %s should be detached", deviceStatus.Name)
+				hostDevices[deviceStatus.Name] = struct{}{}
+			}
+		}
+	}
+
+	return hostDevices
+}
+
+func shouldBeDetachedHostDevice(info v1.DeviceStatusInfo) bool {
+	if info.Hotplug != nil && info.DeviceResourceClaimStatus != nil {
+		return info.DeviceResourceClaimStatus.AllowMultipleAllocations && info.DeviceResourceClaimStatus.BindsToNode
+	}
+	return false
+}
+
 // prepareDomainForMigration perform necessary operation
 // on the source domain just before migration
-func prepareDomainForMigration(virtConn cli.Connection, domain cli.VirDomain) error {
-	return hotUnplugHostDevices(virtConn, domain)
+func prepareDomainForMigration(virtConn cli.Connection, domain cli.VirDomain, hostDevicesForDetach map[string]struct{}) error {
+	return hotUnplugHostDevices(virtConn, domain, hostDevicesForDetach)
 }
 
 func shouldImmediatelyFailMigration(vmi *v1.VirtualMachineInstance) bool {
@@ -1383,6 +1542,18 @@ func shouldImmediatelyFailMigration(vmi *v1.VirtualMachineInstance) bool {
 
 	_, shouldFail := vmi.Annotations[v1.FuncTestForceLauncherMigrationFailureAnnotation]
 	return shouldFail
+}
+
+// releaseSuspendedGuest forgets the pause the monitor has put on a running guest
+// to complete the migration. When the migration fails the guest stays on the
+// source and nothing else would ever resume it, so it is released before the
+// result is reported, and the synchronization the report triggers resumes it.
+// A guest the user paused before the migration is not released.
+func (m *migrationMonitor) releaseSuspendedGuest() {
+	if m.guestSuspended.CompareAndSwap(true, false) {
+		log.Log.Object(m.vmi).Info("Migration failed, releasing the guest paused by the migration monitor")
+		m.l.paused.remove(m.vmi.UID)
+	}
 }
 
 func (l *LibvirtDomainManager) migrate(vmi *v1.VirtualMachineInstance, options *cmdclient.MigrationOptions) {
@@ -1413,6 +1584,7 @@ func (l *LibvirtDomainManager) migrate(vmi *v1.VirtualMachineInstance, options *
 	err := l.migrateHelper(vmi, options)
 	if err != nil {
 		log.Log.Object(vmi).Reason(err).Error(liveMigrationFailed)
+		monitor.releaseSuspendedGuest()
 		l.setMigrationResult(true, err.Error())
 		return
 	}

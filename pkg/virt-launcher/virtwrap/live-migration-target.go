@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"time"
 
+	k8sv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "kubevirt.io/api/core/v1"
@@ -54,6 +55,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/cli"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/converter"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/plugins"
+	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/statsconv"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/storage"
 )
 
@@ -145,6 +147,15 @@ func reconnectIface(dom cli.VirDomain, iface api.Interface) error {
 	return nil
 }
 
+func hasBootFailedCondition(vmi *v1.VirtualMachineInstance) bool {
+	for _, condition := range vmi.Status.Conditions {
+		if condition.Type == v1.VirtualMachineInstanceBootFailed && condition.Status == k8sv1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldBlockMigrationTargetPreparation(vmi *v1.VirtualMachineInstance) bool {
 	if vmi.Annotations == nil {
 		return false
@@ -208,6 +219,10 @@ func (l *LibvirtDomainManager) prepareMigrationTarget(
 	// preparation must fully re-run on retries (sockets, hooks, etc.).
 	if _, err := l.initializeMigrationMetadata(vmi, v1.MigrationPreCopy); err != nil {
 		return err
+	}
+	// Keep the boot failure reported by the source domain: the target did not boot the guest itself.
+	if hasBootFailedCondition(vmi) {
+		l.metadataCache.BootFailed.Set(true)
 	}
 
 	err = l.generateCloudInitEmptyISO(vmi, nil)
@@ -392,6 +407,7 @@ func (m *TargetMigrationMonitor) StartMonitor() {
 				}
 				if jobInfo.Type == libvirt.DOMAIN_JOB_NONE || jobInfo.Operation != libvirt.DOMAIN_JOB_OPERATION_MIGRATION_IN {
 					// No migration job is currently running
+					m.recordMigrationDowntime(dom)
 					return true, nil
 				}
 				m.logger.V(4).Infof("Incoming migration job active (type %d)", jobInfo.Type)
@@ -410,6 +426,49 @@ func (m *TargetMigrationMonitor) StartMonitor() {
 		}
 		setEndTimestamp(m.metadataCache)
 	}()
+}
+
+// recordMigrationDowntime puts how long the migration this guest arrived on
+// stopped it into the migration metadata of the domain.
+//
+// This tick is the only moment the figure can be had. Only the destination has a
+// record of the finished job at all — a successful migration takes the source
+// domain with it, and libvirt's record goes along — and libvirt keeps that record
+// only until the next job runs on the domain. Jobs follow immediately: the
+// finalization of the migration, and the dirty-rate calculation behind every
+// scrape of the domain statistics.
+//
+// It is also written before the end timestamp, so that virt-handler, which acts
+// on the end timestamp, never sees the one without the other.
+func (m *TargetMigrationMonitor) recordMigrationDowntime(dom cli.VirDomain) {
+	// KEEP_COMPLETED is not an optimisation. Without it libvirt hands the record
+	// over once and forgets it, so the first reader would consume the downtime and
+	// every later one would see nothing. Any new reader of these stats has to pass
+	// the flag as well.
+	info, err := dom.GetJobStats(libvirt.DOMAIN_JOB_STATS_COMPLETED | libvirt.DOMAIN_JOB_STATS_KEEP_COMPLETED)
+	if err != nil {
+		m.logger.Reason(err).Warning("Failed to read the record of the completed migration")
+		return
+	}
+
+	jobStats := statsconv.Convert_libvirt_DomainJobInfo_To_stats_DomainJobInfo(info)
+	if info.Type != libvirt.DOMAIN_JOB_COMPLETED || (!jobStats.DowntimeSet && !jobStats.DowntimeNetSet) {
+		m.logger.Infof("The record of the completed migration carries no downtime (job type %d)", info.Type)
+		return
+	}
+
+	m.metadataCache.Migration.WithSafeBlock(func(migrationMetadata *api.MigrationMetadata, _ bool) {
+		if jobStats.DowntimeSet {
+			migrationMetadata.Downtime = pointer.P(jobStats.Downtime)
+		}
+		if jobStats.DowntimeNetSet {
+			migrationMetadata.DowntimeNet = pointer.P(jobStats.DowntimeNet)
+		}
+	})
+
+	if jobStats.DowntimeSet {
+		m.logger.Infof("The migration this guest arrived on paused it for %d ms", jobStats.Downtime)
+	}
 }
 
 func setEndTimestamp(metadataCache *metadata.Cache) {

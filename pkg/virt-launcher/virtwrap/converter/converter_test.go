@@ -1002,6 +1002,109 @@ var _ = Describe("Converter", func() {
 				Entry("on s390x", s390x),
 			)
 
+			DescribeTable("should define hotplugable distributed topology", func(arch string) {
+				v1.SetObjectDefaults_VirtualMachineInstance(vmi)
+				vmiCopy := vmi.DeepCopy()
+				// 2 sockets, max 4 cores per socket, 3 cores are enabled for each socket.
+				vmiCopy.Spec.Domain.CPU = &v1.CPU{
+					Cores:      2,
+					MaxSockets: 4,
+					Sockets:    3,
+				}
+				if vmiCopy.Annotations == nil {
+					vmiCopy.Annotations = map[string]string{}
+				}
+				vmiCopy.Annotations[v1.VCPUTopologyDynamicCoresAnnotation] = ""
+
+				c.Architecture = archconverter.NewConverter(arch)
+				domainSpec := vmiToDomainXMLToDomainSpec(vmiCopy, c)
+				Expect(domainSpec.CPU.Topology.Cores).To(Equal(uint32(4)), "Expect cores")
+				Expect(domainSpec.CPU.Topology.Sockets).To(Equal(uint32(2)), "Expect sockets")
+				Expect(domainSpec.CPU.Topology.Threads).To(Equal(uint32(1)), "Expect threads")
+				Expect(domainSpec.VCPU.CPUs).To(Equal(uint32(8)), "Expect vcpus")
+				Expect(domainSpec.VCPUs).ToNot(BeNil(), "Expecting topology for hotplug")
+				Expect(domainSpec.VCPUs.VCPU).To(HaveLen(8), "Expecting topology for hotplug")
+				Expect(domainSpec.VCPUs.VCPU[0].Hotpluggable).To(Equal("no"), "Expecting the 1st vcpu to be stable")
+				Expect(domainSpec.VCPUs.VCPU[1].Hotpluggable).To(Equal("no"), "Expecting the 2nd vcpu to be stable")
+				Expect(domainSpec.VCPUs.VCPU[2].Hotpluggable).To(Equal("yes"), "Expecting the 3rd vcpu to be Hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[3].Hotpluggable).To(Equal("yes"), "Expecting the 4th vcpu to be Hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[4].Hotpluggable).To(Equal("yes"), "Expecting the 5th vcpu to be Hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[5].Hotpluggable).To(Equal("yes"), "Expecting the 6th vcpu to be Hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[6].Hotpluggable).To(Equal("yes"), "Expecting the 7th vcpu to be Hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[7].Hotpluggable).To(Equal("yes"), "Expecting the 8th vcpu to be Hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[0].Enabled).To(Equal("yes"), "Expecting the 1st vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[1].Enabled).To(Equal("yes"), "Expecting the 2nd vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[2].Enabled).To(Equal("yes"), "Expecting the 3rd vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[3].Enabled).To(Equal("no"), "Expecting the 4th vcpu to be disabled")
+				Expect(domainSpec.VCPUs.VCPU[4].Enabled).To(Equal("yes"), "Expecting the 5th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[5].Enabled).To(Equal("yes"), "Expecting the 6th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[6].Enabled).To(Equal("yes"), "Expecting the 7th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[7].Enabled).To(Equal("no"), "Expecting the 8th vcpu to be disabled")
+				Expect(domainSpec.VCPUs.VCPU[0].ID).To(BeEquivalentTo(0))
+				Expect(domainSpec.VCPUs.VCPU[1].ID).To(BeEquivalentTo(1))
+				Expect(domainSpec.VCPUs.VCPU[2].ID).To(BeEquivalentTo(2))
+				Expect(domainSpec.VCPUs.VCPU[3].ID).To(BeEquivalentTo(3))
+				Expect(domainSpec.VCPUs.VCPU[4].ID).To(BeEquivalentTo(4))
+				Expect(domainSpec.VCPUs.VCPU[5].ID).To(BeEquivalentTo(5))
+				Expect(domainSpec.VCPUs.VCPU[6].ID).To(BeEquivalentTo(6))
+				Expect(domainSpec.VCPUs.VCPU[7].ID).To(BeEquivalentTo(7))
+			},
+				Entry("on amd64", amd64),
+				Entry("on s390x", s390x),
+			)
+
+			DescribeTable("should define hotplugable distributed topology", func(arch string) {
+				v1.SetObjectDefaults_VirtualMachineInstance(vmi)
+				vmiCopy := vmi.DeepCopy()
+				// 2 sockets, max 4 cores per socket, 3 cores are enabled for each socket.
+				vmiCopy.Spec.Domain.CPU = &v1.CPU{
+					Cores:      2,
+					MaxSockets: 16,
+					Sockets:    14,
+				}
+				if vmiCopy.Annotations == nil {
+					vmiCopy.Annotations = map[string]string{}
+				}
+				vmiCopy.Annotations[v1.VCPUTopologyDynamicCoresAnnotation] = ""
+
+				c.Architecture = archconverter.NewConverter(arch)
+				domainSpec := vmiToDomainXMLToDomainSpec(vmiCopy, c)
+				Expect(domainSpec.CPU.Topology.Cores).To(Equal(uint32(16)), "Expect cores")
+				Expect(domainSpec.CPU.Topology.Sockets).To(Equal(uint32(2)), "Expect sockets")
+				Expect(domainSpec.CPU.Topology.Threads).To(Equal(uint32(1)), "Expect threads")
+				Expect(domainSpec.VCPU.CPUs).To(Equal(uint32(16*2)), "Expect vcpus")
+				Expect(domainSpec.VCPUs).ToNot(BeNil(), "Expecting topology for hotplug")
+				Expect(domainSpec.VCPUs.VCPU).To(HaveLen(16*2), "Expecting topology for hotplug")
+				Expect(domainSpec.VCPUs.VCPU[0].Hotpluggable).To(Equal("no"), "Expecting the 1st vcpu to be stable")
+				Expect(domainSpec.VCPUs.VCPU[1].Hotpluggable).To(Equal("no"), "Expecting the 2nd vcpu to be stable")
+				Expect(domainSpec.VCPUs.VCPU[2].Hotpluggable).To(Equal("yes"), "Expecting the 3rd vcpu to be hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[15].Hotpluggable).To(Equal("yes"), "Expecting the 4th vcpu to be hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[16].Hotpluggable).To(Equal("yes"), "Expecting the 5th vcpu to be hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[17].Hotpluggable).To(Equal("yes"), "Expecting the 6th vcpu to be hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[30].Hotpluggable).To(Equal("yes"), "Expecting the 7th vcpu to be hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[31].Hotpluggable).To(Equal("yes"), "Expecting the 8th vcpu to be hotpluggable")
+				Expect(domainSpec.VCPUs.VCPU[0].Enabled).To(Equal("yes"), "Expecting the 1st vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[1].Enabled).To(Equal("yes"), "Expecting the 2nd vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[13].Enabled).To(Equal("yes"), "Expecting the 13th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[14].Enabled).To(Equal("no"), "Expecting the 14th vcpu to be disabled")
+				Expect(domainSpec.VCPUs.VCPU[15].Enabled).To(Equal("no"), "Expecting the 15th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[0+16].Enabled).To(Equal("yes"), "Expecting the 16th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[1+16].Enabled).To(Equal("yes"), "Expecting the 17th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[13+16].Enabled).To(Equal("yes"), "Expecting the 29th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[14+16].Enabled).To(Equal("no"), "Expecting the 30th vcpu to be disabled")
+				Expect(domainSpec.VCPUs.VCPU[15+16].Enabled).To(Equal("no"), "Expecting the 31th vcpu to be enabled")
+				Expect(domainSpec.VCPUs.VCPU[0].ID).To(BeEquivalentTo(0))
+				Expect(domainSpec.VCPUs.VCPU[1].ID).To(BeEquivalentTo(1))
+				Expect(domainSpec.VCPUs.VCPU[15].ID).To(BeEquivalentTo(15))
+				Expect(domainSpec.VCPUs.VCPU[16].ID).To(BeEquivalentTo(16))
+				Expect(domainSpec.VCPUs.VCPU[17].ID).To(BeEquivalentTo(17))
+				Expect(domainSpec.VCPUs.VCPU[30].ID).To(BeEquivalentTo(30))
+				Expect(domainSpec.VCPUs.VCPU[31].ID).To(BeEquivalentTo(31))
+			},
+				Entry("on amd64", amd64),
+				Entry("on s390x", s390x),
+			)
+
 			It("should not define hotplugable topology for ARM64", func() {
 				v1.SetObjectDefaults_VirtualMachineInstance(vmi)
 				vmi.Spec.Architecture = arm64
@@ -1067,6 +1170,30 @@ var _ = Describe("Converter", func() {
 			Entry("should be present for amd64", amd64, HaveExactElements(api.CPUFeature{Name: "mpx", Policy: "disable"})),
 			Entry("should be nil for arm64", arm64, BeNil()),
 		)
+
+		Context("when the vIOMMU annotation is set", func() {
+			It("should add the emulated intel iommu and the qemu ioapic", func() {
+				v1.SetObjectDefaults_VirtualMachineInstance(vmi)
+				vmi.Annotations = map[string]string{v1.EnableVIOMMUAnnotation: "true"}
+				domain := vmiToDomain(vmi, c)
+
+				Expect(domain.Spec.Devices.IOMMU).To(Equal([]api.IOMMUDevice{{
+					Model: "intel",
+					Driver: &api.IOMMUDriver{
+						IntRemap:    "on",
+						CachingMode: "on",
+					},
+				}}))
+				Expect(domain.Spec.Features.IOAPIC).To(Equal(&api.FeatureIOAPIC{Driver: "qemu"}))
+			})
+
+			It("should not add the iommu device without the annotation", func() {
+				v1.SetObjectDefaults_VirtualMachineInstance(vmi)
+				domain := vmiToDomain(vmi, c)
+
+				Expect(domain.Spec.Devices.IOMMU).To(BeNil())
+			})
+		})
 
 		Context("when downwardMetrics are exposed via virtio-serial", func() {
 			It("should set socket options", func() {
@@ -1536,7 +1663,7 @@ var _ = Describe("Converter", func() {
 			}))
 		})
 
-		DescribeTable("usb redirection", func(arch string, expectedModel string) {
+		DescribeTable("usb redirection", func(arch string, expectedModel string, expectedPorts *uint) {
 			v1.SetObjectDefaults_VirtualMachineInstance(vmi)
 			vmi.Spec.Domain.Devices.ClientPassthrough = &v1.ClientPassthroughDevices{}
 			c.Architecture = archconverter.NewConverter(arch)
@@ -1546,11 +1673,41 @@ var _ = Describe("Converter", func() {
 				Type:  "usb",
 				Index: "0",
 				Model: expectedModel,
+				Ports: expectedPorts,
 			}))
 		},
-			Entry("should be enabled on amd64 when number of USB client devices > 0", amd64, "qemu-xhci"),
-			Entry("should be enabled on arm64 ", arm64, "qemu-xhci"),
-			Entry("should be disabled on s390x", s390x, "none"),
+			Entry("should be enabled on amd64 when number of USB client devices > 0", amd64, "qemu-xhci", pointer.P(uint(15))),
+			Entry("should be enabled on arm64 ", arm64, "qemu-xhci", pointer.P(uint(15))),
+			Entry("should be disabled on s390x", s390x, "none", nil),
+		)
+
+		// The i440fx machine carries a PIIX3 UHCI controller, which guests older than
+		// Windows 8 can drive; xHCI has no in-box driver there. UHCI also rejects a
+		// port count, so the 15 ports may only be set for xHCI. Every machine other
+		// than i440fx must keep the xHCI it had before.
+		DescribeTable("usb controller model by machine type", func(machineType string, expectedModel string, expectedPorts *uint) {
+			v1.SetObjectDefaults_VirtualMachineInstance(vmi)
+			vmi.Spec.Domain.Devices.ClientPassthrough = &v1.ClientPassthroughDevices{}
+			if machineType != "" {
+				vmi.Spec.Domain.Machine = &v1.Machine{Type: machineType}
+			} else {
+				vmi.Spec.Domain.Machine = nil
+			}
+			c.Architecture = archconverter.NewConverter(amd64)
+
+			domain := vmiToDomain(vmi, c)
+
+			Expect(domain.Spec.Devices.Controllers).To(ContainElement(api.Controller{
+				Type:  "usb",
+				Index: "0",
+				Model: expectedModel,
+				Ports: expectedPorts,
+			}))
+		},
+			Entry("pc is the i440fx alias and gets UHCI", "pc", "piix3-uhci", nil),
+			Entry("a versioned i440fx machine gets UHCI", "pc-i440fx-8.2", "piix3-uhci", nil),
+			Entry("q35 keeps xHCI", "q35", "qemu-xhci", pointer.P(uint(15))),
+			Entry("an unset machine keeps xHCI", "", "qemu-xhci", pointer.P(uint(15))),
 		)
 
 		It("should not enable usb redirection when numberOfDevices == 0", func() {
@@ -1676,15 +1833,13 @@ var _ = Describe("Converter", func() {
 				if shouldEnableDebugLogs {
 					Expect(domain.Spec.QEMUCmd.QEMUArg).Should(ContainElements(
 						api.Arg{Value: "-chardev"},
-						api.Arg{Value: "file,id=firmwarelog,path=/tmp/qemu-firmware.log"},
+						api.Arg{Value: "null,id=bootfailurelog"},
 						api.Arg{Value: "-device"},
-						api.Arg{Value: "isa-debugcon,iobase=0x402,chardev=firmwarelog"},
+						api.Arg{Value: "isa-debugcon,iobase=0x403,chardev=bootfailurelog,watch-no-bootable=on"},
 					))
 				} else {
 					Expect(domain.Spec.QEMUCmd.QEMUArg).ShouldNot(Or(
-						ContainElements(api.Arg{Value: "-chardev"}),
 						ContainElements(api.Arg{Value: "file,id=firmwarelog,path=/tmp/qemu-firmware.log"}),
-						ContainElements(api.Arg{Value: "-device"}),
 						ContainElements(api.Arg{Value: "isa-debugcon,iobase=0x402,chardev=firmwarelog"}),
 					))
 				}
@@ -2259,6 +2414,41 @@ var _ = Describe("Converter", func() {
 			Expect(domain.Spec.Devices.Graphics).To(HaveLen(1))
 			Expect(domain.Spec.Devices.Graphics).To(HaveExactElements(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
 				"Type": Equal("vnc"),
+			})))
+		},
+			MultiArchEntry(""),
+		)
+
+		DescribeTable("Should add a spice display next to vnc when annotated", func(arch string) {
+			vmi := v1.VirtualMachineInstance{
+				ObjectMeta: k8smeta.ObjectMeta{
+					Name:        "testvmi",
+					Namespace:   "default",
+					UID:         "1234",
+					Annotations: map[string]string{v1.SpiceAnnotation: "true"},
+				},
+				Spec: v1.VirtualMachineInstanceSpec{
+					Domain: v1.DomainSpec{},
+				},
+			}
+
+			domain := vmiToDomain(&vmi, &convertertypes.ConverterContext{Architecture: archconverter.NewConverter(arch), AllowEmulation: true, HypervisorDeviceAvailable: true})
+			Expect(domain.Spec.Devices.Graphics).To(HaveLen(2))
+			spice := domain.Spec.Devices.Graphics[1]
+			Expect(spice.Type).To(Equal("spice"))
+			Expect(spice.Listen.Type).To(Equal("socket"))
+			Expect(spice.Listen.Socket).To(Equal("/var/run/kubevirt-private/1234/virt-spice"))
+			// The tuning is fixed, so a regression here silently changes the bandwidth
+			// profile of every SPICE session.
+			Expect(spice.Image.Compression).To(Equal("auto_glz"))
+			Expect(spice.JPEG.Compression).To(Equal("always"))
+			Expect(spice.Zlib.Compression).To(Equal("always"))
+			Expect(spice.Streaming.Mode).To(Equal("filter"))
+			Expect(spice.Playback.Compression).To(Equal("on"))
+			// Without the vdagent channel there is no client-side mouse, no clipboard
+			// and no automatic resize.
+			Expect(domain.Spec.Devices.Channels).To(ContainElement(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+				"Type": Equal("spicevmc"),
 			})))
 		},
 			MultiArchEntry(""),
@@ -4018,12 +4208,13 @@ var _ = Describe("Converter", func() {
 				func(converterFunc ConverterFunc, volumeName string, isBlockMode bool, ignoreDiscard bool) {
 					expectedDisk := &api.Disk{}
 					expectedDisk.Driver = &api.DiskDriver{}
-					expectedDisk.Driver.Type = "raw"
 					expectedDisk.Driver.ErrorPolicy = "stop"
 					if isBlockMode {
+						expectedDisk.Driver.Type = "raw"
 						expectedDisk.Type = "block"
 						expectedDisk.Source.Dev = filepath.Join(v1.HotplugDiskDir, volumeName)
 					} else {
+						expectedDisk.Driver.Type = "qcow2"
 						expectedDisk.Type = "file"
 						expectedDisk.Source.File = fmt.Sprintf("%s.img", filepath.Join(v1.HotplugDiskDir, volumeName))
 					}
@@ -4582,6 +4773,18 @@ var _ = Describe("disk device naming", func() {
 		res = FormatDeviceName("sd", 26*26-1)
 		Expect(res).To(Equal("sdyz"))
 	})
+
+	// A bus with no prefix makes the device namer return an empty target, so a disk
+	// on a bus missing from this switch silently ends up without a device name.
+	DescribeTable("getPrefixFromBus should return the device prefix of the bus", func(bus v1.DiskBus, expected string) {
+		Expect(getPrefixFromBus(bus)).To(Equal(expected))
+	},
+		Entry("virtio", v1.DiskBusVirtio, "vd"),
+		Entry("sata", v1.DiskBusSATA, "sd"),
+		Entry("scsi", v1.DiskBusSCSI, "sd"),
+		Entry("usb", v1.DiskBusUSB, "sd"),
+		Entry("ide", v1.DiskBusIDE, "hd"),
+	)
 
 	It("makeDeviceName should generate proper name", func() {
 		prefixMap := make(map[string]deviceNamer)

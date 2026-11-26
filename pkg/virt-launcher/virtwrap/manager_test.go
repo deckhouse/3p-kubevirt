@@ -39,6 +39,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/disksource"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/network"
 
+	k8sv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -47,6 +48,7 @@ import (
 	api2 "kubevirt.io/client-go/api"
 
 	cloudinit "kubevirt.io/kubevirt/pkg/cloud-init"
+	"kubevirt.io/kubevirt/pkg/config"
 	ephemeraldiskutils "kubevirt.io/kubevirt/pkg/ephemeral-disk-utils"
 	"kubevirt.io/kubevirt/pkg/ephemeral-disk/fake"
 	cmdv1 "kubevirt.io/kubevirt/pkg/handler-launcher-com/cmd/v1"
@@ -57,6 +59,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/testutils"
 	"kubevirt.io/kubevirt/pkg/util"
 	"kubevirt.io/kubevirt/pkg/util/net/ip"
+	"kubevirt.io/kubevirt/pkg/util/syncobject"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/metadata"
@@ -116,12 +119,17 @@ var _ = Describe("Manager", func() {
 	}
 
 	BeforeEach(func() {
-		testVirtShareDir = fmt.Sprintf("fake-virt-share-%d", GinkgoRandomSeed())
-		testEphemeralDiskDir = fmt.Sprintf("fake-ephemeral-disk-%d", GinkgoRandomSeed())
+		// Unix sockets are created under the share dir, so it must live on a
+		// real filesystem (not a bind-mounted checkout).
+		testVirtShareDir = filepath.Join(GinkgoT().TempDir(), "virt-share")
+		testEphemeralDiskDir = filepath.Join(GinkgoT().TempDir(), "ephemeral-disk")
 		ctrl = gomock.NewController(GinkgoT())
 		mockLibvirt = testing.NewLibvirt(ctrl)
 		metadataCache = metadata.NewCache()
 		mockLibvirt.DomainEXPECT().GetBlockInfo(gomock.Any(), gomock.Any()).AnyTimes().Return(&libvirt.DomainBlockInfo{Capacity: 0}, nil)
+		// setRebootShutdownPolicy runs on every sync
+		mockLibvirt.DomainEXPECT().GetName().AnyTimes().Return(testDomainName, nil)
+		mockLibvirt.ConnectionEXPECT().QemuMonitorCommand(gomock.Any(), gomock.Any()).AnyTimes().Return("", nil)
 		mockDirectIOChecker = converter.NewMockDirectIOChecker(ctrl)
 		mockDirectIOChecker.EXPECT().CheckBlockDevice(gomock.Any()).AnyTimes().Return(true, nil)
 		mockDirectIOChecker.EXPECT().CheckFile(gomock.Any()).AnyTimes().Return(true, nil)
@@ -467,10 +475,6 @@ var _ = Describe("Manager", func() {
 			}
 			if extraControllers > 0 {
 				appendPCIeRootPortControllers(domainSpec, extraControllers)
-				// The xmlns:qemu attribute is lost during the XML marshal/unmarshal
-				// round-trip in SetDomainSpecStrWithHooks, so clear it to match
-				// the production code behavior for subsequent defines.
-				domainSpec.XmlNS = ""
 				domainXMLWithExtra, err := xml.MarshalIndent(domainSpec, "", "\t")
 				Expect(err).ToNot(HaveOccurred())
 				mockLibvirt.ConnectionEXPECT().DomainDefineXML(string(domainXMLWithExtra)).DoAndReturn(mockDomainWithFreeExpectation)
@@ -499,10 +503,6 @@ var _ = Describe("Manager", func() {
 				// Extra controllers are added after WithNetworkIfacesResources,
 				// requiring a third DomainDefineXML call.
 				appendPCIeRootPortControllers(domainSpec, extraControllers)
-				// The xmlns:qemu attribute is lost during the XML marshal/unmarshal
-				// round-trip in SetDomainSpecStrWithHooks, so clear it to match
-				// the production code behavior for subsequent defines.
-				domainSpec.XmlNS = ""
 				domainXMLWithExtra, err := xml.MarshalIndent(domainSpec, "", "\t")
 				Expect(err).ToNot(HaveOccurred())
 				mockLibvirt.ConnectionEXPECT().DomainDefineXML(string(domainXMLWithExtra)).DoAndReturn(mockDomainWithFreeExpectation)
@@ -948,7 +948,7 @@ var _ = Describe("Manager", func() {
 				Driver: &api.DiskDriver{
 					Cache:       "none",
 					Name:        "qemu",
-					Type:        "raw",
+					Type:        "qcow2",
 					ErrorPolicy: "stop",
 					Discard:     "unmap",
 				},
@@ -1052,7 +1052,7 @@ var _ = Describe("Manager", func() {
 				Driver: &api.DiskDriver{
 					Cache:       "none",
 					Name:        "qemu",
-					Type:        "raw",
+					Type:        "qcow2",
 					ErrorPolicy: "stop",
 					Discard:     "unmap",
 				},
@@ -1156,6 +1156,57 @@ var _ = Describe("Manager", func() {
 			newspec, err := manager.SyncVMI(vmi, true, &cmdv1.VirtualMachineOptions{VirtualMachineSMBios: &cmdv1.SMBios{}})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(newspec).ToNot(BeNil())
+		})
+
+		It("should apply the VMI and return a disk expansion error when a disk cannot be grown", func() {
+			localCtrl := gomock.NewController(GinkgoT())
+			localMockLibvirt := testing.NewLibvirt(localCtrl)
+
+			vmi := newVMI(testNamespace, testVmName)
+			vmi.Spec.Domain.Devices.Disks = []v1.Disk{{
+				Name:       "permvolume1",
+				DiskDevice: v1.DiskDevice{Disk: &v1.DiskTarget{Bus: v1.DiskBusVirtio}},
+			}}
+			vmi.Spec.Volumes = []v1.Volume{{
+				Name:         "permvolume1",
+				VolumeSource: v1.VolumeSource{DataVolume: &v1.DataVolumeSource{Name: "dv1"}},
+			}}
+			overhead := v1.Percent("0")
+			vmi.Status.VolumeStatus = []v1.VolumeStatus{{
+				Name:  "permvolume1",
+				Phase: v1.VolumeReady,
+				PersistentVolumeClaimInfo: &v1.PersistentVolumeClaimInfo{
+					Capacity:           k8sv1.ResourceList{k8sv1.ResourceStorage: resource.MustParse("1Gi")},
+					Requests:           k8sv1.ResourceList{k8sv1.ResourceStorage: resource.MustParse("1Gi")},
+					FilesystemOverhead: &overhead,
+				},
+			}}
+			isBlockDeviceVolume = func(string) (bool, error) { return true, nil }
+			domainSpec := expectedDomainFor(vmi)
+			domainSpec.Devices.Disks[0].Type = "block"
+			domainSpec.Devices.Disks[0].Source = api.DiskSource{Dev: "/dev/permvolume1"}
+			domainXML, err := xml.MarshalIndent(domainSpec, "", "\t")
+			Expect(err).NotTo(HaveOccurred())
+
+			localMockLibvirt.ConnectionEXPECT().LookupDomainByName(testDomainName).DoAndReturn(func(_ string) (cli.VirDomain, error) {
+				localMockLibvirt.DomainEXPECT().Free()
+				return localMockLibvirt.VirtDomain, nil
+			})
+			localMockLibvirt.DomainEXPECT().GetState().Return(libvirt.DOMAIN_RUNNING, 1, nil)
+			localMockLibvirt.DomainEXPECT().GetXMLDesc(libvirt.DomainXMLFlags(0)).Times(2).Return(string(domainXML), nil)
+			localMockLibvirt.DomainEXPECT().BlockResize(gomock.Any(), gomock.Any(), gomock.Any()).Return(fmt.Errorf("Cannot grow device files"))
+			localMockLibvirt.DomainEXPECT().GetName().AnyTimes().Return(testDomainName, nil)
+			localMockLibvirt.ConnectionEXPECT().QemuMonitorCommand(gomock.Any(), gomock.Any()).AnyTimes().Return("", nil)
+
+			manager, err := NewLibvirtDomainManager(localMockLibvirt.VirtConnection, testVirtShareDir, testEphemeralDiskDir, nil, virtconfig.DefaultARCHOVMFPath, ephemeralDiskCreatorMock, metadataCache, nil, virtconfig.DefaultDiskVerificationMemoryLimitBytes, fakeCpuSetGetter, false, false, nil, v1.KvmHypervisorName, nil, "", false, false, false)
+			Expect(err).ToNot(HaveOccurred())
+
+			manager.(*LibvirtDomainManager).guestDiskSizes["permvolume1"] = 100 * 1024 * 1024
+
+			_, err = manager.SyncVMI(vmi, true, &cmdv1.VirtualMachineOptions{VirtualMachineSMBios: &cmdv1.SMBios{}})
+
+			Expect(err).To(MatchError(ContainSubstring(api.DiskExpansionFailed)))
+			Expect(manager.GetAppliedVMIChecksum()).ToNot(BeEmpty())
 		})
 
 		It("should not hotplug a disk if a volume was hotplugged, but the disk is not ready yet", func() {
@@ -1659,6 +1710,7 @@ var _ = Describe("Manager", func() {
 					virtShareDir:  testVirtShareDir,
 					metadataCache: metadataCache,
 					cpuSetGetter:  fakeCpuSetGetter,
+					checksum:      syncobject.NewSyncObject[string](),
 				}
 			})
 
@@ -1805,6 +1857,7 @@ var _ = Describe("Manager", func() {
 					domainInfoStats:              &stats.DomainJobInfo{},
 					hypervisorName:               v1.KvmHypervisorName,
 					iommuFD:                      int(iommuFDFile.Fd()),
+					checksum:                     syncobject.NewSyncObject[string](),
 					efiEnvironment:               efi.DetectEFIEnvironment(runtime.GOARCH, virtconfig.DefaultARCHOVMFPath),
 					directIOChecker:              mockDirectIOChecker,
 					ephemeralDiskCreator:         ephemeralDiskCreatorMock,
@@ -1916,6 +1969,9 @@ var _ = Describe("Manager", func() {
 				Capacity: 10 * 1024 * 1024 * 1024,
 				Physical: 20 * 1024 * 1024 * 1024,
 			}, nil)
+			// setRebootShutdownPolicy runs on every sync
+			localMockLibvirt.DomainEXPECT().GetName().AnyTimes().Return(testDomainName, nil)
+			localMockLibvirt.ConnectionEXPECT().QemuMonitorCommand(gomock.Any(), gomock.Any()).AnyTimes().Return("", nil)
 
 			manager, err := NewLibvirtDomainManager(localMockLibvirt.VirtConnection, testVirtShareDir, testEphemeralDiskDir, nil, virtconfig.DefaultARCHOVMFPath, ephemeralDiskCreatorMock, metadataCache, nil, virtconfig.DefaultDiskVerificationMemoryLimitBytes, fakeCpuSetGetter, false, false, nil, v1.KvmHypervisorName, nil, "", false, false, false)
 			Expect(err).ToNot(HaveOccurred())
@@ -2839,6 +2895,27 @@ var _ = Describe("Manager", func() {
 			})
 		})
 
+		It("should preserve boot failure condition on the target pod", func() {
+			testVirtShareDir = GinkgoT().TempDir()
+
+			vmi := newVMI(testNamespace, testVmName)
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				MigrationUID: "111222333",
+				TargetPod:    "fakepod",
+			}
+			vmi.Status.Conditions = append(vmi.Status.Conditions, v1.VirtualMachineInstanceCondition{
+				Type:   v1.VirtualMachineInstanceBootFailed,
+				Status: k8sv1.ConditionTrue,
+			})
+
+			manager, _ := newLibvirtDomainManagerDefault()
+			Expect(manager.PrepareMigrationTarget(vmi, true, &cmdv1.VirtualMachineOptions{})).To(Succeed())
+
+			bootFailed, exists := metadataCache.BootFailed.Load()
+			Expect(exists).To(BeTrue())
+			Expect(bootFailed).To(BeTrue())
+		})
+
 		It("should detect inprogress migration job", func() {
 			vmi := newVMI(testNamespace, testVmName)
 			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
@@ -2893,10 +2970,10 @@ var _ = Describe("Manager", func() {
 	DescribeTable("on successful list all domains",
 		func(state libvirt.DomainState, kubevirtState api.LifeCycle, libvirtReason int, kubevirtReason api.StateChangeReason) {
 
-			// Make sure that we always free the domain after use
+			// Make sure that we always free the domain after use.
+			// GetName is satisfied by the suite-wide expectation.
 			mockLibvirt.DomainEXPECT().Free()
 			mockLibvirt.DomainEXPECT().GetState().Return(state, libvirtReason, nil).AnyTimes()
-			mockLibvirt.DomainEXPECT().GetName().Return("test", nil)
 			x, err := xml.MarshalIndent(api.NewMinimalDomainSpec("test"), "", "\t")
 			Expect(err).ToNot(HaveOccurred())
 
@@ -3613,11 +3690,51 @@ var _ = Describe("Manager", func() {
 		)
 	})
 
+	DescribeTable("should pick the EFI firmware for a non-Windows guest", func(secureBoot bool, efiCodeFile, efiVarsFile string) {
+		vmi := newVMI(testNamespace, testVmName)
+		vmi.Spec.Domain.Firmware = &v1.Firmware{
+			Bootloader: &v1.Bootloader{
+				EFI: &v1.EFI{
+					SecureBoot: virtpointer.P(secureBoot),
+				},
+			},
+		}
+
+		ovmfDir, err := os.MkdirTemp("", "ovmfdir")
+		Expect(err).ToNot(HaveOccurred())
+		DeferCleanup(os.RemoveAll, ovmfDir)
+		for _, f := range []string{efi.EFICodeSecureBoot, efi.EFIVarsSecureBoot, efi.EFICodeSEV, efi.EFIVars} {
+			Expect(os.WriteFile(filepath.Join(ovmfDir, f), []byte("data"), 0644)).To(Succeed())
+		}
+
+		manager, err := NewLibvirtDomainManager(mockLibvirt.VirtConnection, testVirtShareDir, testEphemeralDiskDir, nil, ovmfDir, ephemeralDiskCreatorMock, metadataCache, nil, virtconfig.DefaultDiskVerificationMemoryLimitBytes, fakeCpuSetGetter, false, false, nil, v1.KvmHypervisorName, nil, "", false, false, false)
+		Expect(err).ToNot(HaveOccurred())
+		libvirtManager := manager.(*LibvirtDomainManager)
+		libvirtManager.efiEnvironment = efi.DetectEFIEnvironment("amd64", ovmfDir)
+
+		converterContext, err := libvirtManager.generateConverterContext(vmi, true, &cmdv1.VirtualMachineOptions{VirtualMachineSMBios: &cmdv1.SMBios{}}, false)
+
+		Expect(err).ToNot(HaveOccurred())
+		Expect(converterContext.EFIConfiguration).ToNot(BeNil())
+		Expect(converterContext.EFIConfiguration.SecureLoader).To(Equal(secureBoot))
+		Expect(converterContext.EFIConfiguration.EFICode).To(Equal(filepath.Join(ovmfDir, efiCodeFile)))
+		Expect(converterContext.EFIConfiguration.EFIVars).To(Equal(filepath.Join(ovmfDir, efiVarsFile)))
+	},
+		Entry("forced SEV combination without secure boot", false, efi.EFICodeSEV, efi.EFIVars),
+		Entry("secboot firmware with secure boot", true, efi.EFICodeSecureBoot, efi.EFIVarsSecureBoot),
+	)
+
 	Context("FirmwareAutoSelection feature gate integration", func() {
 		var vmi *v1.VirtualMachineInstance
 
 		BeforeEach(func() {
 			vmi = newVMI(testNamespace, testVmName)
+			// The fork forces the SEV firmware combination for non-Windows guests;
+			// mark the guest as Windows to exercise the upstream selection logic.
+			if vmi.Annotations == nil {
+				vmi.Annotations = map[string]string{}
+			}
+			vmi.Annotations["virtualization.deckhouse.io/os-type"] = "Windows"
 			vmi.Spec.Domain.Firmware = &v1.Firmware{
 				Bootloader: &v1.Bootloader{
 					EFI: &v1.EFI{
@@ -3931,6 +4048,73 @@ var _ = Describe("getDetachedDisks", func() {
 			},
 			[]api.Disk{}),
 	)
+
+	Context("with a cloud-init disk", func() {
+		makeDisks := func(withCloudInit bool) []api.Disk {
+			res := []api.Disk{
+				{
+					Target: api.DiskTarget{
+						Device: "sda",
+					},
+					Source: api.DiskSource{
+						Name: "test",
+						File: "file",
+					},
+				},
+			}
+			if withCloudInit {
+				res = append(res, api.Disk{
+					Alias: api.NewUserDefinedAlias("cloudinit"),
+					Target: api.DiskTarget{
+						Device: "sdb",
+					},
+					Source: api.DiskSource{
+						Name: "cloudinit",
+						File: cloudinit.GetIsoFilePath(cloudinit.DataSourceNoCloud, "testvmi", "default"),
+					},
+				})
+			}
+			return res
+		}
+
+		It("contains the cloud-init disk if it is removed from new", func() {
+			oldDisks := makeDisks(true)
+			Expect(getDetachedDisks(oldDisks, makeDisks(false))).To(Equal([]api.Disk{oldDisks[1]}))
+		})
+
+		It("is empty if the cloud-init disk is present in old and new", func() {
+			Expect(getDetachedDisks(makeDisks(true), makeDisks(true))).To(BeEmpty())
+		})
+
+		It("does not return a sysprep disk even if it is removed from new", func() {
+			oldDisks := []api.Disk{
+				{
+					Alias:  api.NewUserDefinedAlias("sysprep"),
+					Target: api.DiskTarget{Device: "sdc"},
+					Source: api.DiskSource{
+						Name: "sysprep",
+						File: config.GetSysprepDiskPath("sysprep"),
+					},
+				},
+			}
+			// sysprep disk is present in old, absent in new, but must NOT be detached live.
+			Expect(getDetachedDisks(oldDisks, []api.Disk{})).To(BeEmpty())
+		})
+
+		It("returns a ConfigDrive cloud-init disk if it is removed from new", func() {
+			oldDisks := []api.Disk{
+				{
+					Alias:  api.NewUserDefinedAlias("cloudinit"),
+					Target: api.DiskTarget{Device: "sdb"},
+					Source: api.DiskSource{
+						Name: "cloudinit",
+						File: cloudinit.GetIsoFilePath(cloudinit.DataSourceConfigDrive, "testvmi", "default"),
+					},
+				},
+			}
+			Expect(getDetachedDisks(oldDisks, []api.Disk{})).To(Equal(oldDisks))
+		})
+	})
 })
 
 var _ = Describe("getUpdatedDisks", func() {

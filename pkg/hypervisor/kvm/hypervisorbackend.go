@@ -40,6 +40,39 @@ const (
 	VirtlogdOverhead            = "25Mi"  // The `ps` RSS for virtlogd
 	VirtqemudOverhead           = "40Mi"  // The `ps` RSS for virtqemud
 	QemuOverhead                = "30Mi"  // The `ps` RSS for qemu, minus the RAM of its (stressed) guest, minus the virtual page table
+	// SPICE, measured on DVP as the RSS of qemu minus its guest RAM mappings, on the
+	// same virtual machine before and after the display was turned on, each figure
+	// taken once the process had settled.
+	//
+	// Static — the display, the sound card, the redirection slots and the vdagent
+	// channel with nobody connected: +28 MiB on Windows 11 at 1280x800 with 4 GiB of
+	// RAM (54 -> 82), +15 MiB on a Linux guest with 1 GiB (46 -> 61). The earlier 25Mi
+	// was measured before vp8 and opus were built in and undershot the larger guest,
+	// so the value follows the worse case with room on top.
+	//
+	// Session — one connected client: +10 MiB on the Windows guest sitting idle, +13
+	// MiB on a Linux guest redrawing the screen continuously. Far below the 44Mi
+	// budgeted here, which is kept on purpose: the figures come from two guests at one
+	// resolution and an underestimate costs the VM, not a swap. One session is all that
+	// needs covering — acquireSpiceSession in pkg/virt-handler/rest/console.go hands the
+	// display to one client at a time and evicts the one before it.
+	//
+	// Both numbers describe one resolution: 1280x800. Nobody has run the same guest at
+	// two resolutions and compared, so the scaling is unknown by measurement. Reading
+	// the server says the static part should not follow the pixel count, while the
+	// session part follows the area that changes: the GLZ dictionary is sized once when
+	// the channel opens and the image cache is a fixed 1024-entry table. Should the API
+	// ever gain a resolution field, that reading is the first thing to verify — and if
+	// it does not hold, these two constants stop being constants and become functions of
+	// the requested resolution.
+	//
+	// The knob is planned as spec.spice.resolution in DVP, taking named presets — HD, FHD,
+	// QHD, UHD. Video memory bounds them long before the pod does: the converter pins VRam
+	// at 16384 KiB with one head, which at 32 bits per pixel covers HD (3.5 MiB) and FHD
+	// (8 MiB), only just fits QHD (14 MiB) and cannot hold UHD (32 MiB). So that field
+	// sizes vram as well as the pod, and both stop being constants together.
+	SpiceStaticOverhead  = "35Mi"
+	SpiceSessionOverhead = "44Mi"
 
 	kvmHypervisorDevice = "kvm"
 	kvmVirtType         = "kvm"
@@ -120,6 +153,22 @@ func (k *KvmHypervisorBackend) GetMemoryOverhead(vmi *v1.VirtualMachineInstance,
 		overhead.Add(resource.MustParse("32Mi"))
 	}
 
+	// SPICE is reserved whether a client is connected or not, and the 32Mi above knows
+	// nothing about it. Guaranteed QoS makes the request equal the limit, so an
+	// underestimate here is not swapping but an OOM kill of the launcher pod together
+	// with the VM.
+	//
+	// The two constants and the measurements behind them are documented next to their
+	// definitions above.
+	//
+	// One session is budgeted, and one is all there can be: SPICEHandler hands the
+	// display to a single client at a time and evicts the previous one, so a second
+	// concurrent session does not exist to be covered.
+	if vmi.Annotations[v1.SpiceAnnotation] == "true" {
+		overhead.Add(resource.MustParse(SpiceStaticOverhead))
+		overhead.Add(resource.MustParse(SpiceSessionOverhead))
+	}
+
 	// When use uefi boot on aarch64 with edk2 package, qemu will create 2 pflash(64Mi each, 128Mi in total)
 	// it should be considered for memory overhead
 	// Additional information can be found here: https://github.com/qemu/qemu/blob/master/hw/arm/virt.c#L120
@@ -158,6 +207,9 @@ func (k *KvmHypervisorBackend) GetMemoryOverhead(vmi *v1.VirtualMachineInstance,
 		overhead.Add(resource.MustParse("100Mi"))
 	}
 
+	// Overhead to handle disks. ~60Mi should be enough for target Pod to survive migration.
+	AddDisksOverheads(vmi, &overhead, nil)
+
 	if util.RequiresMemoryOverheadReservation(vmi) {
 		overhead.Add(*vmi.Spec.Domain.Memory.ReservedOverhead.AddedOverhead)
 	}
@@ -175,6 +227,53 @@ func (k *KvmHypervisorBackend) GetMemoryOverhead(vmi *v1.VirtualMachineInstance,
 	}
 
 	return overhead
+}
+
+// AddDisksOverheads adds memory needed to overcome potential OOMKill during VM migration.
+// The overhead goes to overallOverhead (requests and limits) for the domain with guaranteed CPU cores,
+// and to limitOnlyOverhead otherwise.
+func AddDisksOverheads(vmi *v1.VirtualMachineInstance, overallOverhead *resource.Quantity, limitOnlyOverhead *resource.Quantity) {
+	// No overhead if hotplug disks are disabled and no directly attached disks.
+	noHotplug := vmi.Spec.Domain.Devices.DisableHotplug
+	noDisks := len(vmi.Spec.Domain.Devices.Disks) == 0
+	if noHotplug && noDisks {
+		return
+	}
+
+	overheadValue := resource.MustParse("60Mi")
+
+	if vmi.IsCPUFractioned() {
+		if vmi.IsCPUGuaranteed() {
+			// Add overhead for requests and limits for the domain with guaranteed CPU cores.
+			if overallOverhead != nil {
+				overallOverhead.Add(overheadValue)
+			}
+		} else {
+			// Add overhead only for memory limits if CPU cores are not guaranteed (domain CPU requests are not equal to limits).
+			if limitOnlyOverhead != nil {
+				limitOnlyOverhead.Add(overheadValue)
+			}
+		}
+		return
+	}
+
+	// Previous DVP implementation: virtualization-controller specifies explicit resources in VM spec.
+	// TODO: remove this section after full migration to hotpluggable resources spec generator in DVP.
+	reqCPU := vmi.Spec.Domain.Resources.Requests.Cpu()
+	limitCPU := vmi.Spec.Domain.Resources.Limits.Cpu()
+	if reqCPU != nil && limitCPU != nil {
+		if reqCPU.Cmp(*limitCPU) == 0 {
+			// Add overhead for requests and limits for the domain with guaranteed CPU cores.
+			if overallOverhead != nil {
+				overallOverhead.Add(overheadValue)
+			}
+		} else {
+			// Add overhead only for limits if CPU cores are not guaranteed: domain CPU requests are not equal to limits.
+			if limitOnlyOverhead != nil {
+				limitOnlyOverhead.Add(overheadValue)
+			}
+		}
+	}
 }
 
 func addProbeOverheads(vmi *v1.VirtualMachineInstance, quantity *resource.Quantity) {

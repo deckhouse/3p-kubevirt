@@ -152,6 +152,10 @@ func ApplySidecarHooks(vmi *v1.VirtualMachineInstance, wantedSpec *api.DomainSpe
 	if err = xml.Unmarshal([]byte(domainSpec), domainSpecObj); err != nil {
 		return "", err
 	}
+	// Preserve the namespace attribute that encoding/xml cannot round-trip.
+	if domainSpecObj.XmlNS == "" {
+		domainSpecObj.XmlNS = wantedSpec.XmlNS
+	}
 	domainSpecObj.DeepCopyInto(wantedSpec)
 
 	// Go's encoding/xml cannot unmarshal namespace-prefixed struct tags
@@ -262,8 +266,9 @@ func (l LibvirtWrapper) StartVirtqemud(stopChan chan struct{}) {
 	go func() {
 		for {
 			exitChan := make(chan struct{})
-			args := []string{"-f", "/var/run/libvirt/virtqemud.conf"}
+			args := []string{"-f", "/var/run/libvirt/virtqemud.conf", "--no-admin-srv", "--no-ro-srv"}
 			cmd := exec.Command("/usr/sbin/virtqemud", args...)
+			cmd.Env = append(os.Environ(), fmt.Sprintf("LIBVIRT_UNIX_SOCKET_AUTH_PID=%d", os.Getpid()))
 			if l.user != 0 {
 				cmd.SysProcAttr = &syscall.SysProcAttr{
 					AmbientCaps: []uintptr{unix.CAP_NET_BIND_SERVICE},
@@ -325,7 +330,7 @@ func GetQemuLogPath(domainName string, nonRoot bool) string {
 
 func startVirtlogdLogging(stopChan chan struct{}, domainName string, nonRoot bool) {
 	for {
-		cmd := exec.Command("/usr/sbin/virtlogd", "-f", "/etc/libvirt/virtlogd.conf")
+		cmd := exec.Command("/usr/sbin/virtlogd", "-f", "/etc/libvirt/virtlogd.conf", "--no-admin-srv")
 
 		exitChan := make(chan struct{})
 
@@ -531,7 +536,65 @@ func copyFile(from, to string) error {
 	return err
 }
 
+func copyDir(src, dest string) error {
+	sourceDirInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+
+	if _, err = os.Stat(dest); err != nil {
+		if os.IsNotExist(err) {
+			err = os.MkdirAll(dest, sourceDirInfo.Mode())
+			if err != nil {
+				return err
+			}
+		} else {
+			return err
+		}
+	}
+
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		srcPath := filepath.Join(src, entry.Name())
+		destPath := filepath.Join(dest, entry.Name())
+
+		if entry.IsDir() {
+			err = copyDir(srcPath, destPath)
+			if err != nil {
+				return err
+			}
+		} else {
+			err = copyFile(srcPath, destPath)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+const (
+	etlLibvirtInit = "/etc/libvirt-init"
+	etcLibvirt     = "/etc/libvirt"
+)
+
 func (l LibvirtWrapper) SetupLibvirt(customLogFilters *string) (err error) {
+	if _, err = os.Stat(etlLibvirtInit); err == nil {
+		if err = copyDir(etlLibvirtInit, etcLibvirt); err != nil {
+			return fmt.Errorf("failed to copy %q to %q: %w", etlLibvirtInit, etcLibvirt, err)
+		}
+	}
+
+	hookPath := filepath.Join(etcLibvirt, "hooks", "qemu")
+	if _, err := os.Stat(hookPath); err == nil {
+		os.Chmod(hookPath, 0755)
+	}
+
 	runtimeQemuConfPath := qemuConfPath
 	if !l.root() {
 		runtimeQemuConfPath = qemuNonRootConfPath

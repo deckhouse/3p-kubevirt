@@ -21,6 +21,7 @@ package virtwrap
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"libvirt.org/go/libvirt"
@@ -64,8 +65,9 @@ func getBlockResizeArgs(disk api.Disk, ds disksource.ResolvedDiskSource) (blockR
 	}, true
 }
 
-func (l *LibvirtDomainManager) expandDisksOnline(dom cli.VirDomain, domain *api.Domain, vmi *v1.VirtualMachineInstance) {
+func (l *LibvirtDomainManager) expandDisksOnline(dom cli.VirDomain, domain *api.Domain, vmi *v1.VirtualMachineInstance) error {
 	logger := log.Log.Object(vmi)
+	var expandErrs []error
 	for _, disk := range domain.Spec.Devices.Disks {
 		name := disk.Alias.GetName()
 		if !isPVCBacked(name, vmi) || disk.Capacity == nil {
@@ -91,8 +93,10 @@ func (l *LibvirtDomainManager) expandDisksOnline(dom cli.VirDomain, domain *api.
 		logger.V(1).Infof("resizing disk %s with flags %d with size %d", name, rszArgs.flags, rszArgs.size)
 		if err := dom.BlockResize(ds.SourcePath(), rszArgs.size, rszArgs.flags); err != nil {
 			logger.Reason(err).Errorf("libvirt failed to expand disk image %v", disk)
+			expandErrs = append(expandErrs, fmt.Errorf("expanding disk %s: %w", name, err))
 			continue
 		}
 		l.guestDiskSizes[name] = trackSize
 	}
+	return errors.Join(expandErrs...)
 }

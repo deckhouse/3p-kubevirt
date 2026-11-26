@@ -42,6 +42,10 @@ const (
 	DomainVersion = "v1"
 )
 
+// DiskExpansionFailed prefixes a SyncVMI error caused only by a failed disk
+// expansion of the running VM; everything else in the sync was applied.
+const DiskExpansionFailed = "failed to expand disks of the running VM"
+
 type LifeCycle string
 type StateChangeReason string
 
@@ -355,6 +359,11 @@ type Features struct {
 	PVSpinlock *FeaturePVSpinlock `xml:"pvspinlock,omitempty"`
 	PMU        *FeatureState      `xml:"pmu,omitempty"`
 	VMPort     *FeatureState      `xml:"vmport,omitempty"`
+	IOAPIC     *FeatureIOAPIC     `xml:"ioapic,omitempty"`
+}
+
+type FeatureIOAPIC struct {
+	Driver string `xml:"driver,attr"`
 }
 
 const HypervModePassthrough = "passthrough"
@@ -439,6 +448,7 @@ type KubeVirtMetadata struct {
 	Backup           *BackupMetadata           `xml:"backup,omitempty"`
 	AccessCredential *AccessCredentialMetadata `xml:"accessCredential,omitempty"`
 	MemoryDump       *MemoryDumpMetadata       `xml:"memoryDump,omitempty"`
+	BootFailed       bool                      `xml:"bootFailed,omitempty"`
 }
 
 type AccessCredentialMetadata struct {
@@ -463,6 +473,14 @@ type MigrationMetadata struct {
 	FailureReason  string           `xml:"failureReason,omitempty"`
 	AbortStatus    string           `xml:"abortStatus,omitempty"`
 	Mode           v1.MigrationMode `xml:"mode,omitempty"`
+	// Downtime is how long the migration stopped the guest, in milliseconds, and
+	// DowntimeNet the part of it that was not spent transferring over the network.
+	// Only the destination has these: a successful migration takes the source
+	// domain with it, and the record goes along. They are named after what the
+	// hypervisor calls them, because that is what this struct mirrors; the unit
+	// belongs in the field name of the API this feeds, not here.
+	Downtime    *uint64 `xml:"downtime,omitempty"`
+	DowntimeNet *uint64 `xml:"downtimeNet,omitempty"`
 }
 
 type BackupMetadata struct {
@@ -684,9 +702,11 @@ type TPMBackend struct {
 // RedirectedDevice describes a device to be redirected
 // See: https://libvirt.org/formatdomain.html#redirected-devices
 type RedirectedDevice struct {
-	Type   string                 `xml:"type,attr"`
-	Bus    string                 `xml:"bus,attr"`
-	Source RedirectedDeviceSource `xml:"source"`
+	Type string `xml:"type,attr"`
+	Bus  string `xml:"bus,attr"`
+	// Source is a pointer because spicevmc-backed redirdevs carry no source
+	// element at all, while unix-backed ones need mode and path.
+	Source *RedirectedDeviceSource `xml:"source,omitempty"`
 }
 
 type RedirectedDeviceSource struct {
@@ -760,7 +780,8 @@ type HostDevice struct {
 }
 
 type HostDeviceSource struct {
-	Address *Address `xml:"address,omitempty"`
+	Address       *Address `xml:"address,omitempty"`
+	StartupPolicy string   `xml:"startupPolicy,attr,omitempty"`
 }
 
 type HostDevDriver struct {
@@ -780,6 +801,7 @@ type Controller struct {
 	Type      string            `xml:"type,attr"`
 	Index     string            `xml:"index,attr"`
 	Model     string            `xml:"model,attr,omitempty"`
+	Ports     *uint             `xml:"ports,attr,omitempty"`
 	Driver    *ControllerDriver `xml:"driver,omitempty"`
 	Alias     *Alias            `xml:"alias,omitempty"`
 	Address   *Address          `xml:"address,omitempty"`
@@ -830,6 +852,9 @@ type IOMMUDriver struct {
 	RIL      string `xml:"ril,attr,omitempty"`
 	SSIDSize string `xml:"ssidSize,attr,omitempty"`
 	OAS      string `xml:"oas,attr,omitempty"`
+	// Intel IOMMU options.
+	IntRemap    string `xml:"intremap,attr,omitempty"`
+	CachingMode string `xml:"caching_mode,attr,omitempty"`
 }
 
 // END IOMMU -----------------------------
@@ -1348,6 +1373,34 @@ type Graphics struct {
 	Port          int32           `xml:"port,attr,omitempty"`
 	TLSPort       int             `xml:"tlsPort,attr,omitempty"`
 	Type          string          `xml:"type,attr"`
+
+	// SPICE tuning. The defaults libvirt applies target a slow WAN; inside a
+	// cluster network the compression mostly costs CPU and latency.
+	Image     *GraphicsImage     `xml:"image,omitempty"`
+	JPEG      *GraphicsJPEG      `xml:"jpeg,omitempty"`
+	Zlib      *GraphicsZlib      `xml:"zlib,omitempty"`
+	Playback  *GraphicsPlayback  `xml:"playback,omitempty"`
+	Streaming *GraphicsStreaming `xml:"streaming,omitempty"`
+}
+
+type GraphicsImage struct {
+	Compression string `xml:"compression,attr"`
+}
+
+type GraphicsJPEG struct {
+	Compression string `xml:"compression,attr"`
+}
+
+type GraphicsZlib struct {
+	Compression string `xml:"compression,attr"`
+}
+
+type GraphicsPlayback struct {
+	Compression string `xml:"compression,attr"`
+}
+
+type GraphicsStreaming struct {
+	Mode string `xml:"mode,attr"`
 }
 
 type GraphicsListen struct {
@@ -1371,6 +1424,7 @@ type Address struct {
 	CSSID      string `xml:"cssid,attr,omitempty"`
 	SSID       string `xml:"ssid,attr,omitempty"`
 	DevNo      string `xml:"devno,attr,omitempty"`
+	Port       string `xml:"port,attr,omitempty"`
 }
 
 //END Video -------------------
@@ -1533,6 +1587,10 @@ func (dl *DomainList) GetListMeta() meta.List {
 // VMINamespaceKeyFunc constructs the domain name with a namespace prefix i.g.
 // namespace_name.
 func VMINamespaceKeyFunc(vmi *v1.VirtualMachineInstance) string {
+	if vmi == nil {
+		return ""
+	}
+
 	domName := fmt.Sprintf("%s_%s", vmi.Namespace, vmi.Name)
 	return domName
 }

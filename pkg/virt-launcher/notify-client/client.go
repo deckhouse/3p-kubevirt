@@ -3,6 +3,7 @@ package eventsclient
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -411,6 +412,14 @@ func (e *eventCaller) eventCallback(c cli.Connection, domain *api.Domain, libvir
 		domain.Status.FSFreezeStatus = *fsFreezeStatus
 	}
 
+	if libvirtEvent.Event != nil && libvirtEvent.Event.Event == libvirt.DOMAIN_EVENT_SUSPENDED && libvirtEvent.Event.Detail == int(libvirt.DOMAIN_EVENT_SUSPENDED_MIGRATED) {
+		if domain.Annotations == nil {
+			domain.Annotations = make(map[string]string)
+		}
+
+		domain.Annotations[v1.VirtualMachineSuspendedMigratedAnnotation] = ""
+	}
+
 	event := watch.Event{Type: eventType, Object: domain}
 
 	if err := client.SendDomainEvent(event); err != nil {
@@ -482,9 +491,11 @@ func (n *Notifier) StartDomainNotifier(
 				interfaceStatuses = agentUpdate.DomainInfo.Interfaces
 				guestOsInfo = agentUpdate.DomainInfo.OSInfo
 				fsFreezeStatus = agentUpdate.DomainInfo.FSFreezeStatus
-
-				eventCaller.eventCallback(domainConn, domainCache, libvirtEvent{}, n, deleteNotificationSent,
-					interfaceStatuses, guestOsInfo, vmi, fsFreezeStatus, metadataCache, nonRoot)
+				if domainCache != nil {
+					cache := *domainCache
+					eventCaller.eventCallback(domainConn, &cache, libvirtEvent{}, n, deleteNotificationSent,
+						interfaceStatuses, guestOsInfo, vmi, fsFreezeStatus, metadataCache, nonRoot)
+				}
 			case <-reconnectChan:
 				log.Log.Infof("Libvirt reconnected, domain %s. Event callbacks re-registered, triggering immediate reconciliation.", domainName)
 				if domainCache != nil {
@@ -590,9 +601,60 @@ func (n *Notifier) StartDomainNotifier(
 		}
 	}
 
+	domainQemuMonitorEventShutdownCallback := func(_ *libvirt.Connect, _ *libvirt.Domain, event *libvirt.DomainQemuMonitorEvent) {
+
+		type Result struct {
+			Event   string `json:"event"`
+			Details string `json:"details"`
+		}
+
+		metadataCache.BootFailed.Set(false)
+
+		log.Log.Infof("Domain Qemu Monitor Shutdown event received")
+
+		f, err := os.OpenFile("/dev/termination-log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			log.Log.Reason(err).Error("Failed to open /dev/termination-log")
+			return
+		}
+		defer f.Close()
+
+		r := Result{
+			Event:   event.Event,
+			Details: event.Details,
+		}
+
+		b, err := json.Marshal(r)
+		if err != nil {
+			log.Log.Reason(err).Errorf("Failed to marshal result to JSON. event: %s, details: %s", event.Event, event.Details)
+			return
+		}
+		b = append(b, '\n')
+
+		if _, err = f.Write(b); err != nil {
+			log.Log.Reason(err).Error("Failed to write to termination-log")
+		}
+	}
+
+	domainQemuMonitorEventNoBootableDeviceCallback := func(_ *libvirt.Connect, d *libvirt.Domain, event *libvirt.DomainQemuMonitorEvent) {
+		name, err := d.GetName()
+		if err != nil {
+			log.Log.Reason(err).Info(cantDetermineLibvirtDomainName)
+		}
+
+		log.Log.Infof("Domain Qemu Monitor %s event received for domain %s", event.Event, name)
+		metadataCache.BootFailed.Store(true)
+	}
+
 	err := domainConn.DomainEventLifecycleRegister(domainEventLifecycleCallback)
 	if err != nil {
 		log.Log.Reason(err).Errorf("failed to register event callback with libvirt")
+		return err
+	}
+
+	err = domainConn.DomainQemuMonitorEventRegister("NO_BOOTABLE_DEVICE", domainQemuMonitorEventNoBootableDeviceCallback)
+	if err != nil {
+		log.Log.Reason(err).Errorf("failed to register no bootable device event callback with libvirt")
 		return err
 	}
 
@@ -633,6 +695,15 @@ func (n *Notifier) StartDomainNotifier(
 	if err != nil {
 		log.Log.Reason(err).Errorf("failed to register event callback with libvirt")
 		return err
+	}
+	for _, event := range []string{
+		"SHUTDOWN",
+	} {
+		err = domainConn.DomainQemuMonitorEventRegister(event, domainQemuMonitorEventShutdownCallback)
+		if err != nil {
+			log.Log.Reason(err).Errorf("failed to register event callback with libvirt")
+			return err
+		}
 	}
 
 	log.Log.Infof("Registered libvirt event notify callback")

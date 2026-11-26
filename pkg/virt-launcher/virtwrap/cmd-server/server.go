@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	k8sv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -492,6 +493,9 @@ func (l *Launcher) GetDomain(_ context.Context, _ *cmdv1.EmptyRequest) (*cmdv1.D
 		if interfaces := l.domainManager.InterfacesStatus(); interfaces != nil {
 			domainObj.Status.Interfaces = interfaces
 		}
+		if fsFreezeStatus := l.domainManager.GetFSFreezeStatus(); fsFreezeStatus != nil {
+			domainObj.Status.FSFreezeStatus = *fsFreezeStatus
+		}
 		if domain, err := json.Marshal(domainObj); err != nil {
 			log.Log.Reason(err).Errorf("Failed to marshal domain")
 			response.Response.Success = false
@@ -541,6 +545,56 @@ func (l *Launcher) GetDomainStats(_ context.Context, _ *cmdv1.EmptyRequest) (*cm
 		response.Response.Message = getErrorMessage(err)
 	} else {
 		response.DomainStats = string(domainStats)
+	}
+
+	return response, nil
+}
+
+func (l *Launcher) GetBlockJobsStatus(_ context.Context, _ *cmdv1.EmptyRequest) (*cmdv1.BlockJobsStatusResponse, error) {
+	response := &cmdv1.BlockJobsStatusResponse{
+		Response: &cmdv1.Response{
+			Success: true,
+		},
+	}
+
+	status, err := l.domainManager.GetDomainBlockJobsStatus()
+	if err != nil {
+		response.Response.Success = false
+		response.Response.Message = getErrorMessage(err)
+		return response, nil
+	}
+
+	if blockJobsStatus, err := json.Marshal(status); err != nil {
+		log.Log.Reason(err).Errorf("Failed to marshal block jobs status")
+		response.Response.Success = false
+		response.Response.Message = getErrorMessage(err)
+	} else {
+		response.BlockJobsStatus = string(blockJobsStatus)
+	}
+
+	return response, nil
+}
+
+func (l *Launcher) GetJobsStatus(_ context.Context, _ *cmdv1.EmptyRequest) (*cmdv1.JobsStatusResponse, error) {
+	response := &cmdv1.JobsStatusResponse{
+		Response: &cmdv1.Response{
+			Success: true,
+		},
+	}
+
+	status, err := l.domainManager.GetDomainJobsStatus()
+	if err != nil {
+		response.Response.Success = false
+		response.Response.Message = getErrorMessage(err)
+		return response, nil
+	}
+
+	if jobsStatus, err := json.Marshal(status); err != nil {
+		log.Log.Reason(err).Errorf("Failed to marshal jobs status")
+		response.Response.Success = false
+		response.Response.Message = getErrorMessage(err)
+	} else {
+		response.JobsStatus = string(jobsStatus)
 	}
 
 	return response, nil
@@ -684,8 +738,28 @@ func (l *Launcher) GuestPing(ctx context.Context, request *cmdv1.GuestPingReques
 func RunServer(socketPath string,
 	domainManager virtwrap.DomainManager,
 	stopChan chan struct{},
-	options *ServerOptions) (chan struct{}, error) {
-	grpcServer := grpc.NewServer([]grpc.ServerOption{}...)
+	options *ServerOptions,
+	activity chan<- struct{}) (chan struct{}, error) {
+
+	var serverOpts []grpc.ServerOption
+	if activity != nil {
+		// Only an explicit keepalive (PingKeepalive, tagged via gRPC metadata)
+		// signals activity; it is used to extend the target domain-wait deadline
+		// (see waitForDomainUUID). Ordinary requests must NOT signal, so a
+		// genuinely stuck target still times out even if other RPCs keep arriving.
+		serverOpts = append(serverOpts, grpc.UnaryInterceptor(
+			func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+				if md, ok := metadata.FromIncomingContext(ctx); ok && len(md.Get(cmdclient.DomainWaitKeepaliveKey)) > 0 {
+					select {
+					case activity <- struct{}{}:
+					default:
+					}
+				}
+				return handler(ctx, req)
+			}))
+	}
+
+	grpcServer := grpc.NewServer(serverOpts...)
 	if options == nil {
 		options = NewServerOptions(false)
 	}
@@ -860,6 +934,48 @@ func (l *Launcher) GetScreenshot(_ context.Context, request *cmdv1.VMIRequest) (
 	screenshotResponse.Mime = domainScreenshot.Mime
 	screenshotResponse.Data = domainScreenshot.Data
 	return screenshotResponse, nil
+}
+
+func (l *Launcher) GetAppliedVMIChecksum(_ context.Context, _ *cmdv1.EmptyRequest) (*cmdv1.VMIChecksumResponse, error) {
+	checksum := l.domainManager.GetAppliedVMIChecksum()
+	log.Log.V(5).Infof("GetAppliedVMIChecksum: %q", checksum)
+	response := &cmdv1.VMIChecksumResponse{
+		Checksum: checksum,
+		Response: &cmdv1.Response{
+			Success: true,
+		},
+	}
+	return response, nil
+}
+
+func (l *Launcher) MigrationProxy(_ context.Context, req *cmdv1.MigrationProxyRequest) (*cmdv1.Response, error) {
+	response := &cmdv1.Response{
+		Success: true,
+	}
+	if req == nil {
+		response.Success = false
+		response.Message = getErrorMessage(fmt.Errorf("nil request"))
+		return response, nil
+	}
+
+	switch req.Action {
+	case cmdv1.MigrationProxyAction_START:
+		response.Message = "Migration proxy was started"
+	case cmdv1.MigrationProxyAction_STOP:
+		response.Message = "Migration proxy was stopped"
+	default:
+		response.Success = false
+		response.Message = getErrorMessage(fmt.Errorf("unsupported action %d", req.Action))
+		return response, nil
+	}
+
+	if err := l.domainManager.MigrationProxy(req.GetAction()); err != nil {
+		response.Success = false
+		response.Message = getErrorMessage(err)
+		return response, nil
+	}
+
+	return response, nil
 }
 
 func ReceivedEarlyExitSignal() bool {

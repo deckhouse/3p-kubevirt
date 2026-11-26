@@ -52,6 +52,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 		downwardmetricsOverhead *resource.Quantity
 		sevOverhead             *resource.Quantity
 		tpmOverhead             *resource.Quantity
+		disksOverhead           *resource.Quantity
 	)
 
 	BeforeEach(func() {
@@ -78,6 +79,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 		downwardmetricsOverhead = pointer.P(resource.MustParse("1Mi"))
 		sevOverhead = pointer.P(resource.MustParse("256Mi"))
 		tpmOverhead = pointer.P(resource.MustParse("53Mi"))
+		disksOverhead = pointer.P(resource.MustParse("60Mi"))
 	})
 
 	When("the vmi is not requesting any specific device or cpu or whatever", func() {
@@ -88,6 +90,30 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*videoRAMOverhead)
 			// 8Mi*1core(default)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
+			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
+			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
+		})
+	})
+
+	When("the vmi has SPICE enabled", func() {
+		It("should add the static and the session overhead on top of the base", func() {
+			// Without this the launcher pod is sized as if SPICE were absent, while the
+			// memory is reserved anyway; at Guaranteed QoS that is an OOM kill of the pod
+			// together with the VM, not swapping.
+			expected := resource.NewScaledQuantity(0, resource.Kilo)
+			expected.Add(*baseOverhead)
+			expected.Add(*staticOverhead)
+			expected.Add(*videoRAMOverhead)
+			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
+			// Values spelled out, not taken from the constants: they come from
+			// measurements on a graphical guest, and changing them silently is exactly
+			// what this test is here to catch.
+			expected.Add(resource.MustParse("35Mi"))
+			expected.Add(resource.MustParse("44Mi"))
+
+			vmi.Annotations = map[string]string{v1.SpiceAnnotation: "true"}
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
 			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
 		})
@@ -110,6 +136,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			// (2cores* 2threads *2sockets)
 			value := coresOverhead.Value() * 8
 			expected.Add(*resource.NewQuantity(value, coresOverhead.Format))
+			expected.Add(*disksOverhead)
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
 			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
 		})
@@ -147,6 +174,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*baseOverhead)
 			expected.Add(*staticOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
 			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
 		})
@@ -159,6 +187,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*staticOverhead)
 			expected.Add(*videoRAMOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			expected.Add(*cpuArchOverhead)
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "arm64", nil)
 			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
@@ -173,6 +202,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*staticOverhead)
 			expected.Add(*videoRAMOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			expected.Add(*vfioOverhead)
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
 			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
@@ -193,6 +223,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*staticOverhead)
 			expected.Add(*videoRAMOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			expected.Add(*downwardmetricsOverhead)
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
 			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
@@ -208,6 +239,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*staticOverhead)
 			expected.Add(*videoRAMOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			expected.Add(probeOverhead)
 
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
@@ -232,6 +264,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*staticOverhead)
 			expected.Add(*videoRAMOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			expected.Add(*sevOverhead)
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
 			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
@@ -251,6 +284,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*staticOverhead)
 			expected.Add(*videoRAMOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			expected.Add(*tpmOverhead)
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
 			Expect(overhead.Value()).To(BeEquivalentTo(expected.Value()))
@@ -264,6 +298,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			base.Add(*staticOverhead)
 			base.Add(*videoRAMOverhead)
 			base.Add(*coresOverhead)
+			base.Add(*disksOverhead)
 			var expected resource.Quantity
 			if expectParseError {
 				expected = *base
@@ -297,6 +332,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*staticOverhead)
 			expected.Add(*videoRAMOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			expected.Add(resource.MustParse("100Mi"))
 
 			overhead := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, "amd64", nil)
@@ -319,6 +355,7 @@ var _ = Describe("GetMemoryOverhead calculation", func() {
 			expected.Add(*staticOverhead)
 			expected.Add(*videoRAMOverhead)
 			expected.Add(*coresOverhead)
+			expected.Add(*disksOverhead)
 			expected.Add(*overhead)
 			result := kvm.NewKvmHypervisorBackend().GetMemoryOverhead(vmi, cpuArch, nil)
 			Expect(result.Value()).To(BeEquivalentTo(expected.Value()))

@@ -152,7 +152,7 @@ var _ = Describe("expandDisksOnline", func() {
 		}
 		vmi := pvcBackedVMI("disk0")
 
-		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+		Expect(manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)).To(Succeed())
 
 		Expect(manager.guestDiskSizes["disk0"]).To(Equal(capacity))
 	})
@@ -174,7 +174,7 @@ var _ = Describe("expandDisksOnline", func() {
 		}
 		vmi := pvcBackedVMI("disk0")
 
-		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+		Expect(manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)).To(Succeed())
 	})
 
 	// Verifies that for block devices we pass size=0 with DOMAIN_BLOCK_RESIZE_CAPACITY
@@ -202,7 +202,7 @@ var _ = Describe("expandDisksOnline", func() {
 		mockLibvirt.DomainEXPECT().BlockResize("/dev/vda", uint64(0),
 			libvirt.DOMAIN_BLOCK_RESIZE_BYTES|libvirt.DOMAIN_BLOCK_RESIZE_CAPACITY).Times(1).Return(nil)
 
-		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+		Expect(manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)).To(Succeed())
 
 		Expect(manager.guestDiskSizes["disk0"]).To(Equal(newCapacity))
 	})
@@ -225,7 +225,7 @@ var _ = Describe("expandDisksOnline", func() {
 		}
 		vmi := pvcBackedVMI("disk0")
 
-		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+		Expect(manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)).To(Succeed())
 
 		Expect(manager.guestDiskSizes["disk0"]).To(Equal(oldCapacity))
 	})
@@ -251,7 +251,7 @@ var _ = Describe("expandDisksOnline", func() {
 		mockLibvirt.DomainEXPECT().BlockResize(gomock.Any(), gomock.Any(), gomock.Any()).
 			Times(1).Return(fmt.Errorf("resize failed"))
 
-		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+		Expect(manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)).To(MatchError(ContainSubstring("resize failed")))
 
 		Expect(manager.guestDiskSizes["disk0"]).To(Equal(oldCapacity))
 	})
@@ -272,7 +272,7 @@ var _ = Describe("expandDisksOnline", func() {
 		}
 		vmi := pvcBackedVMI("disk0")
 
-		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+		Expect(manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)).To(Succeed())
 
 		Expect(manager.guestDiskSizes["disk0"]).To(Equal(capacity))
 	})
@@ -292,7 +292,7 @@ var _ = Describe("expandDisksOnline", func() {
 		}
 		vmi := api2.NewMinimalVMI("test-vmi")
 
-		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+		Expect(manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)).To(Succeed())
 
 		Expect(manager.guestDiskSizes).To(BeEmpty())
 	})
@@ -310,7 +310,7 @@ var _ = Describe("expandDisksOnline", func() {
 		}
 		vmi := pvcBackedVMI("disk0")
 
-		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+		Expect(manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)).To(Succeed())
 
 		Expect(manager.guestDiskSizes).To(BeEmpty())
 	})

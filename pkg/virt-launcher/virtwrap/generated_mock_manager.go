@@ -145,6 +145,35 @@ func (mr *MockDomainManagerMockRecorder) GetAgentData(dataKey any) *gomock.Call 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAgentData", reflect.TypeOf((*MockDomainManager)(nil).GetAgentData), dataKey)
 }
 
+// GetAppliedVMIChecksum mocks base method.
+func (m *MockDomainManager) GetAppliedVMIChecksum() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAppliedVMIChecksum")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// GetAppliedVMIChecksum indicates an expected call of GetAppliedVMIChecksum.
+func (mr *MockDomainManagerMockRecorder) GetAppliedVMIChecksum() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAppliedVMIChecksum", reflect.TypeOf((*MockDomainManager)(nil).GetAppliedVMIChecksum))
+}
+
+// GetDomainBlockJobsStatus mocks base method.
+func (m *MockDomainManager) GetDomainBlockJobsStatus() (api.QueryBlockJobsResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetDomainBlockJobsStatus")
+	ret0, _ := ret[0].(api.QueryBlockJobsResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetDomainBlockJobsStatus indicates an expected call of GetDomainBlockJobsStatus.
+func (mr *MockDomainManagerMockRecorder) GetDomainBlockJobsStatus() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDomainBlockJobsStatus", reflect.TypeOf((*MockDomainManager)(nil).GetDomainBlockJobsStatus))
+}
+
 // GetDomainDirtyRateStats mocks base method.
 func (m *MockDomainManager) GetDomainDirtyRateStats(calculationDuration time.Duration) (*stats.DomainStatsDirtyRate, error) {
 	m.ctrl.T.Helper()
@@ -160,6 +189,21 @@ func (mr *MockDomainManagerMockRecorder) GetDomainDirtyRateStats(calculationDura
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDomainDirtyRateStats", reflect.TypeOf((*MockDomainManager)(nil).GetDomainDirtyRateStats), calculationDuration)
 }
 
+// GetDomainJobsStatus mocks base method.
+func (m *MockDomainManager) GetDomainJobsStatus() (api.QueryJobsResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetDomainJobsStatus")
+	ret0, _ := ret[0].(api.QueryJobsResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetDomainJobsStatus indicates an expected call of GetDomainJobsStatus.
+func (mr *MockDomainManagerMockRecorder) GetDomainJobsStatus() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDomainJobsStatus", reflect.TypeOf((*MockDomainManager)(nil).GetDomainJobsStatus))
+}
+
 // GetDomainStats mocks base method.
 func (m *MockDomainManager) GetDomainStats() (*stats.DomainStats, error) {
 	m.ctrl.T.Helper()
@@ -173,6 +217,20 @@ func (m *MockDomainManager) GetDomainStats() (*stats.DomainStats, error) {
 func (mr *MockDomainManagerMockRecorder) GetDomainStats() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDomainStats", reflect.TypeOf((*MockDomainManager)(nil).GetDomainStats))
+}
+
+// GetFSFreezeStatus mocks base method.
+func (m *MockDomainManager) GetFSFreezeStatus() *api.FSFreeze {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetFSFreezeStatus")
+	ret0, _ := ret[0].(*api.FSFreeze)
+	return ret0
+}
+
+// GetFSFreezeStatus indicates an expected call of GetFSFreezeStatus.
+func (mr *MockDomainManagerMockRecorder) GetFSFreezeStatus() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFSFreezeStatus", reflect.TypeOf((*MockDomainManager)(nil).GetFSFreezeStatus))
 }
 
 // GetFilesystems mocks base method.
@@ -428,6 +486,20 @@ func (m *MockDomainManager) MigrateVMI(arg0 *v1.VirtualMachineInstance, arg1 *cm
 func (mr *MockDomainManagerMockRecorder) MigrateVMI(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateVMI", reflect.TypeOf((*MockDomainManager)(nil).MigrateVMI), arg0, arg1)
+}
+
+// MigrationProxy mocks base method.
+func (m *MockDomainManager) MigrationProxy(action v10.MigrationProxyAction) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MigrationProxy", action)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// MigrationProxy indicates an expected call of MigrationProxy.
+func (mr *MockDomainManagerMockRecorder) MigrationProxy(action any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrationProxy", reflect.TypeOf((*MockDomainManager)(nil).MigrationProxy), action)
 }
 
 // PauseVMI mocks base method.

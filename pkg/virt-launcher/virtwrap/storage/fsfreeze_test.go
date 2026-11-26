@@ -142,4 +142,22 @@ var _ = Describe("FSFreeze", func() {
 		// wait for the unfreeze timeout
 		time.Sleep(unfreezeTimeout + 2*time.Second)
 	})
+	It("should keep the unfreeze timeout scheduled when an unfreeze fails", func() {
+		vmi := newVMI(testNamespace, testVmName)
+
+		mockConn.EXPECT().QemuAgentCommand(`{"execute":"`+string(agentpoller.GetFSFreezeStatus)+`"}`, testDomainName).Return(expectedThawedOutput, nil)
+		mockConn.EXPECT().QemuAgentCommand(`{"execute":"`+string(agentpoller.GetFSFreezeStatus)+`"}`, testDomainName).Return(expectedFrozenOutput, nil).Times(2)
+		mockConn.EXPECT().LookupDomainByName(testDomainName).Return(mockDomain, nil).Times(3)
+		mockDomain.EXPECT().Free().Times(3)
+		mockDomain.EXPECT().FSFreeze(nil, uint32(0)).Times(1)
+		mockDomain.EXPECT().FSThaw(nil, uint32(0)).Return(fmt.Errorf("guest agent is not responding"))
+		mockDomain.EXPECT().FSThaw(nil, uint32(0)).Return(nil)
+
+		var unfreezeTimeout time.Duration = 3 * time.Second
+		Expect(manager.FreezeVMI(vmi, int32(unfreezeTimeout.Seconds()))).To(Succeed())
+		time.Sleep(time.Second)
+		Expect(manager.UnfreezeVMI(vmi)).NotTo(Succeed())
+		// wait for the unfreeze timeout
+		time.Sleep(unfreezeTimeout + 2*time.Second)
+	})
 })

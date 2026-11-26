@@ -22,6 +22,7 @@ package migrationproxy
 import (
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -67,6 +68,41 @@ var _ = Describe("MigrationProxy", func() {
 	})
 
 	Describe("migration proxy", func() {
+		It("forwards unix connections through the virt-launcher proxy", func() {
+			Expect(os.MkdirAll(filepath.Join(tmpDir, "var/run/kubevirt"), 0755)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(tmpDir, "var/run/libvirt"), 0755)).To(Succeed())
+
+			backend, err := net.Listen("unix", filepath.Join(tmpDir, "var/run/libvirt/virtqemud-sock"))
+			Expect(err).NotTo(HaveOccurred())
+			defer backend.Close()
+			go func() {
+				conn, err := backend.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				io.Copy(conn, conn)
+			}()
+
+			mountRoot, err := safepath.JoinAndResolveWithRelativeRoot(tmpDir)
+			Expect(err).NotTo(HaveOccurred())
+			proxy := NewVirtLauncherProxy(mountRoot)
+			defer proxy.Stop()
+			Expect(proxy.Start()).To(Succeed())
+
+			conn, err := net.Dial("unix", filepath.Join(tmpDir, proxy.unixSocketPath))
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+			Expect(conn.SetDeadline(time.Now().Add(5 * time.Second))).To(Succeed())
+			message := []byte("migration proxy round trip")
+			_, err = conn.Write(message)
+			Expect(err).NotTo(HaveOccurred())
+			reply := make([]byte, len(message))
+			_, err = io.ReadFull(conn, reply)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reply).To(Equal(message))
+		})
+
 		Context("verify proxy connections work", func() {
 			It("by verifying source proxy works", func() {
 				const sourceRelativePath = "/source-sock"

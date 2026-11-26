@@ -26,13 +26,18 @@ package converter
 */
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+
+	hwutil "kubevirt.io/kubevirt/pkg/util/hardware"
 
 	"golang.org/x/sys/unix"
 
@@ -95,10 +100,15 @@ func Convert_v1_Disk_To_api_Disk(c *convertertypes.ConverterContext, diskDevice 
 	if diskDevice.Disk != nil {
 		var unit int
 		disk.Device = "disk"
+		disk.Serial = diskDevice.Serial
 		disk.Target.Bus = diskDevice.Disk.Bus
 		disk.Target.Device, unit = makeDeviceName(diskDevice.Name, diskDevice.Disk.Bus, prefixMap)
 		if diskDevice.Disk.Bus == "scsi" {
 			assignDiskToSCSIController(disk, unit)
+			// Force truncation of serial number to MaxSCSISerialLen characters, as QEMU no longer does this automatically.
+			// This is required to maintain backward compatibility. Specifying devices with serial numbers longer than MaxSCSISerialLen
+			// characters is not allowed now.
+			disk.Serial = hwutil.TruncateSCSIDiskSerial(diskDevice.Serial)
 		}
 		if diskDevice.Disk.PciAddress != "" {
 			if diskDevice.Disk.Bus != v1.DiskBusVirtio {
@@ -114,7 +124,6 @@ func Convert_v1_Disk_To_api_Disk(c *convertertypes.ConverterContext, diskDevice 
 			disk.Model = virtio.InterpretTransitionalModelType(&c.UseVirtioTransitional, c.Architecture.GetArchitecture())
 		}
 		disk.ReadOnly = toApiReadOnly(diskDevice.Disk.ReadOnly)
-		disk.Serial = diskDevice.Serial
 		if diskDevice.Shareable != nil {
 			if *diskDevice.Shareable {
 				if diskDevice.Cache == "" {
@@ -139,10 +148,14 @@ func Convert_v1_Disk_To_api_Disk(c *convertertypes.ConverterContext, diskDevice 
 			setReservation(disk)
 		}
 	} else if diskDevice.CDRom != nil {
+		var unit int
 		disk.Device = "cdrom"
 		disk.Target.Tray = string(diskDevice.CDRom.Tray)
 		disk.Target.Bus = diskDevice.CDRom.Bus
-		disk.Target.Device, _ = makeDeviceName(diskDevice.Name, diskDevice.CDRom.Bus, prefixMap)
+		disk.Target.Device, unit = makeDeviceName(diskDevice.Name, diskDevice.CDRom.Bus, prefixMap)
+		if diskDevice.CDRom.Bus == "scsi" {
+			assignDiskToSCSIController(disk, unit)
+		}
 		if diskDevice.CDRom.ReadOnly != nil {
 			disk.ReadOnly = toApiReadOnly(*diskDevice.CDRom.ReadOnly)
 		} else {
@@ -232,12 +245,12 @@ func (c *directIOChecker) CheckFile(path string) (bool, error) {
 // based on https://gitlab.com/qemu-project/qemu/-/blob/master/util/osdep.c#L344
 func (c *directIOChecker) check(path string, flags int) (bool, error) {
 	// #nosec No risk for path injection as we only open the file, not read from it. The function leaks only whether the directory to `path` exists.
-	f, err := os.OpenFile(path, flags|syscall.O_DIRECT, 0600)
+	f, err := os.OpenFile(path, flags|SYSCALL_O_DIRECT, 0600)
 	if err != nil {
 		// EINVAL is returned if the filesystem does not support the O_DIRECT flag
 		if err, ok := err.(*os.PathError); ok && err.Err == syscall.EINVAL {
 			// #nosec No risk for path injection as we only open the file, not read from it. The function leaks only whether the directory to `path` exists.
-			f, err := os.OpenFile(path, flags & ^syscall.O_DIRECT, 0600)
+			f, err := os.OpenFile(path, flags & ^SYSCALL_O_DIRECT, 0600)
 			if err == nil {
 				defer util.CloseIOAndCheckErr(f, nil)
 				return false, nil
@@ -312,13 +325,9 @@ func getOptimalBlockIOForDevice(path string) (*api.BlockIO, error) {
 	}
 	defer util.CloseIOAndCheckErr(f, &err)
 
-	logicalSize, err := unix.IoctlGetUint32(int(f.Fd()), unix.BLKSSZGET)
+	logicalSize, physicalSize, err := getBlockIOSizes(path, f)
 	if err != nil {
-		return nil, fmt.Errorf("unable to get logical block size from device %s: %w", path, err)
-	}
-	physicalSize, err := unix.IoctlGetUint32(int(f.Fd()), unix.BLKPBSZGET)
-	if err != nil {
-		return nil, fmt.Errorf("unable to get physical block size from device %s: %w", path, err)
+		return nil, err
 	}
 
 	log.Log.Infof("Detected logical size of %d and physical size of %d for device %s", logicalSize, physicalSize, path)
@@ -630,6 +639,9 @@ func Convert_v1_Hotplug_Volume_To_api_Disk(source *v1.Volume, disk *api.Disk, c 
 	if source.DataVolume != nil {
 		return Convert_v1_Hotplug_DataVolume_To_api_Disk(source.Name, disk, c)
 	}
+	if source.ContainerDisk != nil {
+		return Convert_v1_Hotplug_ContainerDisk_To_api_Disk(source.Name, disk, c)
+	}
 	return fmt.Errorf("hotplug disk %s references an unsupported source", disk.Alias.GetName())
 }
 
@@ -696,13 +708,14 @@ func convertVolumeWithCBT(volumeName, cbtPath string, isBlock bool, disk *api.Di
 }
 
 func convertVolumeWithoutCBT(volumeName string, isBlock bool, disk *api.Disk, volumesDiscardIgnore []string) error {
-	setDiskDriver(disk, "raw", !slices.Contains(volumesDiscardIgnore, volumeName))
-
 	if isBlock {
+		setDiskDriver(disk, "raw", !slices.Contains(volumesDiscardIgnore, volumeName))
 		disk.Type = "block"
 		disk.Source.Name = volumeName
 		disk.Source.Dev = volumepath.BlockDevice(volumeName)
 	} else {
+		// Images on filesystem volumes are always qcow2.
+		setDiskDriver(disk, "qcow2", !slices.Contains(volumesDiscardIgnore, volumeName))
 		disk.Type = "file"
 		disk.Source.File = volumepath.Filesystem(volumeName)
 	}
@@ -736,12 +749,13 @@ func convertHotplugVolumeWithCBT(volumeName, cbtPath string, isBlock bool, disk 
 }
 
 func convertHotplugVolumeWithoutCBT(volumeName string, isBlock bool, disk *api.Disk, volumesDiscardIgnore []string) error {
-	setDiskDriver(disk, "raw", !slices.Contains(volumesDiscardIgnore, volumeName))
-
 	if isBlock {
+		setDiskDriver(disk, "raw", !slices.Contains(volumesDiscardIgnore, volumeName))
 		disk.Type = "block"
 		disk.Source.Dev = volumepath.HotplugBlockDevice(volumeName)
 	} else {
+		// Images on filesystem volumes are always qcow2.
+		setDiskDriver(disk, "qcow2", !slices.Contains(volumesDiscardIgnore, volumeName))
 		disk.Type = "file"
 		disk.Source.File = volumepath.HotplugFilesystem(volumeName)
 	}
@@ -783,7 +797,7 @@ func Convert_v1_Hotplug_DataVolume_To_api_Disk(name string, disk *api.Disk, c *c
 // Convert_v1_FilesystemVolumeSource_To_api_Disk takes a FS source and builds the domain Disk representation
 func Convert_v1_FilesystemVolumeSource_To_api_Disk(volumeName string, disk *api.Disk, volumesDiscardIgnore []string) error {
 	disk.Type = "file"
-	setDiskDriver(disk, "raw", false)
+	setDiskDriver(disk, "qcow2", false)
 	disk.Source.File = volumepath.Filesystem(volumeName)
 	if !slices.Contains(volumesDiscardIgnore, volumeName) {
 		disk.Driver.Discard = "unmap"
@@ -794,7 +808,7 @@ func Convert_v1_FilesystemVolumeSource_To_api_Disk(volumeName string, disk *api.
 // Convert_v1_Hotplug_FilesystemVolumeSource_To_api_Disk takes a FS source and builds the KVM Disk representation
 func Convert_v1_Hotplug_FilesystemVolumeSource_To_api_Disk(volumeName string, disk *api.Disk, volumesDiscardIgnore []string) error {
 	disk.Type = "file"
-	setDiskDriver(disk, "raw", !slices.Contains(volumesDiscardIgnore, volumeName))
+	setDiskDriver(disk, "qcow2", !slices.Contains(volumesDiscardIgnore, volumeName))
 	disk.Source.File = volumepath.HotplugFilesystem(volumeName)
 	return nil
 }
@@ -815,6 +829,29 @@ func Convert_v1_Hotplug_BlockVolumeSource_To_api_Disk(volumeName string, disk *a
 	return nil
 }
 
+var ErrHotplugContainerDiskInfoNotProvided = errors.New("hotplug container disk info not provided")
+
+func Convert_v1_Hotplug_ContainerDisk_To_api_Disk(volumeName string, disk *api.Disk, c *convertertypes.ConverterContext) error {
+	if disk.Type == "lun" {
+		return fmt.Errorf(deviceTypeNotCompatibleFmt, disk.Alias.GetName())
+	}
+	info := c.DisksInfo[volumeName]
+	if info == nil {
+		return fmt.Errorf("no disk info provided for volume %s: %w", volumeName, ErrHotplugContainerDiskInfoNotProvided)
+	}
+
+	disk.Type = "file"
+	setDiskDriver(disk, info.Format, !slices.Contains(c.VolumesDiscardIgnore, volumeName))
+	disk.ReadOnly = toApiReadOnly(true)
+	disk.Source.File = volumepath.HotplugContainerDisk(volumeName)
+	disk.BackingStore = &api.BackingStore{
+		Format: &api.BackingStoreFormat{},
+		Source: &api.DiskSource{},
+	}
+
+	return nil
+}
+
 func Convert_v1_HostDisk_To_api_Disk(volumeName string, path string, disk *api.Disk, c *convertertypes.ConverterContext) error {
 	disk.Type = "file"
 	if cbtPath, ok := c.ApplyCBT[volumeName]; ok {
@@ -830,11 +867,41 @@ func Convert_v1_HostDisk_To_api_Disk(volumeName string, path string, disk *api.D
 			},
 		}
 	} else {
-		disk.Driver.Type = "raw"
 		disk.Source.File = hostdisk.GetMountedHostDiskPath(volumeName, path)
+		disk.Driver.ErrorPolicy = v1.DiskErrorPolicyStop
+		// The image may be either raw or qcow2, so the format is detected from the file itself.
+		return overrideDiskTypeForFile(disk)
 	}
 	disk.Driver.ErrorPolicy = v1.DiskErrorPolicyStop
 	return nil
+}
+
+func overrideDiskTypeForFile(disk *api.Disk) error {
+	diskType, err := getDiskTypeFromPath(disk.Source.File)
+	if err != nil {
+		return err
+	}
+	disk.Driver.Type = diskType
+	return nil
+}
+
+func getDiskTypeFromPath(path string) (string, error) {
+	const (
+		formatQcow2 = "qcow2"
+		formatRaw   = "raw"
+	)
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return formatQcow2, nil
+		}
+		return "", err
+	}
+	mode := info.Mode()
+	if mode&os.ModeDevice != 0 {
+		return formatRaw, nil
+	}
+	return formatQcow2, nil
 }
 
 func Convert_v1_SysprepSource_To_api_Disk(volumeName string, disk *api.Disk) error {
@@ -899,6 +966,7 @@ func Convert_v1_ContainerDiskSource_To_api_Disk(volumeName string, _ *v1.Contain
 	if disk.Type == "lun" {
 		return fmt.Errorf(deviceTypeNotCompatibleFmt, disk.Alias.GetName())
 	}
+	disk.ReadOnly = toApiReadOnly(true)
 	disk.Type = "file"
 	setDiskDriver(disk, "qcow2", true)
 	disk.Source.File = c.EphemeraldiskCreator.GetFilePath(volumeName)
@@ -1045,6 +1113,7 @@ func Convert_v1_VirtualMachineInstance_To_api_Domain(vmi *v1.VirtualMachineInsta
 		compute.NewIOThreadsDomainConfigurator(uint(ioThreadCount)),
 		compute.MemoryConfigurator{},
 		compute.RebootPolicyDomainConfigurator{},
+		compute.VIOMMUDomainConfigurator{},
 		compute.NewIOMMUFDConfigurator(c.IOMMUFDEnabled),
 	}
 
@@ -1156,6 +1225,10 @@ func Convert_v1_VirtualMachineInstance_To_api_Domain(vmi *v1.VirtualMachineInsta
 			err = Convert_v1_Missing_Volume_To_api_Disk(&newDisk)
 		case hpOk:
 			err = Convert_v1_Hotplug_Volume_To_api_Disk(volume, &newDisk, c)
+			if errors.Is(err, ErrHotplugContainerDiskInfoNotProvided) {
+				log.DefaultLogger().Warningf("Hotplug container disk info not provided. Skip hotplug disk %s", disk.Name)
+				continue
+			}
 		default:
 			err = Convert_v1_Volume_To_api_Disk(volume, &newDisk, c, volumeIndices[disk.Name])
 		}
@@ -1273,6 +1346,8 @@ func getPrefixFromBus(bus v1.DiskBus) string {
 		return "vd"
 	case v1.DiskBusSATA, v1.DiskBusSCSI, v1.DiskBusUSB:
 		return "sd"
+	case v1.DiskBusIDE:
+		return "hd"
 	default:
 		log.Log.Errorf("Unrecognized bus '%s'", bus)
 		return ""
@@ -1363,4 +1438,25 @@ func convertEFIConfiguration(input *convertertypes.EFIConfiguration) *compute.EF
 		SecureLoader:              input.SecureLoader,
 		UsesFirmwareAutoSelection: input.UsesFirmwareAutoSelection,
 	}
+}
+
+func GetImageInfo(imagePath string) (*disk.DiskInfo, error) {
+	// #nosec No risk for attacket injection. Only get information about an image
+	cmd := exec.Command(
+		"/usr/bin/qemu-img", "info", "-U", imagePath, "--output", "json",
+	)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("failed to invoke qemu-img: %v: %s", err, stderr.String())
+	}
+
+	info := &disk.DiskInfo{}
+	err = json.Unmarshal(out, info)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse disk info: %v", err)
+	}
+	return info, err
 }

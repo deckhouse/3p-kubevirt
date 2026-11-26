@@ -82,13 +82,14 @@ func (m *StorageManager) FreezeVMI(vmi *v1.VirtualMachineInstance, unfreezeTimeo
 	return nil
 }
 
+// UnfreezeVMI cancels the safety unfreeze only after the guest is known to be thawed.
 func (m *StorageManager) UnfreezeVMI(vmi *v1.VirtualMachineInstance) error {
-	m.cancelSafetyUnfreeze()
 	domainName := api.VMINamespaceKeyFunc(vmi)
 	fsfreezeStatus, err := m.getParsedFSStatus(domainName)
 	if err == nil {
 		// prevent initating fs thaw to prevent rerunning the thaw hook
 		if fsfreezeStatus == api.FSThawed {
+			m.cancelSafetyUnfreeze()
 			return nil
 		}
 	}
@@ -104,6 +105,7 @@ func (m *StorageManager) UnfreezeVMI(vmi *v1.VirtualMachineInstance) error {
 		log.Log.Errorf("Failed to unfreeze vmi, %s", err.Error())
 		return err
 	}
+	m.cancelSafetyUnfreeze()
 	return nil
 }
 

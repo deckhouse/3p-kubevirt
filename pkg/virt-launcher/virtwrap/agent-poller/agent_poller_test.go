@@ -20,6 +20,7 @@
 package agentpoller
 
 import (
+	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -27,6 +28,8 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"libvirt.org/go/libvirt"
+
+	v1 "kubevirt.io/api/core/v1"
 
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/testing"
@@ -102,6 +105,58 @@ var _ = Describe("Qemu agent poller", func() {
 
 			users := agentStore.GetUsers(1)
 			Expect(users[0].Name).To(Equal("admin"))
+		})
+	})
+
+	Context("polling guest-info", func() {
+		const guestInfoReply = `{"return":{"version":"4.1","supported_commands":[{"name":"guest-get-osinfo","enabled":true}]}}`
+		const frozenGuestInfoReply = `{"return":{"version":"4.1","supported_commands":[{"name":"guest-get-osinfo","enabled":false}]}}`
+		const guestInfoCmd = `{"execute":"guest-info"}`
+		const fsFreezeStatusCmd = `{"execute":"guest-fsfreeze-status"}`
+
+		var agentPoller *AgentPoller
+
+		BeforeEach(func() {
+			agentPoller = &AgentPoller{
+				Connection: mockLibvirt.VirtConnection,
+				domainName: "fake",
+				agentStore: &agentStore,
+			}
+		})
+
+		It("should store the agent information from a thawed guest", func() {
+			mockLibvirt.ConnectionEXPECT().QemuAgentCommand(guestInfoCmd, "fake").Return(guestInfoReply, nil)
+			mockLibvirt.ConnectionEXPECT().QemuAgentCommand(fsFreezeStatusCmd, "fake").Return(`{"return":"thawed"}`, nil)
+
+			executeAgentCommands([]AgentCommand{GetAgent}, agentPoller)
+
+			Expect(agentStore.GetGA().SupportedCommands).To(ConsistOf(
+				v1.GuestAgentCommandInfo{Name: "guest-get-osinfo", Enabled: true},
+			))
+		})
+
+		It("should keep the agent information from before the freeze while the guest is frozen", func() {
+			mockLibvirt.ConnectionEXPECT().QemuAgentCommand(guestInfoCmd, "fake").Return(guestInfoReply, nil)
+			mockLibvirt.ConnectionEXPECT().QemuAgentCommand(fsFreezeStatusCmd, "fake").Return(`{"return":"thawed"}`, nil)
+			executeAgentCommands([]AgentCommand{GetAgent}, agentPoller)
+
+			// A frozen agent reports every command outside its freeze allowlist as disabled.
+			mockLibvirt.ConnectionEXPECT().QemuAgentCommand(guestInfoCmd, "fake").Return(frozenGuestInfoReply, nil)
+			mockLibvirt.ConnectionEXPECT().QemuAgentCommand(fsFreezeStatusCmd, "fake").Return(`{"return":"frozen"}`, nil)
+			executeAgentCommands([]AgentCommand{GetAgent}, agentPoller)
+
+			Expect(agentStore.GetGA().SupportedCommands).To(ConsistOf(
+				v1.GuestAgentCommandInfo{Name: "guest-get-osinfo", Enabled: true},
+			))
+		})
+
+		It("should store the agent information when the freeze status is unknown", func() {
+			mockLibvirt.ConnectionEXPECT().QemuAgentCommand(guestInfoCmd, "fake").Return(guestInfoReply, nil)
+			mockLibvirt.ConnectionEXPECT().QemuAgentCommand(fsFreezeStatusCmd, "fake").Return("", fmt.Errorf("agent is not responding"))
+
+			executeAgentCommands([]AgentCommand{GetAgent}, agentPoller)
+
+			Expect(agentStore.GetGA().Version).To(Equal("4.1"))
 		})
 	})
 

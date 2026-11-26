@@ -440,9 +440,31 @@ func executeAgentCommands(commands []AgentCommand, agentPoller *AgentPoller) {
 				log.Log.Errorf("Cannot parse guest agent information %s", err.Error())
 				continue
 			}
+			if isGuestFrozen(agentPoller) {
+				log.Log.Infof("Guest filesystem is frozen, keeping the agent information from before the freeze")
+				continue
+			}
 			agentPoller.agentStore.Store(GetAgent, agent)
 		}
 	}
+}
+
+// isGuestFrozen asks the agent for its filesystem freeze state and reports true only for an
+// explicit "frozen" answer; on an error it reports false.
+// A guest-info reply taken while frozen lists every command outside qemu-ga's freeze allowlist
+// as disabled, and storing it would make virt-handler judge the agent unsupported until the next
+// guest-info poll.
+// guest-fsfreeze-status is on that allowlist, so it answers during a freeze.
+func isGuestFrozen(agentPoller *AgentPoller) bool {
+	reply, err := agentPoller.Connection.QemuAgentCommand(`{"execute":"`+string(GetFSFreezeStatus)+`"}`, agentPoller.domainName)
+	if err != nil {
+		return false
+	}
+	status, err := ParseFSFreezeStatus(reply)
+	if err != nil {
+		return false
+	}
+	return status.Status == api.FSFrozen
 }
 
 func fetchAndStoreGuestInfo(infoTypes libvirt.DomainGuestInfoTypes, agentPoller *AgentPoller) {

@@ -79,7 +79,7 @@ var _ = Describe("Virt remote commands", func() {
 
 		allowEmulation = true
 		options = NewServerOptions(allowEmulation)
-		RunServer(socketPath, domainManager, stop, options)
+		RunServer(socketPath, domainManager, stop, options, nil)
 		client, err = cmdclient.NewClient(socketPath)
 		Expect(err).ToNot(HaveOccurred())
 	})
@@ -165,6 +165,7 @@ var _ = Describe("Virt remote commands", func() {
 			domainManager.EXPECT().ListAllDomains().Return(list, nil)
 			domainManager.EXPECT().GetGuestOSInfo().Return(nil)
 			domainManager.EXPECT().InterfacesStatus().Return(nil)
+			domainManager.EXPECT().GetFSFreezeStatus().Return(nil)
 			domain, exists, err := client.GetDomain()
 			Expect(err).ToNot(HaveOccurred())
 
@@ -188,6 +189,7 @@ var _ = Describe("Virt remote commands", func() {
 			domainManager.EXPECT().ListAllDomains().Return(list, nil)
 			const osName = "fedora"
 			domainManager.EXPECT().GetGuestOSInfo().Return(&api.GuestOSInfo{Name: osName})
+			domainManager.EXPECT().GetFSFreezeStatus().Return(nil)
 
 			domain, exists, err := client.GetDomain()
 			Expect(err).ToNot(HaveOccurred())
@@ -242,6 +244,43 @@ var _ = Describe("Virt remote commands", func() {
 			Expect(domStats).ToNot(BeNil())
 			Expect(domStats.Name).To(Equal(domainStats.Name))
 			Expect(domStats.UUID).To(Equal(domainStats.UUID))
+		})
+
+		It("should return block jobs status", func() {
+			expectedStatus := api.QueryBlockJobsResult{
+				Return: []api.BlockJobStatus{
+					{
+						Device: "vda",
+						Status: "running",
+						Ready:  true,
+					},
+				},
+				ID: "job-1",
+			}
+
+			domainManager.EXPECT().GetDomainBlockJobsStatus().Return(expectedStatus, nil)
+			fetchedStatus, err := client.GetBlockJobsStatus()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fetchedStatus).To(Equal(expectedStatus))
+		})
+
+		It("should return jobs status", func() {
+			expectedStatus := api.QueryJobsResult{
+				Return: []api.JobStatus{
+					{
+						ID:              "job-1",
+						Type:            "mirror",
+						Status:          "running",
+						CurrentProgress: 10,
+						TotalProgress:   100,
+					},
+				},
+			}
+
+			domainManager.EXPECT().GetDomainJobsStatus().Return(expectedStatus, nil)
+			fetchedStatus, err := client.GetJobsStatus()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fetchedStatus).To(Equal(expectedStatus))
 		})
 
 		It("should return full user list", func() {

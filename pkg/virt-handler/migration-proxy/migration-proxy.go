@@ -479,12 +479,13 @@ func NewTargetProxy(
 	}
 }
 
-func NewVirtLauncherProxy() *migrationProxy {
+func NewVirtLauncherProxy(mountRoot *safepath.Path) *migrationProxy {
 	const (
 		migrationProxySock = "/var/run/kubevirt/migrationproxy/wrap-virtqemud-sock"
 		virtQemudSock      = "/var/run/libvirt/virtqemud-sock"
 	)
 	return &migrationProxy{
+		mountRoot:      mountRoot,
 		unixSocketPath: migrationProxySock,
 		targetAddress:  virtQemudSock,
 		targetProtocol: "unix",

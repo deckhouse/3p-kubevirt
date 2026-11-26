@@ -47,6 +47,9 @@ import (
 	"kubevirt.io/kubevirt/pkg/defaults"
 	drautil "kubevirt.io/kubevirt/pkg/dra"
 	"kubevirt.io/kubevirt/pkg/hypervisor"
+	"kubevirt.io/kubevirt/pkg/util/checksum"
+	"kubevirt.io/kubevirt/pkg/util/syncobject"
+	migrationproxy "kubevirt.io/kubevirt/pkg/virt-handler/migration-proxy"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/device/hostdevice/dra"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/network"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/pci"
@@ -63,6 +66,8 @@ import (
 	backupv1 "kubevirt.io/api/backup/v1alpha1"
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/log"
+
+	"encoding/json"
 
 	cloudinit "kubevirt.io/kubevirt/pkg/cloud-init"
 	"kubevirt.io/kubevirt/pkg/config"
@@ -181,6 +186,8 @@ type DomainManager interface {
 	MigrateVMI(*v1.VirtualMachineInstance, *cmdclient.MigrationOptions) error
 	PrepareMigrationTarget(*v1.VirtualMachineInstance, bool, *cmdv1.VirtualMachineOptions) error
 	GetDomainStats() (*stats.DomainStats, error)
+	GetDomainBlockJobsStatus() (api.QueryBlockJobsResult, error)
+	GetDomainJobsStatus() (api.QueryJobsResult, error)
 	CancelVMIMigration(*v1.VirtualMachineInstance)
 	GetGuestInfo() v1.VirtualMachineInstanceGuestAgentInfo
 	GetUsers() []v1.VirtualMachineInstanceGuestOSUser
@@ -189,6 +196,7 @@ type DomainManager interface {
 	HotplugHostDevices(vmi *v1.VirtualMachineInstance) error
 	InterfacesStatus() []api.InterfaceStatus
 	GetGuestOSInfo() *api.GuestOSInfo
+	GetFSFreezeStatus() *api.FSFreeze
 	Exec(string, string, []string, int32) (string, error)
 	GuestPing(string) error
 	MemoryDump(vmi *v1.VirtualMachineInstance, dumpPath string) error
@@ -204,6 +212,8 @@ type DomainManager interface {
 	GetScreenshot(vmi *v1.VirtualMachineInstance) (*cmdv1.ScreenshotResponse, error)
 	GetGuestAgentVersion() string
 	GetAgentData(dataKey string) (string, error)
+	GetAppliedVMIChecksum() string
+	MigrationProxy(action cmdv1.MigrationProxyAction) error
 }
 
 type LibvirtDomainManager struct {
@@ -262,6 +272,54 @@ type LibvirtDomainManager struct {
 	// via SCM_RIGHTS. A value of -1 means no IOMMUFD FD is available.
 	// See: https://libvirt.org/html/libvirt-libvirt-domain.html#virDomainFDAssociate
 	iommuFD int
+
+	checksum                   syncobject.SyncObject[string]
+	rebootShutdownPolicyWasSet bool
+	migrationProxy             *migrationProxyManager
+}
+
+type migrationProxyManager struct {
+	started        bool
+	mu             sync.Mutex
+	migrationProxy migrationproxy.MigrationProxyListener
+}
+
+func (m *migrationProxyManager) Start() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.started {
+		return nil
+	}
+	mountRoot, err := safepath.JoinAndResolveWithRelativeRoot("/")
+	if err != nil {
+		return fmt.Errorf("failed to resolve migration proxy root: %w", err)
+	}
+	m.migrationProxy = migrationproxy.NewVirtLauncherProxy(mountRoot)
+	err = m.migrationProxy.Start()
+	if err != nil {
+		m.migrationProxy.Stop()
+		m.reset()
+		return fmt.Errorf("failed to start migration proxy in virt-launcher")
+	}
+	m.started = true
+	return nil
+}
+
+func (m *migrationProxyManager) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.started {
+		return
+	}
+	if m.migrationProxy != nil {
+		m.migrationProxy.Stop()
+	}
+	m.reset()
+}
+
+func (m *migrationProxyManager) reset() {
+	m.migrationProxy = nil
+	m.started = false
 }
 
 type pausedVMIs struct {
@@ -337,6 +395,9 @@ func newLibvirtDomainManager(connection cli.Connection, virtShareDir, ephemeralD
 		hypervisorDeviceAvailable:          hypervisorDeviceAvailable,
 		iommuFD:                            -1,
 		allowCrossArchEmulation:            allowCrossArchEmulation,
+
+		checksum:       syncobject.NewSyncObject[string](),
+		migrationProxy: &migrationProxyManager{},
 	}
 
 	manager.hotplugHostDevicesInProgress = make(chan struct{}, maxConcurrentHotplugHostDevices)
@@ -392,6 +453,11 @@ func (l *LibvirtDomainManager) UpdateGuestMemory(vmi *v1.VirtualMachineInstance)
 	l.domainModifyLock.Lock()
 	defer l.domainModifyLock.Unlock()
 
+	var origSpec *v1.VirtualMachineInstanceSpec
+	if vmi != nil {
+		origSpec = vmi.Spec.DeepCopy()
+	}
+
 	const errMsgPrefix = "failed to update Guest Memory"
 
 	domainName := api.VMINamespaceKeyFunc(vmi)
@@ -438,6 +504,12 @@ func (l *LibvirtDomainManager) UpdateGuestMemory(vmi *v1.VirtualMachineInstance)
 			return err
 		}
 	}
+
+	sum, err := checksum.FromVMISpec(origSpec)
+	if err != nil {
+		return fmt.Errorf("failed to calculate checksum of VMI spec: %w", err)
+	}
+	l.checksum.Set(sum)
 
 	log.Log.V(2).Infof("hotplugging guest memory to %v", vmi.Spec.Domain.Memory.Guest.Value())
 	return nil
@@ -552,6 +624,11 @@ func (l *LibvirtDomainManager) UpdateVCPUs(vmi *v1.VirtualMachineInstance, optio
 	l.domainModifyLock.Lock()
 	defer l.domainModifyLock.Unlock()
 
+	var origSpec *v1.VirtualMachineInstanceSpec
+	if vmi != nil {
+		origSpec = vmi.Spec.DeepCopy()
+	}
+
 	const errMsgPrefix = "failed to update vCPUs"
 
 	domainName := api.VMINamespaceKeyFunc(vmi)
@@ -626,8 +703,14 @@ func (l *LibvirtDomainManager) UpdateVCPUs(vmi *v1.VirtualMachineInstance, optio
 				return fmt.Errorf("%s: %v", errMsgPrefix, err)
 			}
 		}
-
 	}
+
+	sum, err := checksum.FromVMISpec(origSpec)
+	if err != nil {
+		return fmt.Errorf("failed to calculate checksum of VMI spec: %w", err)
+	}
+	l.checksum.Set(sum)
+
 	return nil
 }
 
@@ -641,7 +724,7 @@ func maxSlice(slice []int) int {
 	return max
 }
 
-// HotplugHostDevices attach host-devices to running domain, currently only SRIOV host-devices are supported.
+// HotplugHostDevices attach host-devices to running domain, currently only SRIOV host-devices and dra usb host-devices are supported.
 // This operation runs in the background, only one hotplug operation can occur at a time.
 func (l *LibvirtDomainManager) HotplugHostDevices(vmi *v1.VirtualMachineInstance) error {
 	select {
@@ -653,14 +736,35 @@ func (l *LibvirtDomainManager) HotplugHostDevices(vmi *v1.VirtualMachineInstance
 	go func() {
 		defer func() { <-l.hotplugHostDevicesInProgress }()
 
+		var origSpec *v1.VirtualMachineInstanceSpec
+		if vmi != nil {
+			origSpec = vmi.Spec.DeepCopy()
+		}
+		log.Log.Object(vmi).Info("hot-plug host-devices")
 		if err := l.hotPlugHostDevices(vmi); err != nil {
 			log.Log.Object(vmi).Error(err.Error())
 		}
+
+		log.Log.Object(vmi).Info("hot-unplug unnecessary host-devices")
+		if err := l.hotUnplugUnnecessaryHostDevices(vmi); err != nil {
+			log.Log.Object(vmi).Error(err.Error())
+		}
+
+		sum, err := checksum.FromVMISpec(origSpec)
+		if err != nil {
+			log.Log.Object(vmi).Errorf("Failed to calculate checksum: %v", err)
+		}
+		l.checksum.Set(sum)
+
 	}()
 	return nil
 }
 
 func (l *LibvirtDomainManager) hotPlugHostDevices(vmi *v1.VirtualMachineInstance) error {
+	if vmi == nil {
+		return fmt.Errorf("VMI is nil")
+	}
+
 	l.domainModifyLock.Lock()
 	defer l.domainModifyLock.Unlock()
 
@@ -678,16 +782,77 @@ func (l *LibvirtDomainManager) hotPlugHostDevices(vmi *v1.VirtualMachineInstance
 		return fmt.Errorf("%s: %v", errMsgPrefix, err)
 	}
 
+	var hostDevices []api.HostDevice
 	sriovHostDevices, err := sriov.GetHostDevicesToAttach(vmi, domainSpec)
 	if err != nil {
 		return fmt.Errorf("%s: %v", errMsgPrefix, err)
 	}
+	hostDevices = append(hostDevices, sriovHostDevices...)
 
-	if err := hostdevice.AttachHostDevices(domain, sriovHostDevices); err != nil {
-		return fmt.Errorf("%s: %v", errMsgPrefix, hostdevice.AttachHostDevices(domain, sriovHostDevices))
+	usbHostDevices, err := dra.GetDRAUSBHostDevicesToAttach(vmi, domainSpec)
+	if err != nil {
+		return fmt.Errorf("%s: %v", errMsgPrefix, err)
+	}
+	hostDevices = append(hostDevices, usbHostDevices...)
+
+	if err := hostdevice.AttachHostDevices(domain, hostDevices); err != nil {
+		return fmt.Errorf("%s: %v", errMsgPrefix, err)
 	}
 
 	l.refreshDeviceAliasMap(domain)
+	return nil
+}
+
+func (l *LibvirtDomainManager) hotUnplugUnnecessaryHostDevices(vmi *v1.VirtualMachineInstance) error {
+	if vmi == nil {
+		return fmt.Errorf("VMI is nil")
+	}
+
+	l.domainModifyLock.Lock()
+	defer l.domainModifyLock.Unlock()
+
+	const errMsgPrefix = "failed to hot-unplug unnecessary host-devices"
+
+	domainName := api.VMINamespaceKeyFunc(vmi)
+	domain, err := l.virConn.LookupDomainByName(domainName)
+	if err != nil {
+		return fmt.Errorf("%s: %v", errMsgPrefix, err)
+	}
+	defer domain.Free()
+
+	domainSpec, err := util.GetDomainSpecWithFlags(domain, 0)
+	if err != nil {
+		return fmt.Errorf("%s: %v", errMsgPrefix, err)
+	}
+
+	var hostDevices []api.HostDevice
+	usbHostDevices, err := dra.GetDRAUSBHostDevicesToDetach(vmi, domainSpec)
+	if err != nil {
+		return fmt.Errorf("%s: %v", errMsgPrefix, err)
+	}
+	hostDevices = append(hostDevices, usbHostDevices...)
+
+	if err = safelyDetachHostDevices(hostDevices, l.virConn, domain); err != nil {
+		return fmt.Errorf("%s: %v", errMsgPrefix, err)
+	}
+
+	l.refreshDeviceAliasMap(domain)
+	return nil
+}
+
+func safelyDetachHostDevices(hostDevices []api.HostDevice, virConn cli.Connection, domain cli.VirDomain) error {
+	eventChan := make(chan interface{}, hostdevice.MaxConcurrentHotPlugDevicesEvents)
+	var callback libvirt.DomainEventDeviceRemovedCallback = func(c *libvirt.Connect, d *libvirt.Domain, event *libvirt.DomainEventDeviceRemoved) {
+		eventChan <- event.DevAlias
+	}
+
+	domainEvent := cli.NewDomainEventDeviceRemoved(virConn, domain, callback, eventChan)
+	const waitForDetachTimeout = 30 * time.Second
+
+	if err := hostdevice.SafelyDetachHostDevices(hostDevices, domainEvent, domain, waitForDetachTimeout); err != nil {
+		return fmt.Errorf("failed to safely detach host devices: %w", err)
+	}
+
 	return nil
 }
 
@@ -941,6 +1106,10 @@ func (l *LibvirtDomainManager) preStartHook(vmi *v1.VirtualMachineInstance, doma
 		return domain, fmt.Errorf("preparing the pod network failed: %v", err)
 	}
 
+	if err := ensureUSBFSPlaceholder(usbfsRoot); err != nil {
+		return domain, fmt.Errorf("preparing usbfs for usb host devices failed: %v", err)
+	}
+
 	// Create ephemeral disk for container disks
 	err = containerdisk.CreateEphemeralImages(vmi, l.ephemeralDiskCreator, l.disksInfo)
 	if err != nil {
@@ -1190,12 +1359,23 @@ func (l *LibvirtDomainManager) generateConverterContext(vmi *v1.VirtualMachineIn
 
 		_, existInCache := l.disksInfo[volume.Name]
 		if volume.ContainerDisk != nil && !existInCache {
-			info, err := osdisk.GetDiskInfoWithValidation(containerdisk.GetDiskTargetPathFromLauncherView(diskIndex), l.diskMemoryLimitBytes)
+			var imagePath string
+			if volume.ContainerDisk.Hotpluggable {
+				imagePath = volumepath.HotplugContainerDisk(volume.Name)
+			} else {
+				imagePath = containerdisk.GetDiskTargetPathFromLauncherView(diskIndex)
+			}
+			info, err := osdisk.GetDiskInfoWithValidation(imagePath, l.diskMemoryLimitBytes)
 			if err != nil {
 				return nil, fmt.Errorf("failed to get container disk info: %v", err)
 			}
 			if err := osdisk.VerifyImage(info); err != nil {
 				return nil, fmt.Errorf("invalid image in containerDisk %v: %v", volume.Name, err)
+			}
+			// Zero size means the placeholder touched before the image is bind mounted, not an
+			// image: qemu-img accepts it as a valid "raw, 0 bytes" disk and the result is cached.
+			if info.VirtualSize == 0 {
+				return nil, fmt.Errorf("containerDisk %v is empty at %s: the image is not mounted there (yet)", volume.Name, imagePath)
 			}
 			l.disksInfo[volume.Name] = info
 		}
@@ -1205,6 +1385,9 @@ func (l *LibvirtDomainManager) generateConverterContext(vmi *v1.VirtualMachineIn
 
 	var efiConf *convertertypes.EFIConfiguration
 	if vmi.IsBootloaderEFI() {
+		const ann = "virtualization.deckhouse.io/os-type"
+		const windows = "Windows"
+
 		secureBoot := vmi.Spec.Domain.Firmware.Bootloader.EFI.SecureBoot == nil || *vmi.Spec.Domain.Firmware.Bootloader.EFI.SecureBoot
 		sev := kutil.IsSEVVMI(vmi) && !kutil.IsSEVSNPVMI(vmi)
 		snp := kutil.IsSEVSNPVMI(vmi)
@@ -1217,6 +1400,23 @@ func (l *LibvirtDomainManager) generateConverterContext(vmi *v1.VirtualMachineIn
 			vmType = efi.SNP
 		} else if tdx {
 			vmType = efi.TDX
+		}
+
+		/*
+			Kubevirt uses OVFM_CODE.secboot.fd in 2 combinations: OVFM_CODE.secboot.fd + OVFM_VARS.secboot.fd when secboot is enabled and OVFM_CODE.secboot.fd + OVFM_VARS.fd when secboot is disabled.
+			It works fine with original CentOS based virt-launcher in both secboot modes.
+			We use ALTLinux based virt-launcher, and it fails to start Linux VM with more than 12 CPUs in secboot disabled mode.
+
+			Kubevirt uses the vmType to detect firmware combinations in converter.
+			EFIConfiguration, so we can't set needed files directly.
+			But there is combination for SEV: OVFM_CODE.cc.fd + OVMF_VARS.fd that works for Linux, because OVFM_CODE.cc.fd is actually a symlink to OVFM_CODE.fd.
+			So, we force the SEV combination for non-Windows virtual machines without Secure Boot:
+			SEV firmware cannot boot with Secure Boot, which keeps using the secboot firmware.
+		*/
+		if vmType == efi.None && !secureBoot {
+			if a := vmi.GetAnnotations()[ann]; a != windows {
+				vmType = efi.SEV
+			}
 		}
 
 		if secureBoot && vmType == efi.None && l.firmwareAutoSelectionEnabled {
@@ -1377,8 +1577,17 @@ func isSerialConsoleLogEnabled(clusterSerialConsoleLogDisabled bool, vmi *v1.Vir
 }
 
 func (l *LibvirtDomainManager) SyncVMI(vmi *v1.VirtualMachineInstance, allowEmulation bool, options *cmdv1.VirtualMachineOptions) (*api.DomainSpec, error) {
+	if vmi == nil {
+		return nil, fmt.Errorf("VMI is nil")
+	}
+
 	l.domainModifyLock.Lock()
 	defer l.domainModifyLock.Unlock()
+
+	var originalSpec *v1.VirtualMachineInstanceSpec
+	if vmi != nil {
+		originalSpec = vmi.Spec.DeepCopy()
+	}
 
 	logger := log.Log.Object(vmi)
 
@@ -1455,6 +1664,10 @@ func (l *LibvirtDomainManager) SyncVMI(vmi *v1.VirtualMachineInstance, allowEmul
 		logger.Info("Domain unpaused.")
 	}
 
+	if err := l.setRebootShutdownPolicy(dom); err != nil {
+		return nil, fmt.Errorf("failed to set reboot shutdown policy: %v", err)
+	}
+
 	oldSpec, err := util.GetDomainSpecWithFlags(dom, 0)
 	if err != nil {
 		logger.Reason(err).Error("Parsing domain XML failed.")
@@ -1476,6 +1689,19 @@ func (l *LibvirtDomainManager) SyncVMI(vmi *v1.VirtualMachineInstance, allowEmul
 	l.refreshDeviceAliasMap(dom)
 	l.syncGracePeriod(vmi)
 	l.syncGuestAgentProbePaused(vmi)
+
+	// Set CHECKSUM VMI SPEC
+	sum, err := checksum.FromVMISpec(originalSpec)
+	if err != nil {
+		return nil, fmt.Errorf("failed to calculate checksum of VMI spec: %w", err)
+	}
+	l.checksum.Set(sum)
+
+	// Resize and notify the VM about changed disks. Done last: a failed
+	// resize must not block the rest of the sync.
+	if err := l.expandDisksOnline(dom, domain, vmi); err != nil {
+		return nil, fmt.Errorf("%s: %w", api.DiskExpansionFailed, err)
+	}
 
 	// TODO: check if VirtualMachineInstance Spec and Domain Spec are equal or if we have to sync
 	return oldSpec, nil
@@ -1500,6 +1726,10 @@ func (l *LibvirtDomainManager) syncDisks(
 		}
 		err = dom.DetachDeviceFlags(strings.ToLower(string(detachBytes)), affectDeviceLiveAndConfigLibvirtFlags)
 		if err != nil {
+			if isCloudInitDisk(detachDisk) {
+				logger.Reason(err).Warningf("failed to live-detach cloud-init disk %s; will be removed on next restart", detachDisk.Alias.GetName())
+				continue
+			}
 			logger.Reason(err).Error("detaching device")
 			return err
 		}
@@ -1510,12 +1740,17 @@ func (l *LibvirtDomainManager) syncDisks(
 	}
 	// Look up all the disks to attach
 	for _, attachDisk := range getAttachedDisks(spec.Devices.Disks, domain.Spec.Devices.Disks) {
-		ds := disksource.Resolve(attachDisk)
-		allowAttach, err := checkIfDiskReadyToUse(ds.BackendPath())
+		sourceFile := disksource.Resolve(attachDisk).BackendPath()
+		allowAttach, err := checkIfDiskReadyToUse(sourceFile)
 		if err != nil {
 			return err
 		}
 		if !allowAttach {
+			diskName := ""
+			if attachDisk.Alias != nil {
+				diskName = attachDisk.Alias.GetName()
+			}
+			logger.Reason(fmt.Errorf("disk %s is not ready to use", diskName)).Errorf("Skipping disk %s. SourceFile: %q", diskName, sourceFile)
 			continue
 		}
 		logger.V(1).Infof("Attaching disk %s, target %s", attachDisk.Alias.GetName(), attachDisk.Target.Device)
@@ -1565,8 +1800,6 @@ func (l *LibvirtDomainManager) syncDisks(
 			return err
 		}
 	}
-
-	l.expandDisksOnline(dom, domain, vmi)
 
 	return nil
 }
@@ -1788,6 +2021,7 @@ func checkIfDiskReadyToUseFunc(filename string) (bool, error) {
 	// Before attempting to attach, ensure we can open the file
 	file, err := os.OpenFile(filename, os.O_RDWR, 0600)
 	if err != nil {
+		log.DefaultLogger().V(1).Infof("Unable to open file: %v", err)
 		return false, nil
 	}
 	if err := file.Close(); err != nil {
@@ -1796,21 +2030,44 @@ func checkIfDiskReadyToUseFunc(filename string) (bool, error) {
 	return true, nil
 }
 
+func isCloudInitDisk(disk api.Disk) bool {
+	return cloudinit.IsGeneratedIsoPath(disksource.Resolve(disk).SourcePath())
+}
+
+// diskKey returns a stable identity for a Disk. Prefers the user-defined alias,
+// then the hotplug source-path basename, and falls back to target.device for
+// non-hotplug disks. Target letters can shift between hotplug attachment pod
+// rotations, so they must not be used to match the same disk across syncs.
+func diskKey(disk api.Disk) string {
+	if disk.Alias != nil {
+		if name := disk.Alias.GetName(); name != "" {
+			return name
+		}
+	}
+	if ds := disksource.Resolve(disk); ds.IsHotplugDisk() {
+		return filepath.Base(ds.BackendPath())
+	}
+	return disk.Target.Device
+}
+
 func getDetachedDisks(oldDisks, newDisks []api.Disk) []api.Disk {
 	newDiskMap := make(map[string]api.Disk)
 	for _, disk := range newDisks {
-		newDiskMap[disk.Target.Device] = disk
+		newDiskMap[diskKey(disk)] = disk
 	}
 	res := make([]api.Disk, 0)
 	for _, oldDisk := range oldDisks {
 		ds := disksource.Resolve(oldDisk)
-		if !ds.IsHotplugDisk() {
+		switch {
+		case ds.IsHotplugDisk():
+			if oldDisk.Target.Bus != "" && oldDisk.Target.Bus != v1.DiskBusVirtio && oldDisk.Target.Bus != v1.DiskBusSCSI {
+				continue
+			}
+		case isCloudInitDisk(oldDisk):
+		default:
 			continue
 		}
-		if oldDisk.Target.Bus != "" && oldDisk.Target.Bus != v1.DiskBusVirtio && oldDisk.Target.Bus != v1.DiskBusSCSI {
-			continue
-		}
-		if _, ok := newDiskMap[oldDisk.Target.Device]; !ok {
+		if _, ok := newDiskMap[diskKey(oldDisk)]; !ok {
 			// This disk got detached, add it to the list
 			res = append(res, oldDisk)
 		}
@@ -1821,7 +2078,7 @@ func getDetachedDisks(oldDisks, newDisks []api.Disk) []api.Disk {
 func getAttachedDisks(oldDisks, newDisks []api.Disk) []api.Disk {
 	oldDiskMap := make(map[string]api.Disk)
 	for _, disk := range oldDisks {
-		oldDiskMap[disk.Target.Device] = disk
+		oldDiskMap[diskKey(disk)] = disk
 	}
 	res := make([]api.Disk, 0)
 	for _, newDisk := range newDisks {
@@ -1833,7 +2090,7 @@ func getAttachedDisks(oldDisks, newDisks []api.Disk) []api.Disk {
 		if newDisk.Target.Bus != "" && newDisk.Target.Bus != v1.DiskBusVirtio && newDisk.Target.Bus != v1.DiskBusSCSI {
 			continue
 		}
-		if _, ok := oldDiskMap[newDisk.Target.Device]; !ok {
+		if _, ok := oldDiskMap[diskKey(newDisk)]; !ok {
 			// This disk got attached, add it to the list
 			res = append(res, newDisk)
 		}
@@ -1842,6 +2099,9 @@ func getAttachedDisks(oldDisks, newDisks []api.Disk) []api.Disk {
 }
 
 func getUpdatedDisks(oldDisks, newDisks []api.Disk) []api.Disk {
+	// A cd-rom media change swaps the source while the target stays put, so
+	// disks are matched by target device here: diskKey would key hotplug
+	// disks by their source basename and never pair the old and new disk.
 	newDiskMap := make(map[string]api.Disk)
 	for _, disk := range newDisks {
 		newDiskMap[disk.Target.Device] = disk
@@ -2572,6 +2832,10 @@ func (l *LibvirtDomainManager) GetGuestOSInfo() *api.GuestOSInfo {
 	return l.agentData.GetGuestOSInfo()
 }
 
+func (l *LibvirtDomainManager) GetFSFreezeStatus() *api.FSFreeze {
+	return l.agentData.GetFSFreezeStatus()
+}
+
 // GetUsers return the full list of users on the guest machine
 func (l *LibvirtDomainManager) GetUsers() []v1.VirtualMachineInstanceGuestOSUser {
 	userInfo := l.agentData.GetUsers(-1)
@@ -2972,4 +3236,118 @@ func selectArchConverter(allowCrossArchEmulation bool, guestArch string) arch.Co
 		vmArch = guestArch
 	}
 	return arch.NewConverter(vmArch)
+}
+
+func (l *LibvirtDomainManager) GetAppliedVMIChecksum() string {
+	return l.checksum.Get()
+}
+
+func (l *LibvirtDomainManager) setRebootShutdownPolicy(dom cli.VirDomain) error {
+	if l.rebootShutdownPolicyWasSet {
+		return nil
+	}
+	name, err := dom.GetName()
+	if err != nil {
+		return err
+	}
+	_, err = l.virConn.QemuMonitorCommand(`{"execute": "set-action", "arguments":{"reboot":"shutdown"}}`, name)
+	if err != nil {
+		return err
+	}
+	l.rebootShutdownPolicyWasSet = true
+	return nil
+}
+
+func (l *LibvirtDomainManager) MigrationProxy(action cmdv1.MigrationProxyAction) error {
+	switch action {
+	case cmdv1.MigrationProxyAction_START:
+		return l.migrationProxy.Start()
+	case cmdv1.MigrationProxyAction_STOP:
+		l.migrationProxy.Stop()
+		return nil
+	default:
+		return fmt.Errorf("unsupported action %d", action)
+	}
+}
+
+func (l *LibvirtDomainManager) getFirstDomainForStatusQuery() (cli.VirDomain, bool, error) {
+	doms, err := l.virConn.ListAllDomains(libvirt.CONNECT_LIST_DOMAINS_ACTIVE | libvirt.CONNECT_LIST_DOMAINS_INACTIVE)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(doms) == 0 {
+		return nil, false, nil
+	}
+
+	for i := 1; i < len(doms); i++ {
+		if err := doms[i].Free(); err != nil {
+			log.Log.Reason(err).Warning("Error freeing a domain")
+		}
+	}
+
+	return doms[0], true, nil
+}
+
+func (l *LibvirtDomainManager) GetDomainBlockJobsStatus() (api.QueryBlockJobsResult, error) {
+	dom, exists, err := l.getFirstDomainForStatusQuery()
+	if err != nil {
+		return api.QueryBlockJobsResult{}, err
+	}
+	if !exists {
+		return api.QueryBlockJobsResult{Return: []api.BlockJobStatus{}}, nil
+	}
+	defer dom.Free()
+
+	return l.GetBlockJobsStatus(dom)
+}
+
+func (l *LibvirtDomainManager) GetBlockJobsStatus(dom cli.VirDomain) (api.QueryBlockJobsResult, error) {
+	name, err := dom.GetName()
+	if err != nil {
+		return api.QueryBlockJobsResult{}, err
+	}
+	res, err := l.virConn.QemuMonitorCommand(`{"execute": "query-block-jobs"}`, name)
+	if err != nil {
+		return api.QueryBlockJobsResult{}, fmt.Errorf("failed to get block jobs: %w", err)
+	}
+
+	result := api.QueryBlockJobsResult{}
+	err = json.Unmarshal([]byte(res), &result)
+	if err != nil {
+		return api.QueryBlockJobsResult{}, fmt.Errorf("failed to unmarshal block jobs: %w", err)
+	}
+
+	return result, nil
+}
+
+func (l *LibvirtDomainManager) GetDomainJobsStatus() (api.QueryJobsResult, error) {
+	dom, exists, err := l.getFirstDomainForStatusQuery()
+	if err != nil {
+		return api.QueryJobsResult{}, err
+	}
+	if !exists {
+		return api.QueryJobsResult{}, nil
+	}
+	defer dom.Free()
+
+	return l.GetJobsStatus(dom)
+}
+
+func (l *LibvirtDomainManager) GetJobsStatus(dom cli.VirDomain) (api.QueryJobsResult, error) {
+	name, err := dom.GetName()
+	if err != nil {
+		return api.QueryJobsResult{}, err
+	}
+	res, err := l.virConn.QemuMonitorCommand(`{"execute": "query-jobs"}`, name)
+	if err != nil {
+		return api.QueryJobsResult{}, fmt.Errorf("failed to get jobs: %w", err)
+	}
+
+	result := api.QueryJobsResult{}
+	err = json.Unmarshal([]byte(res), &result)
+	if err != nil {
+		return api.QueryJobsResult{}, fmt.Errorf("failed to unmarshal jobs: %w", err)
+	}
+
+	return result, nil
 }
