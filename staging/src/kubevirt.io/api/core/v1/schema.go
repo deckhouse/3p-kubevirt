@@ -155,8 +155,7 @@ type ContainerPathVolumeSource struct {
 
 // DownwardMetricsVolumeSource adds a very small disk to VMIs which contains a limited view of host and guest
 // metrics. The disk content is compatible with vhostmd (https://github.com/vhostmd/vhostmd) and vm-dump-metrics.
-type DownwardMetricsVolumeSource struct {
-}
+type DownwardMetricsVolumeSource struct{}
 
 // Represents a Sysprep volume source.
 type SysprepSource struct {
@@ -328,7 +327,7 @@ type KernelBootContainer struct {
 type KernelBoot struct {
 	// Arguments to be passed to the kernel at boot time
 	KernelArgs string `json:"kernelArgs,omitempty"`
-	// Container defines the container that containes kernel artifacts
+	// Container defines the container that contains kernel artifacts
 	Container *KernelBootContainer `json:"container,omitempty"`
 }
 
@@ -400,8 +399,7 @@ type Realtime struct {
 // NUMAGuestMappingPassthrough instructs kubevirt to model numa topology which is compatible with the CPU pinning on the guest.
 // This will result in a subset of the node numa topology being passed through, ensuring that virtual numa nodes and their memory
 // never cross boundaries coming from the node numa mapping.
-type NUMAGuestMappingPassthrough struct {
-}
+type NUMAGuestMappingPassthrough struct{}
 
 type NUMA struct {
 	// GuestMappingPassthrough will create an efficient guest topology based on host CPUs exclusively assigned to a pod.
@@ -580,7 +578,7 @@ type Devices struct {
 	// If specified, virtual network interfaces configured with a virtio bus will also enable the vhost multiqueue feature for network devices. The number of queues created depends on additional factors of the VirtualMachineInstance, like the number of guest CPUs.
 	// +optional
 	NetworkInterfaceMultiQueue *bool `json:"networkInterfaceMultiqueue,omitempty"`
-	//Whether to attach a GPU device to the vmi.
+	// Whether to attach a GPU device to the vmi.
 	// +optional
 	// +listType=atomic
 	GPUs []GPU `json:"gpus,omitempty"`
@@ -595,7 +593,7 @@ type Devices struct {
 	// +optional
 	// +listType=atomic
 	Filesystems []Filesystem `json:"filesystems,omitempty"`
-	//Whether to attach a host device to the vmi.
+	// Whether to attach a host device to the vmi.
 	// +optional
 	// +listType=atomic
 	HostDevices []HostDevice `json:"hostDevices,omitempty"`
@@ -620,8 +618,7 @@ type Devices struct {
 // The struct is currently empty as there is no immediate request for
 // user-facing APIs. This structure simply turns on USB redirection of
 // UsbClientPassthroughMaxNumberOf devices.
-type ClientPassthroughDevices struct {
-}
+type ClientPassthroughDevices struct{}
 
 // Represents the upper limit allowed by QEMU + KubeVirt.
 const (
@@ -643,7 +640,7 @@ type TPMDevice struct {
 	// Enabled allows a user to explicitly disable the vTPM even when one is enabled by a preference referenced by the VirtualMachine
 	// Defaults to True
 	Enabled *bool `json:"enabled,omitempty"`
-	// Persistent indicates the state of the TPM device should be kept accross reboots
+	// Persistent indicates the state of the TPM device should be kept across reboots
 	// Defaults to false
 	Persistent *bool `json:"persistent,omitempty"`
 }
@@ -839,11 +836,12 @@ const (
 	DiskBusSATA   DiskBus = "sata"
 	DiskBusVirtio DiskBus = VirtIO
 	DiskBusUSB    DiskBus = "usb"
+	DiskBusIDE    DiskBus = "ide"
 )
 
 type DiskTarget struct {
 	// Bus indicates the type of disk device to emulate.
-	// supported values: virtio, sata, scsi, usb.
+	// supported values: virtio, sata, scsi, usb, ide.
 	Bus DiskBus `json:"bus,omitempty"`
 	// ReadOnly.
 	// Defaults to false.
@@ -883,14 +881,11 @@ type SEVPolicy struct {
 	EncryptedState *bool `json:"encryptedState,omitempty"`
 }
 
-type SEVSNP struct {
-}
+type SEVSNP struct{}
 
-type SEVAttestation struct {
-}
+type SEVAttestation struct{}
 
-type TDX struct {
-}
+type TDX struct{}
 
 type LunTarget struct {
 	// Bus indicates the type of disk device to emulate.
@@ -915,7 +910,7 @@ const (
 
 type CDRomTarget struct {
 	// Bus indicates the type of disk device to emulate.
-	// supported values: virtio, sata, scsi.
+	// supported values: virtio, sata, scsi, ide.
 	Bus DiskBus `json:"bus,omitempty"`
 	// ReadOnly.
 	// Defaults to true.
@@ -1017,6 +1012,8 @@ type HotplugVolumeSource struct {
 	// the process of populating that PVC with a disk image.
 	// +optional
 	DataVolume *DataVolumeSource `json:"dataVolume,omitempty"`
+
+	ContainerDisk *ContainerDiskSource `json:"containerDisk,omitempty"`
 }
 
 type DataVolumeSource struct {
@@ -1073,6 +1070,8 @@ type ContainerDiskSource struct {
 	// More info: https://kubernetes.io/docs/concepts/containers/images#updating-images
 	// +optional
 	ImagePullPolicy v1.PullPolicy `json:"imagePullPolicy,omitempty"`
+
+	Hotpluggable bool `json:"hotpluggable,omitempty"`
 }
 
 type UtilityVolumeType string
@@ -1647,7 +1646,7 @@ type NoCloudSSHPublicKeyAccessCredentialPropagation struct{}
 // that ssh public keys should be propagated to
 type AuthorizedKeysFile struct {
 	// FilePath represents the place on the guest that the authorized_keys
-	// file should be writen to. This is expected to be a full path including
+	// file should be written to. This is expected to be a full path including
 	// both the base directory and file name.
 	FilePath string `json:"filePath"`
 }
@@ -1798,8 +1797,7 @@ func (podNet *PodNetwork) UnmarshalJSON(data []byte) error {
 }
 
 // Rng represents the random device passed from host
-type Rng struct {
-}
+type Rng struct{}
 
 // Represents the multus cni network.
 type MultusNetwork struct {

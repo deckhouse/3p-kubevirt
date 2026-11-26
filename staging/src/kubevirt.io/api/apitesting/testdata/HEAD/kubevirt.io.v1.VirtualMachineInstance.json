@@ -738,7 +738,8 @@
           "image": "imageValue",
           "imagePullSecret": "imagePullSecretValue",
           "path": "pathValue",
-          "imagePullPolicy": "imagePullPolicyValue"
+          "imagePullPolicy": "imagePullPolicyValue",
+          "hotpluggable": true
         },
         "ephemeral": {
           "persistentVolumeClaim": {
@@ -923,7 +924,8 @@
       {
         "name": "nameValue",
         "resourceClaimName": "resourceClaimNameValue",
-        "resourceClaimTemplateName": "resourceClaimTemplateNameValue"
+        "resourceClaimTemplateName": "resourceClaimTemplateNameValue",
+        "hotpluggable": true
       }
     ],
     "utilityVolumes": [
@@ -1001,6 +1003,13 @@
       "failureReason": "failureReasonValue",
       "migrationUid": "migrationUidValue",
       "mode": "modeValue",
+      "transferStatus": {
+        "dataTotalBytes": 18446744073709551602,
+        "dataProcessedBytes": 18446744073709551598,
+        "dataRemainingBytes": 18446744073709551598,
+        "iteration": 4294967287,
+        "autoConvergeThrottle": 4294967276
+      },
       "migrationPolicyName": "migrationPolicyNameValue",
       "migrationConfiguration": {
         "nodeDrainTaintKey": "nodeDrainTaintKeyValue",
@@ -1032,6 +1041,8 @@
           "compression": "compressionValue"
         }
       },
+      "transferPermitRequired": true,
+      "transferPermitted": true,
       "targetCPUSet": [
         -12
       ],
@@ -1045,6 +1056,8 @@
         "domainName": "domainNameValue",
         "domainNamespace": "domainNamespaceValue",
         "syncAddress": "syncAddressValue",
+        "syncPin": "syncPinValue",
+        "proxyPin": "proxyPinValue",
         "persistentStatePVCName": "persistentStatePVCNameValue",
         "selinuxContext": "selinuxContextValue",
         "virtualMachineInstanceUID": "virtualMachineInstanceUIDValue",
@@ -1059,6 +1072,8 @@
         "domainName": "domainNameValue",
         "domainNamespace": "domainNamespaceValue",
         "syncAddress": "syncAddressValue",
+        "syncPin": "syncPinValue",
+        "proxyPin": "proxyPinValue",
         "persistentStatePVCName": "persistentStatePVCNameValue",
         "selinuxContext": "selinuxContextValue",
         "virtualMachineInstanceUID": "virtualMachineInstanceUIDValue",
@@ -1075,7 +1090,9 @@
         "nodeTopology": "nodeTopologyValue"
       },
       "migrationNetworkType": "migrationNetworkTypeValue",
-      "targetMemoryOverhead": "0"
+      "targetMemoryOverhead": "0",
+      "downtimeMilliseconds": 18446744073709551596,
+      "downtimeWithoutNetworkMilliseconds": 18446744073709551582
     },
     "migrationMethod": "migrationMethodValue",
     "migrationTransport": "migrationTransportValue",
@@ -1188,6 +1205,62 @@
         }
       }
     ],
+    "deviceStatus": {
+      "gpuStatuses": [
+        {
+          "name": "nameValue",
+          "address": "addressValue",
+          "phase": "phaseValue",
+          "reason": "reasonValue",
+          "message": "messageValue",
+          "deviceResourceClaimStatus": {
+            "name": "nameValue",
+            "resourceClaimName": "resourceClaimNameValue",
+            "attributes": {
+              "pciAddress": "pciAddressValue",
+              "mDevUUID": "mDevUUIDValue",
+              "usbAddress": {
+                "bus": -3,
+                "deviceNumber": -12
+              }
+            },
+            "allowMultipleAllocations": true,
+            "bindsToNode": true
+          },
+          "hotplug": {
+            "attachPodName": "attachPodNameValue",
+            "attachPodUID": "attachPodUIDValue"
+          }
+        }
+      ],
+      "hostDeviceStatuses": [
+        {
+          "name": "nameValue",
+          "address": "addressValue",
+          "phase": "phaseValue",
+          "reason": "reasonValue",
+          "message": "messageValue",
+          "deviceResourceClaimStatus": {
+            "name": "nameValue",
+            "resourceClaimName": "resourceClaimNameValue",
+            "attributes": {
+              "pciAddress": "pciAddressValue",
+              "mDevUUID": "mDevUUIDValue",
+              "usbAddress": {
+                "bus": -3,
+                "deviceNumber": -12
+              }
+            },
+            "allowMultipleAllocations": true,
+            "bindsToNode": true
+          },
+          "hotplug": {
+            "attachPodName": "attachPodNameValue",
+            "attachPodUID": "attachPodUIDValue"
+          }
+        }
+      ]
+    },
     "changedBlockTracking": {
       "state": "stateValue",
       "backupStatus": {

@@ -170,7 +170,7 @@ func (c *fakeVirtualMachineInstances) ObjectGraph(ctx context.Context, name stri
 
 func (c *fakeVirtualMachineInstances) EvacuateCancel(ctx context.Context, name string, evacuateCancelOptions *v1.EvacuateCancelOptions) error {
 	_, err := c.Fake.
-		Invokes(fake2.NewPutSubresourceAction(c.Resource(), c.Namespace(), "evacuate/cancel", name, evacuateCancelOptions), nil)
+		Invokes(fake2.NewPutSubresourceAction(c.Resource(), c.Namespace(), "evacuatecancel", name, evacuateCancelOptions), nil)
 
 	return err
 }
@@ -185,6 +185,20 @@ func (c *fakeVirtualMachineInstances) Backup(ctx context.Context, name string, b
 func (c *fakeVirtualMachineInstances) RedefineCheckpoint(ctx context.Context, name string, checkpoint *backupv1.BackupCheckpoint) error {
 	_, err := c.Fake.
 		Invokes(fake2.NewPutSubresourceAction(c.Resource(), c.Namespace(), "redefine-checkpoint", name, checkpoint), nil)
+
+	return err
+}
+
+func (c *fakeVirtualMachineInstances) AddResourceClaim(ctx context.Context, name string, addResourceClaimOptions *v1.AddResourceClaimOptions) error {
+	_, err := c.Fake.
+		Invokes(fake2.NewPutSubresourceAction(c.Resource(), c.Namespace(), "addresourceclaim", name, addResourceClaimOptions), nil)
+
+	return err
+}
+
+func (c *fakeVirtualMachineInstances) RemoveResourceClaim(ctx context.Context, name string, removeResourceClaimOptions *v1.RemoveResourceClaimOptions) error {
+	_, err := c.Fake.
+		Invokes(fake2.NewPutSubresourceAction(c.Resource(), c.Namespace(), "removeresourceclaim", name, removeResourceClaimOptions), nil)
 
 	return err
 }

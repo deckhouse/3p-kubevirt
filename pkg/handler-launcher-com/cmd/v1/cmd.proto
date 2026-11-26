@@ -22,6 +22,8 @@ service Cmd {
   rpc HotplugHostDevices(VMIRequest) returns (Response) {}
   rpc GetDomain(EmptyRequest) returns (DomainResponse) {}
   rpc GetDomainStats(EmptyRequest) returns (DomainStatsResponse) {}
+  rpc GetBlockJobsStatus(EmptyRequest) returns (BlockJobsStatusResponse) {}
+  rpc GetJobsStatus(EmptyRequest) returns (JobsStatusResponse) {}
   rpc GetGuestInfo(EmptyRequest) returns (GuestInfoResponse) {}
   rpc GetUsers(EmptyRequest) returns (GuestUserListResponse) {}
   rpc GetFilesystems(EmptyRequest) returns (GuestFilesystemsResponse) {}
@@ -40,6 +42,8 @@ service Cmd {
   rpc BackupVirtualMachine(BackupRequest) returns (Response) {}
   rpc RedefineCheckpoint(RedefineCheckpointRequest) returns (RedefineCheckpointResponse) {}
   rpc GetVMStats(VMStatsRequest) returns (VMStatsResponse) {}
+  rpc GetAppliedVMIChecksum(EmptyRequest) returns (VMIChecksumResponse) {}
+  rpc MigrationProxy(MigrationProxyRequest) returns (Response);
 }
 
 message QemuVersionResponse {
@@ -161,6 +165,16 @@ message DomainResponse {
 message DomainStatsResponse {
   Response response = 1;
   string domainStats = 2;
+}
+
+message BlockJobsStatusResponse {
+  Response response = 1;
+  string blockJobsStatus = 2;
+}
+
+message JobsStatusResponse {
+  Response response = 1;
+  string jobsStatus = 2;
 }
 
 message GuestInfoResponse {
@@ -300,4 +314,18 @@ message VMStatsResponse {
   Response guestNetworkGetRoute = 16;
   Response guestNetworkGetInterfaces = 17;
   Response guestGetMemoryBlocks = 18;
+}
+
+message VMIChecksumResponse {
+  Response response = 1;
+  string checksum = 2;
+}
+
+enum MigrationProxyAction {
+  START = 0;
+  STOP = 1;
+}
+
+message MigrationProxyRequest {
+  MigrationProxyAction action = 1;
 }

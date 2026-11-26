@@ -23,13 +23,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/utils/pointer"
 
 	"kubevirt.io/api/core"
 )
 
-const SubresourceGroupName = "subresources.kubevirt.io"
-const KubeVirtClientGoSchemeRegistrationVersionEnvVar = "KUBEVIRT_CLIENT_GO_SCHEME_REGISTRATION_VERSION"
+const (
+	SubresourceGroupName                            = "subresources.kubevirt.io"
+	KubeVirtClientGoSchemeRegistrationVersionEnvVar = "KUBEVIRT_CLIENT_GO_SCHEME_REGISTRATION_VERSION"
+)
 
 var (
 	ApiLatestVersion            = "v1"
@@ -45,8 +46,8 @@ var (
 			Name:               "v1alpha3",
 			Served:             true,
 			Storage:            false,
-			Deprecated:         true,
-			DeprecationWarning: pointer.String("kubevirt.io/v1alpha3 is now deprecated and will be removed in a future release."),
+			Deprecated:         false,
+			DeprecationWarning: nil,
 		},
 	}
 )
@@ -87,10 +88,8 @@ var (
 )
 
 func AddKnownTypesGenerator(groupVersions []schema.GroupVersion) func(scheme *runtime.Scheme) error {
-
 	// Adds the list of known types to api.Scheme.
 	return func(scheme *runtime.Scheme) error {
-
 		for _, groupVersion := range groupVersions {
 			scheme.AddKnownTypes(groupVersion,
 				&VirtualMachineInstance{},

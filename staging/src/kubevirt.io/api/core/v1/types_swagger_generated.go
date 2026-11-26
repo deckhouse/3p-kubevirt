@@ -29,7 +29,7 @@ func (VirtualMachineInstanceSpec) SwaggerDoc() map[string]string {
 		"topologySpreadConstraints":     "TopologySpreadConstraints describes how a group of VMIs will be spread across a given topology\ndomains. K8s scheduler will schedule VMI pods in a way which abides by the constraints.\n+optional\n+patchMergeKey=topologyKey\n+patchStrategy=merge\n+listType=map\n+listMapKey=topologyKey\n+listMapKey=whenUnsatisfiable",
 		"evictionStrategy":              "EvictionStrategy describes the strategy to follow when a node drain occurs.\nThe possible options are:\n- \"None\": No action will be taken, according to the specified 'RunStrategy' the VirtualMachine will be restarted or shutdown.\n- \"LiveMigrate\": the VirtualMachineInstance will be migrated instead of being shutdown.\n- \"LiveMigrateIfPossible\": the same as \"LiveMigrate\" but only if the VirtualMachine is Live-Migratable, otherwise it will behave as \"None\".\n- \"External\": the VirtualMachineInstance will be protected and `vmi.Status.EvacuationNodeName` will be set on eviction. This is mainly useful for cluster-api-provider-kubevirt (capk) which needs a way for VMI's to be blocked from eviction, yet signal capk that eviction has been called on the VMI so the capk controller can handle tearing the VMI down. Details can be found in the commit description https://github.com/kubevirt/kubevirt/commit/c1d77face705c8b126696bac9a3ee3825f27f1fa.\n+optional",
 		"startStrategy":                 "StartStrategy can be set to \"Paused\" if Virtual Machine should be started in paused state.\n\n+optional",
-		"terminationGracePeriodSeconds": "Grace period observed after signalling a VirtualMachineInstance to stop after which the VirtualMachineInstance is force terminated.",
+		"terminationGracePeriodSeconds": "Grace period observed after signaling a VirtualMachineInstance to stop after which the VirtualMachineInstance is force terminated.",
 		"volumes":                       "List of volumes that can be mounted by disks belonging to the vmi.\n+kubebuilder:validation:MaxItems:=256",
 		"livenessProbe":                 "Periodic probe of VirtualMachineInstance liveness.\nVirtualmachineInstances will be stopped if the probe fails.\nCannot be updated.\nMore info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes\n+optional",
 		"readinessProbe":                "Periodic probe of VirtualMachineInstance service readiness.\nVirtualmachineInstances will be removed from service endpoints if the probe fails.\nCannot be updated.\nMore info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes\n+optional",
@@ -50,6 +50,7 @@ func (VirtualMachineInstanceResourceClaim) SwaggerDoc() map[string]string {
 		"name":                      "Name uniquely identifies this resource claim inside the VMI.\nThis field is required and must be a DNS_LABEL.",
 		"resourceClaimName":         "ResourceClaimName is the name of a ResourceClaim object in the same\nnamespace as this VMI.\n\nExactly one of ResourceClaimName and ResourceClaimTemplateName must\nbe set.",
 		"resourceClaimTemplateName": "ResourceClaimTemplateName is the name of a ResourceClaimTemplate\nobject in the same namespace as this VMI.\n\nThe template name is passed through to the generated virt-launcher Pod\nspec. From the Pod spec, the template is used to create a new\nResourceClaim, which is bound to the virt-launcher Pod. When the\nvirt-launcher Pod is deleted, the ResourceClaim is also deleted. The\ngenerated ResourceClaim name is unique and is recorded in\npod.status.resourceClaimStatuses.\n\nExactly one of ResourceClaimName and ResourceClaimTemplateName must\nbe set.",
+		"hotpluggable":              "Hotpluggable marks a claim that is attached to a running VMI through an attachment pod\ninstead of the virt-launcher pod.\n+optional",
 	}
 }
 
@@ -94,7 +95,50 @@ func (VirtualMachineInstanceStatus) SwaggerDoc() map[string]string {
 		"currentCPUTopology":            "CurrentCPUTopology specifies the current CPU topology used by the VM workload.\nCurrent topology may differ from the desired topology in the spec while CPU hotplug\ntakes place.",
 		"memory":                        "Memory shows various informations about the VirtualMachine memory.\n+optional",
 		"migratedVolumes":               "MigratedVolumes lists the source and destination volumes during the volume migration\n+listType=atomic\n+optional",
+		"deviceStatus":                  "DeviceStatus reflects the state of devices requested in spec.domain.devices. This is an optional field available\nonly when DRA feature gate is enabled\nThis field will only be populated if one of the feature-gates GPUsWithDRA or HostDevicesWithDRA is enabled.\nThis feature is in alpha.\n+optional",
 		"changedBlockTracking":          "ChangedBlockTracking represents the status of the changedBlockTracking\n+nullable\n+optional",
+	}
+}
+
+func (DeviceStatus) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"":                   "DeviceStatus has the information of all devices allocated spec.domain.devices\n+k8s:openapi-gen=true",
+		"gpuStatuses":        "GPUStatuses reflects the state of GPUs requested in spec.domain.devices.gpus\n+listType=atomic\n+optional",
+		"hostDeviceStatuses": "HostDeviceStatuses reflects the state of GPUs requested in spec.domain.devices.hostDevices\nDRA\n+listType=atomic\n+optional",
+	}
+}
+
+func (DeviceStatusInfo) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"name":                      "Name of the device as specified in spec.domain.devices.gpus.name or spec.domain.devices.hostDevices.name",
+		"deviceResourceClaimStatus": "DeviceResourceClaimStatus reflects the DRA related information for the device",
+	}
+}
+
+func (DeviceResourceClaimStatus) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"":                         "DeviceResourceClaimStatus has to be before SyncVMI call from virt-handler to virt-launcher",
+		"name":                     "Name is the name of actual device on the host provisioned by the driver as reflected in resourceclaim.status\n+optional",
+		"resourceClaimName":        "ResourceClaimName is the name of the resource claims object used to provision this resource\n+optional",
+		"attributes":               "Attributes are properties of the device that could be used by kubevirt and other copmonents to learn more\nabout the device, like pciAddress or mdevUUID\n+optional",
+		"allowMultipleAllocations": "AllowMultipleAllocations is a flag to allow multiple allocations of the same device",
+		"bindsToNode":              "BindsToNode is a flag to bind the device to the node",
+	}
+}
+
+func (DeviceAttribute) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"":           "DeviceAttribute must have exactly one field set.",
+		"pciAddress": "PCIAddress is the PCIe bus address of the allocated device\n+optional",
+		"mDevUUID":   "MDevUUID is the mediated device uuid of the allocated device\n+optional",
+		"usbAddress": "USBAddress is the USB bus address of the allocated device\n+optional",
+	}
+}
+
+func (USBAddress) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"bus":          "+required",
+		"deviceNumber": "+required",
 	}
 }
 
@@ -176,6 +220,13 @@ func (HotplugVolumeStatus) SwaggerDoc() map[string]string {
 	}
 }
 
+func (HotplugDeviceStatus) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"attachPodName": "AttachPodName is the name of the pod used to attach the device to the node.",
+		"attachPodUID":  "AttachPodUID is the UID of the pod used to attach the device to the node.",
+	}
+}
+
 func (ContainerDiskInfo) SwaggerDoc() map[string]string {
 	return map[string]string{
 		"":         "ContainerDiskInfo shows info about the containerdisk",
@@ -232,6 +283,8 @@ func (VirtualMachineInstanceCommonMigrationState) SwaggerDoc() map[string]string
 		"domainName":                "The name of the domain on the source libvirt domain",
 		"domainNamespace":           "Namespace used in the name of the source libvirt domain. Can be used to find and modify paths in the domain",
 		"syncAddress":               "The ip address/fqdn:port combination to use to synchronize the VMI with the target.",
+		"syncPin":                   "SyncPin is the pin (sha256 of the public key) of the synchronization controller key of this side, generated for this migration.",
+		"proxyPin":                  "ProxyPin is the pin (sha256 of the public key) of the migration proxy key of this side, generated for this migration.",
 		"persistentStatePVCName":    "If the VMI being migrated uses persistent features (backend-storage), its source PVC name is saved here",
 		"selinuxContext":            "SELinuxContext is the actual SELinux context of the pod",
 		"virtualMachineInstanceUID": "VirtualMachineInstanceUID is the UID of the target virtual machine instance",
@@ -258,36 +311,52 @@ func (VirtualMachineInstanceMigrationTargetState) SwaggerDoc() map[string]string
 	}
 }
 
+func (VirtualMachineInstanceMigrationTransferStatus) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"":                     "+k8s:openapi-gen=true",
+		"dataTotalBytes":       "DataTotalBytes is the total amount of migration data reported by the source runtime.",
+		"dataProcessedBytes":   "DataProcessedBytes is the amount of migration data already processed by the source runtime.",
+		"dataRemainingBytes":   "DataRemainingBytes is the amount of migration data still remaining on the source runtime.",
+		"iteration":            "Iteration is the current migration iteration reported by the source runtime.",
+		"autoConvergeThrottle": "AutoConvergeThrottle is the current auto-converge throttle reported by the source runtime.",
+	}
+}
+
 func (VirtualMachineInstanceMigrationState) SwaggerDoc() map[string]string {
 	return map[string]string{
-		"":                               "+k8s:openapi-gen=true",
-		"startTimestamp":                 "The time the migration action began\n+nullable",
-		"endTimestamp":                   "The time the migration action ended\n+nullable",
-		"targetNodeDomainReadyTimestamp": "The timestamp at which the target node detects the domain is active",
-		"targetNodeDomainDetected":       "The Target Node has seen the Domain Start Event",
-		"targetNodeAddress":              "The address of the target node to use for the migration",
-		"targetDirectMigrationNodePorts": "The list of ports opened for live migration on the destination node",
-		"targetNode":                     "The target node that the VMI is moving to",
-		"targetPod":                      "The target pod that the VMI is moving to",
-		"targetAttachmentPodUID":         "The UID of the target attachment pod for hotplug volumes",
-		"sourceNode":                     "The source node that the VMI originated on",
-		"completed":                      "Indicates the migration completed",
-		"failed":                         "Indicates that the migration failed",
-		"abortRequested":                 "Indicates that the migration has been requested to abort",
-		"abortStatus":                    "Indicates the final status of the live migration abortion",
-		"failureReason":                  "Contains the reason why the migration failed",
-		"migrationUid":                   "The VirtualMachineInstanceMigration object associated with this migration",
-		"mode":                           "Lets us know if the vmi is currently running pre or post copy migration",
-		"migrationPolicyName":            "Name of the migration policy. If string is empty, no policy is matched",
-		"migrationConfiguration":         "Migration configurations to apply",
-		"targetCPUSet":                   "If the VMI requires dedicated CPUs, this field will\nhold the dedicated CPU set on the target node\n+listType=atomic",
-		"targetNodeTopology":             "If the VMI requires dedicated CPUs, this field will\nhold the numa topology on the target node",
-		"sourcePersistentStatePVCName":   "If the VMI being migrated uses persistent features (backend-storage), its source PVC name is saved here",
-		"targetPersistentStatePVCName":   "If the VMI being migrated uses persistent features (backend-storage), its target PVC name is saved here",
-		"sourceState":                    "SourceState contains migration state managed by the source virt handler",
-		"targetState":                    "TargetState contains migration state managed by the target virt handler",
-		"migrationNetworkType":           "The type of migration network, either 'pod' or 'migration'",
-		"targetMemoryOverhead":           "TargetMemoryOverhead is the memory overhead of the target virt-launcher pod\n+optional",
+		"":                                   "+k8s:openapi-gen=true",
+		"startTimestamp":                     "The time the migration action began\n+nullable",
+		"endTimestamp":                       "The time the migration action ended\n+nullable",
+		"targetNodeDomainReadyTimestamp":     "The timestamp at which the target node detects the domain is active",
+		"targetNodeDomainDetected":           "The Target Node has seen the Domain Start Event",
+		"targetNodeAddress":                  "The address of the target node to use for the migration",
+		"targetDirectMigrationNodePorts":     "The list of ports opened for live migration on the destination node",
+		"targetNode":                         "The target node that the VMI is moving to",
+		"targetPod":                          "The target pod that the VMI is moving to",
+		"targetAttachmentPodUID":             "The UID of the target attachment pod for hotplug volumes",
+		"sourceNode":                         "The source node that the VMI originated on",
+		"completed":                          "Indicates the migration completed",
+		"failed":                             "Indicates that the migration failed",
+		"abortRequested":                     "Indicates that the migration has been requested to abort",
+		"abortStatus":                        "Indicates the final status of the live migration abortion",
+		"failureReason":                      "Contains the reason why the migration failed",
+		"migrationUid":                       "The VirtualMachineInstanceMigration object associated with this migration",
+		"mode":                               "Lets us know if the vmi is currently running pre or post copy migration",
+		"transferStatus":                     "TransferStatus contains migration transfer details reported by the source runtime.",
+		"migrationPolicyName":                "Name of the migration policy. If string is empty, no policy is matched",
+		"migrationConfiguration":             "Migration configurations to apply",
+		"transferPermitRequired":             "TransferPermitRequired is set by virt-controller when it hands the migration off to\nthe target with an active migration limit configured. The source then does not\nstart transferring memory before TransferPermitted is set.",
+		"transferPermitted":                  "TransferPermitted is set by virt-controller once the migration fits the active\nmigration limits.",
+		"targetCPUSet":                       "If the VMI requires dedicated CPUs, this field will\nhold the dedicated CPU set on the target node\n+listType=atomic",
+		"targetNodeTopology":                 "If the VMI requires dedicated CPUs, this field will\nhold the numa topology on the target node",
+		"sourcePersistentStatePVCName":       "If the VMI being migrated uses persistent features (backend-storage), its source PVC name is saved here",
+		"targetPersistentStatePVCName":       "If the VMI being migrated uses persistent features (backend-storage), its target PVC name is saved here",
+		"sourceState":                        "SourceState contains migration state managed by the source virt handler",
+		"targetState":                        "TargetState contains migration state managed by the target virt handler",
+		"migrationNetworkType":               "The type of migration network, either 'pod' or 'migration'",
+		"targetMemoryOverhead":               "TargetMemoryOverhead is the memory overhead of the target virt-launcher pod\n+optional",
+		"downtimeMilliseconds":               "DowntimeMilliseconds is how long the guest was actually paused by this\nmigration, as reported by the destination once it completed. It is the\noutcome a downtime target is set against.\n\nA migration that failed or was aborted leaves it unset rather than zero: a\nreported zero would read as \"the guest was never paused\".",
+		"downtimeWithoutNetworkMilliseconds": "DowntimeWithoutNetworkMilliseconds is the paused time excluding what was\nspent transferring over the network. The gap to the total downtime is the\npart a faster or less congested path would remove.",
 	}
 }
 
@@ -469,6 +538,7 @@ func (VirtualMachineStatus) SwaggerDoc() map[string]string {
 		"conditions":             "Hold the state information of the VirtualMachine and its VirtualMachineInstance",
 		"stateChangeRequests":    "StateChangeRequests indicates a list of actions that should be taken on a VMI\ne.g. stop a specific VMI then start a new one.",
 		"volumeRequests":         "VolumeRequests indicates a list of volumes add or remove from the VMI template and\nhotplug on an active running VMI.\n+listType=atomic",
+		"resourceClaimRequests":  "ResourceClaimRequests indicates a list of resource claims add or remove from the VMI template and\nhotplug on an active running VMI.\n+listType=atomic",
 		"volumeSnapshotStatuses": "VolumeSnapshotStatuses indicates a list of statuses whether snapshotting is\nsupported by each volume.",
 		"startFailure":           "StartFailure tracks consecutive VMI startup failures for the purposes of\ncrash loop backoffs\n+nullable\n+optional",
 		"memoryDumpRequest":      "MemoryDumpRequest tracks memory dump request phase and info of getting a memory\ndump to the given pvc\n+nullable\n+optional",
@@ -538,6 +608,13 @@ func (VolumeSnapshotStatus) SwaggerDoc() map[string]string {
 		"name":    "Volume name",
 		"enabled": "True if the volume supports snapshotting",
 		"reason":  "Empty if snapshotting is enabled, contains reason otherwise",
+	}
+}
+
+func (VirtualMachineResourceClaimRequest) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"addResourceClaimOptions":    "AddResourceClaimOptions when set indicates a resource claim should be added.\nThe details within this field specify how to add the resource claim",
+		"removeResourceClaimOptions": "RemoveResourceClaimOptions when set indicates a resource claim should be removed.\nThe details within this field specify how to remove the resource claim",
 	}
 }
 
@@ -836,6 +913,21 @@ func (AddVolumeOptions) SwaggerDoc() map[string]string {
 	}
 }
 
+func (AddResourceClaimOptions) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"name":          "Name represents the name that will be used to map the\ndevice to the corresponding resource claim. This overrides any name\nthat is set in the Device struct itself.",
+		"hostDevice":    "HostDevice represents the host device that will be plugged into the running VMI",
+		"resourceClaim": "ResourceClaim represents the resource claim to map to the host device",
+		"dryRun":        "When present, indicates that modifications should not be\npersisted. An invalid or unrecognized dryRun directive will\nresult in an error response and no further processing of the\nrequest. Valid values are:\n- All: all dry run stages will be processed\n+optional\n+listType=atomic",
+	}
+}
+
+func (RemoveResourceClaimOptions) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"dryRun": "When present, indicates that modifications should not be\npersisted. An invalid or unrecognized dryRun directive will\nresult in an error response and no further processing of the\nrequest. Valid values are:\n- All: all dry run stages will be processed\n+optional\n+listType=atomic",
+	}
+}
+
 func (ScreenshotOptions) SwaggerDoc() map[string]string {
 	return map[string]string{}
 }
@@ -1047,9 +1139,9 @@ func (VMIMConfigurationOptions) SwaggerDoc() map[string]string {
 		"parallelMigrationsPerCluster":      "ParallelMigrationsPerCluster is the total number of concurrent live migrations\nallowed cluster-wide. Defaults to 5",
 		"allowAutoConverge":                 "AllowAutoConverge allows the platform to compromise performance/availability of VMIs to\nguarantee successful VMI live migrations. Defaults to false",
 		"bandwidthPerMigration":             "BandwidthPerMigration limits the amount of network bandwidth live migrations are allowed to use.\nThe value is in quantity per second. Defaults to 0 (no limit)",
-		"completionTimeoutPerGiB":           "CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.\nIf the timeout is reached, the migration will be either paused, switched\nto post-copy or cancelled depending on other settings. Defaults to 150",
+		"completionTimeoutPerGiB":           "CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.\nIf the timeout is reached, the migration will be either paused, switched\nto post-copy or canceled depending on other settings. Defaults to 150",
 		"maxDowntimeMs":                     "MaxDowntimeMs specifies the maximum tolerable downtime (in milliseconds) during switchover.\nDefaults to 900\n+kubebuilder:validation:Minimum=1\n+kubebuilder:validation:Maximum=2000000",
-		"progressTimeout":                   "ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.\nHitting this timeout means a migration transferred 0 data for that many seconds. The migration is\nthen considered stuck and therefore cancelled. Defaults to 150",
+		"progressTimeout":                   "ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.\nHitting this timeout means a migration transferred 0 data for that many seconds. The migration is\nthen considered stuck and therefore canceled. Defaults to 150",
 		"utilityVolumesTimeout":             "UtilityVolumesTimeout is the maximum number of seconds a migration can wait in Pending state\nfor utility volumes to be detached. If utility volumes are still present after this timeout,\nthe migration will be marked as Failed. Defaults to 150",
 		"unsafeMigrationOverride":           "UnsafeMigrationOverride allows live migrations to occur even if the compatibility check\nindicates the migration will be unsafe to the guest. Defaults to false",
 		"allowPostCopy":                     "AllowPostCopy enables post-copy live migrations. Such migrations allow even the busiest VMIs\nto successfully live-migrate. However, events like a network failure can cause a VMI crash.\nIf set to true, migrations will still start in pre-copy, but switch to post-copy when\nCompletionTimeoutPerGiB triggers. Defaults to false",
@@ -1067,11 +1159,15 @@ func (MigrationConfiguration) SwaggerDoc() map[string]string {
 		"nodeDrainTaintKey":                 "NodeDrainTaintKey defines the taint key that indicates a node should be drained.\nNote: this option relies on the deprecated node taint feature. Default: kubevirt.io/drain",
 		"parallelOutboundMigrationsPerNode": "ParallelOutboundMigrationsPerNode is the maximum number of concurrent outgoing live migrations\nallowed per node. Defaults to 2",
 		"parallelMigrationsPerCluster":      "ParallelMigrationsPerCluster is the total number of concurrent live migrations\nallowed cluster-wide. Defaults to 5",
+		"activeOutboundMigrationsPerNode":   "ActiveOutboundMigrationsPerNode is the maximum number of live migrations that transfer\nmemory from a node at the same time. A migration that has prepared its target waits\nfor a free slot before it starts transferring. Not limited when unset.",
+		"activeInboundMigrationsPerNode":    "ActiveInboundMigrationsPerNode is the maximum number of live migrations that transfer\nmemory to a node at the same time. Not limited when unset.",
+		"activeMigrationsPerNode":           "ActiveMigrationsPerNode is the maximum number of live migrations that transfer memory\nto or from a node at the same time, in any direction. When set, it replaces\nActiveOutboundMigrationsPerNode and ActiveInboundMigrationsPerNode.",
+		"activeMigrationsPerCluster":        "ActiveMigrationsPerCluster is the maximum number of live migrations that transfer\nmemory in the whole cluster at the same time. Unlike ParallelMigrationsPerCluster, it\ndoes not count migrations that wait for their turn with a prepared target. Not\nlimited when unset.",
 		"allowAutoConverge":                 "AllowAutoConverge allows the platform to compromise performance/availability of VMIs to\nguarantee successful VMI live migrations. Defaults to false",
 		"bandwidthPerMigration":             "BandwidthPerMigration limits the amount of network bandwidth live migrations are allowed to use.\nThe value is in quantity per second. Defaults to 0 (no limit)",
-		"completionTimeoutPerGiB":           "CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.\nIf the timeout is reached, the migration will be either paused, switched\nto post-copy or cancelled depending on other settings. Defaults to 150",
+		"completionTimeoutPerGiB":           "CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.\nIf the timeout is reached, the migration will be either paused, switched\nto post-copy or canceled depending on other settings. Defaults to 150",
 		"maxDowntimeMs":                     "MaxDowntimeMs specifies the maximum tolerable downtime (in milliseconds) during switchover.\nDefaults to 900\n+kubebuilder:validation:Minimum=1\n+kubebuilder:validation:Maximum=2000000",
-		"progressTimeout":                   "ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.\nHitting this timeout means a migration transferred 0 data for that many seconds. The migration is\nthen considered stuck and therefore cancelled. Defaults to 150",
+		"progressTimeout":                   "ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.\nHitting this timeout means a migration transferred 0 data for that many seconds. The migration is\nthen considered stuck and therefore canceled. Defaults to 150",
 		"utilityVolumesTimeout":             "UtilityVolumesTimeout is the maximum number of seconds a migration can wait in Pending state\nfor utility volumes to be detached. If utility volumes are still present after this timeout,\nthe migration will be marked as Failed. Defaults to 150",
 		"unsafeMigrationOverride":           "UnsafeMigrationOverride allows live migrations to occur even if the compatibility check\nindicates the migration will be unsafe to the guest. Defaults to false",
 		"allowPostCopy":                     "AllowPostCopy enables post-copy live migrations. Such migrations allow even the busiest VMIs\nto successfully live-migrate. However, events like a network failure can cause a VMI crash.\nIf set to true, migrations will still start in pre-copy, but switch to post-copy when\nCompletionTimeoutPerGiB triggers. Defaults to false",

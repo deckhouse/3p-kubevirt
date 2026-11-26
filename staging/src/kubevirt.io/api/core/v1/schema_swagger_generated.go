@@ -152,7 +152,7 @@ func (KernelBoot) SwaggerDoc() map[string]string {
 	return map[string]string{
 		"":           "Represents the firmware blob used to assist in the kernel boot process.\nUsed for setting the kernel, initrd and command line arguments",
 		"kernelArgs": "Arguments to be passed to the kernel at boot time",
-		"container":  "Container defines the container that containes kernel artifacts",
+		"container":  "Container defines the container that contains kernel artifacts",
 	}
 }
 
@@ -310,7 +310,7 @@ func (SoundDevice) SwaggerDoc() map[string]string {
 func (TPMDevice) SwaggerDoc() map[string]string {
 	return map[string]string{
 		"enabled":    "Enabled allows a user to explicitly disable the vTPM even when one is enabled by a preference referenced by the VirtualMachine\nDefaults to True",
-		"persistent": "Persistent indicates the state of the TPM device should be kept accross reboots\nDefaults to false",
+		"persistent": "Persistent indicates the state of the TPM device should be kept across reboots\nDefaults to false",
 	}
 }
 
@@ -421,7 +421,7 @@ func (DiskDevice) SwaggerDoc() map[string]string {
 
 func (DiskTarget) SwaggerDoc() map[string]string {
 	return map[string]string{
-		"bus":        "Bus indicates the type of disk device to emulate.\nsupported values: virtio, sata, scsi, usb.",
+		"bus":        "Bus indicates the type of disk device to emulate.\nsupported values: virtio, sata, scsi, usb, ide.",
 		"readonly":   "ReadOnly.\nDefaults to false.",
 		"pciAddress": "If specified, the virtual disk will be placed on the guests pci address with the specified PCI address. For example: 0000:81:01.10\n+optional",
 	}
@@ -472,7 +472,7 @@ func (LunTarget) SwaggerDoc() map[string]string {
 
 func (CDRomTarget) SwaggerDoc() map[string]string {
 	return map[string]string{
-		"bus":      "Bus indicates the type of disk device to emulate.\nsupported values: virtio, sata, scsi.",
+		"bus":      "Bus indicates the type of disk device to emulate.\nsupported values: virtio, sata, scsi, ide.",
 		"readonly": "ReadOnly.\nDefaults to true.",
 		"tray":     "Tray indicates if the tray of the device is open or closed.\nAllowed values are \"open\" and \"closed\".\nDefaults to closed.\n+optional",
 	}
@@ -869,7 +869,7 @@ func (NoCloudSSHPublicKeyAccessCredentialPropagation) SwaggerDoc() map[string]st
 func (AuthorizedKeysFile) SwaggerDoc() map[string]string {
 	return map[string]string{
 		"":         "AuthorizedKeysFile represents a path within the guest\nthat ssh public keys should be propagated to",
-		"filePath": "FilePath represents the place on the guest that the authorized_keys\nfile should be writen to. This is expected to be a full path including\nboth the base directory and file name.",
+		"filePath": "FilePath represents the place on the guest that the authorized_keys\nfile should be written to. This is expected to be a full path including\nboth the base directory and file name.",
 	}
 }
 

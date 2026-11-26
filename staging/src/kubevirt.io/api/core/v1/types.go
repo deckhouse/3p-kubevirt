@@ -78,9 +78,35 @@ const (
 	StartStrategyPaused StartStrategy = "Paused"
 )
 
+// EnableVIOMMUAnnotation enables an emulated Intel IOMMU (vIOMMU) in the guest
+// when set to "true" on the VMI. The guest then builds real IOMMU groups, so
+// VFIO-based device passthrough works inside the virtual machine (nested
+// virtualization test stands). Requires the q35 machine type.
+const EnableVIOMMUAnnotation = "virtualization.deckhouse.io/enable-viommu"
+
+type USBMigrationStrategy string
+
+const (
+	// USBMigrationStrategyAnn is the annotation key for USB migration strategy
+	// The value of the annotation can be one of the following:
+	USBMigrationStrategyAnn                          = "usb.virtualization.deckhouse.io/migrationStrategy"
+	USBMigrationStrategyPrevent USBMigrationStrategy = "Prevent"
+	USBMigrationStrategyDetach  USBMigrationStrategy = "Detach"
+	USBMigrationStrategyIgnore  USBMigrationStrategy = "Ignore"
+)
+
+func GetUSBMigrationStrategy(vmi *VirtualMachineInstance) USBMigrationStrategy {
+	if val, ok := vmi.Annotations[USBMigrationStrategyAnn]; ok {
+		switch USBMigrationStrategy(val) {
+		case USBMigrationStrategyPrevent, USBMigrationStrategyDetach, USBMigrationStrategyIgnore:
+			return USBMigrationStrategy(val)
+		}
+	}
+	return USBMigrationStrategyIgnore
+}
+
 // VirtualMachineInstanceSpec is a description of a VirtualMachineInstance.
 type VirtualMachineInstanceSpec struct {
-
 	// If specified, indicates the pod's priority.
 	// If not specified, the pod priority will be default or zero if there is no
 	// default.
@@ -129,7 +155,7 @@ type VirtualMachineInstanceSpec struct {
 	//
 	// +optional
 	StartStrategy *StartStrategy `json:"startStrategy,omitempty"`
-	// Grace period observed after signalling a VirtualMachineInstance to stop after which the VirtualMachineInstance is force terminated.
+	// Grace period observed after signaling a VirtualMachineInstance to stop after which the VirtualMachineInstance is force terminated.
 	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
 	// List of volumes that can be mounted by disks belonging to the vmi.
 	// +kubebuilder:validation:MaxItems:=256
@@ -227,6 +253,10 @@ type VirtualMachineInstanceResourceClaim struct {
 	// Exactly one of ResourceClaimName and ResourceClaimTemplateName must
 	// be set.
 	ResourceClaimTemplateName *string `json:"resourceClaimTemplateName,omitempty"`
+	// Hotpluggable marks a claim that is attached to a running VMI through an attachment pod
+	// instead of the virt-launcher pod.
+	// +optional
+	Hotpluggable bool `json:"hotpluggable,omitempty"`
 }
 
 func (vmiSpec *VirtualMachineInstanceSpec) UnmarshalJSON(data []byte) error {
@@ -323,7 +353,7 @@ type VirtualMachineInstanceStatus struct {
 	// +optional
 	TopologyHints *TopologyHints `json:"topologyHints,omitempty"`
 
-	//VirtualMachineRevisionName is used to get the vm revision of the vmi when doing
+	// VirtualMachineRevisionName is used to get the vm revision of the vmi when doing
 	// an online vm snapshot
 	// +optional
 	VirtualMachineRevisionName string `json:"virtualMachineRevisionName,omitempty"`
@@ -360,12 +390,105 @@ type VirtualMachineInstanceStatus struct {
 	// +listType=atomic
 	// +optional
 	MigratedVolumes []StorageMigratedVolumeInfo `json:"migratedVolumes,omitempty"`
+	// DeviceStatus reflects the state of devices requested in spec.domain.devices. This is an optional field available
+	// only when DRA feature gate is enabled
+	// This field will only be populated if one of the feature-gates GPUsWithDRA or HostDevicesWithDRA is enabled.
+	// This feature is in alpha.
+	// +optional
+	DeviceStatus *DeviceStatus `json:"deviceStatus,omitempty"`
 
 	// ChangedBlockTracking represents the status of the changedBlockTracking
 	// +nullable
 	// +optional
 	ChangedBlockTracking *ChangedBlockTrackingStatus `json:"changedBlockTracking,omitempty" optional:"true"`
 }
+
+// DeviceStatus has the information of all devices allocated spec.domain.devices
+// +k8s:openapi-gen=true
+type DeviceStatus struct {
+	// GPUStatuses reflects the state of GPUs requested in spec.domain.devices.gpus
+	// +listType=atomic
+	// +optional
+	GPUStatuses []DeviceStatusInfo `json:"gpuStatuses,omitempty"`
+	// HostDeviceStatuses reflects the state of GPUs requested in spec.domain.devices.hostDevices
+	// DRA
+	// +listType=atomic
+	// +optional
+	HostDeviceStatuses []DeviceStatusInfo `json:"hostDeviceStatuses,omitempty"`
+}
+
+type DeviceStatusInfo struct {
+	// Name of the device as specified in spec.domain.devices.gpus.name or spec.domain.devices.hostDevices.name
+	Name    string       `json:"name"`
+	Address string       `json:"address,omitempty"`
+	Phase   DevicePhase  `json:"phase,omitempty"`
+	Reason  DeviceReason `json:"reason,omitempty"`
+	Message string       `json:"message,omitempty"`
+	// DeviceResourceClaimStatus reflects the DRA related information for the device
+	DeviceResourceClaimStatus *DeviceResourceClaimStatus `json:"deviceResourceClaimStatus,omitempty"`
+	Hotplug                   *HotplugDeviceStatus       `json:"hotplug,omitempty"`
+}
+
+// DeviceResourceClaimStatus has to be before SyncVMI call from virt-handler to virt-launcher
+type DeviceResourceClaimStatus struct {
+	// Name is the name of actual device on the host provisioned by the driver as reflected in resourceclaim.status
+	// +optional
+	Name *string `json:"name,omitempty"`
+	// ResourceClaimName is the name of the resource claims object used to provision this resource
+	// +optional
+	ResourceClaimName *string `json:"resourceClaimName,omitempty"`
+	// Attributes are properties of the device that could be used by kubevirt and other copmonents to learn more
+	// about the device, like pciAddress or mdevUUID
+	// +optional
+	Attributes *DeviceAttribute `json:"attributes,omitempty"`
+	// AllowMultipleAllocations is a flag to allow multiple allocations of the same device
+	AllowMultipleAllocations bool `json:"allowMultipleAllocations,omitempty"`
+	// BindsToNode is a flag to bind the device to the node
+	BindsToNode bool `json:"bindsToNode,omitempty"`
+}
+
+// DeviceAttribute must have exactly one field set.
+type DeviceAttribute struct {
+	// PCIAddress is the PCIe bus address of the allocated device
+	// +optional
+	PCIAddress *string `json:"pciAddress,omitempty"`
+	//MDevUUID is the mediated device uuid of the allocated device
+	// +optional
+	MDevUUID *string `json:"mDevUUID,omitempty"`
+	// USBAddress is the USB bus address of the allocated device
+	// +optional
+	USBAddress *USBAddress `json:"usbAddress,omitempty"`
+}
+
+type USBAddress struct {
+	// +required
+	Bus int64 `json:"bus"`
+	// +required
+	DeviceNumber int64 `json:"deviceNumber"`
+}
+
+// DevicePhase indicates the current phase of the hotplug process.
+type DevicePhase string
+
+const (
+	DevicePending         DevicePhase = "Pending"
+	DeviceAttachedToNode  DevicePhase = "AttachedToNode"
+	DeviceAttachedToPod   DevicePhase = "AttachedToPod"
+	DeviceReady           DevicePhase = "Ready"
+	DeviceDetaching       DevicePhase = "Detaching"
+	DeviceDetachedFromPod DevicePhase = "DettachedFromPod"
+)
+
+type DeviceReason string
+
+const (
+	HostDeviceAttachmentPodNotFound DeviceReason = "HostDeviceAttachmentPodNotFound"
+	HostDeviceAttachedToNodeReason  DeviceReason = "HostDeviceAttachedToNode"
+	HostDeviceAttachedToPodReason   DeviceReason = "HostDeviceAttachedToPod"
+	HostDeviceDetachedFromPodReason DeviceReason = "HostDeviceDetachedFromPod"
+	HostDeviceUnpluggedReason       DeviceReason = "HostDeviceUnplugged"
+	HostDeviceReadyReason           DeviceReason = "HostDeviceReady"
+)
 
 // StorageMigratedVolumeInfo tracks the information about the source and destination volumes during the volume migration
 type StorageMigratedVolumeInfo struct {
@@ -483,6 +606,13 @@ type HotplugVolumeStatus struct {
 	AttachPodUID types.UID `json:"attachPodUID,omitempty"`
 }
 
+type HotplugDeviceStatus struct {
+	// AttachPodName is the name of the pod used to attach the device to the node.
+	AttachPodName string `json:"attachPodName,omitempty"`
+	// AttachPodUID is the UID of the pod used to attach the device to the node.
+	AttachPodUID types.UID `json:"attachPodUID,omitempty"`
+}
+
 // ContainerDiskInfo shows info about the containerdisk
 type ContainerDiskInfo struct {
 	// +kubebuilder:validation:Format:=int64
@@ -569,6 +699,25 @@ func (v *VirtualMachineInstance) IsCPUDedicated() bool {
 	return v.Spec.Domain.CPU != nil && v.Spec.Domain.CPU.DedicatedCPUPlacement
 }
 
+// IsCPUFractioned checks if CPU fraction requests has been requested.
+func (v *VirtualMachineInstance) IsCPUFractioned() bool {
+	_, hasFraction := v.Annotations[CPUResourcesRequestsFraction]
+	return v.Spec.Domain.CPU != nil && hasFraction
+}
+
+// HasCPUResourcesConstraints checks if CPU resources constraints are specified in VMI spec.
+// Note: That was an old non-hotplug version. We should not break it with "auto CPU constraints".
+func (v *VirtualMachineInstance) HasCPUResourcesConstraints() bool {
+	resources := v.Spec.Domain.Resources
+	return !resources.Requests.Cpu().IsZero() && !resources.Limits.Cpu().IsZero()
+}
+
+// IsCPUGuaranteed checks if CPU resources are guaranteed with fraction 100.
+func (v *VirtualMachineInstance) IsCPUGuaranteed() bool {
+	cpuFraction := v.Annotations[CPUResourcesRequestsFraction]
+	return v.Spec.Domain.CPU != nil && cpuFraction == "100"
+}
+
 func (v *VirtualMachineInstance) IsBootloaderEFI() bool {
 	return v.Spec.Domain.Firmware != nil && v.Spec.Domain.Firmware.Bootloader != nil &&
 		v.Spec.Domain.Firmware.Bootloader.EFI != nil
@@ -651,10 +800,9 @@ func (v *VirtualMachineInstance) IsMigrationCompleted() bool {
 // happen when both sides have synchronized at least once. For 'local' migrations this returns true if the
 // migration state is not nil. Essentially this happens after the migration resource is created.
 func (v *VirtualMachineInstance) IsMigrationSynchronized(migration *VirtualMachineInstanceMigration) bool {
-
 	if migration.IsDecentralized() {
-		return v.Status.MigrationState != nil && v.Status.MigrationState.SourceState != nil &&
-			v.Status.MigrationState.TargetState != nil &&
+		return v.Status.MigrationState != nil && v.Status.MigrationState.VMIMConfigurationOptions != nil &&
+			v.Status.MigrationState.SourceState != nil && v.Status.MigrationState.TargetState != nil &&
 			v.Status.MigrationState.SourceState.MigrationUID != "" &&
 			v.Status.MigrationState.TargetState.MigrationUID != ""
 	} else {
@@ -668,17 +816,27 @@ func (v *VirtualMachineInstance) IsTargetPreparing(migration *VirtualMachineInst
 			v.Status.MigrationState.TargetState.Pod != "" &&
 			v.Status.MigrationState.TargetState.Node != ""
 	} else {
-		return v.Status.MigrationState != nil && v.Status.MigrationState.MigrationUID == migration.UID &&
-			v.Status.MigrationState.TargetNode != ""
+		return v.Status.MigrationState != nil && v.Status.MigrationState.VMIMConfigurationOptions != nil &&
+			v.Status.MigrationState.MigrationUID == migration.UID && v.Status.MigrationState.TargetNode != ""
 	}
 }
 
+// IsDecentralizedMigration reports whether this VMI is participating in a
+// decentralized live migration. SyncAddress on SourceState/TargetState is only
+// populated for decentralized migrations; local migrations never set it.
+//
+// Historically this used SyncAddress XOR (exactly one side set), which only
+// matches the pre-sync handshake. Once both sides have published a SyncAddress,
+// XOR becomes false and callers incorrectly treat a still-decentralized VMI as
+// local (for example skipping the source Succeeded transition after handoff).
+// Presence of either SyncAddress is the durable signal for the full lifetime
+// until SourceState/TargetState are cleared on the target after success.
 func (v *VirtualMachineInstance) IsDecentralizedMigration() bool {
 	return v.Status.MigrationState != nil &&
 		v.Status.MigrationState.TargetState != nil &&
 		v.Status.MigrationState.SourceState != nil &&
-		((v.Status.MigrationState.SourceState.SyncAddress == nil && v.Status.MigrationState.TargetState.SyncAddress != nil) ||
-			(v.Status.MigrationState.SourceState.SyncAddress != nil && v.Status.MigrationState.TargetState.SyncAddress == nil))
+		(v.Status.MigrationState.SourceState.SyncAddress != nil ||
+			v.Status.MigrationState.TargetState.SyncAddress != nil)
 }
 
 type VirtualMachineInstanceConditionType string
@@ -738,6 +896,20 @@ const (
 
 	// VirtualMachineInstanceSoftwareEmulation indicates the VM is running with software emulation
 	VirtualMachineInstanceSoftwareEmulation VirtualMachineInstanceConditionType = "SoftwareEmulation"
+
+	// Indicates that the VMI has affinity or nodeSelector changes
+	VirtualMachineInstanceNodePlacementNotMatched VirtualMachineInstanceConditionType = "NodePlacementNotMatched"
+
+	// Indicates whether the cluster has a node the VMI can be migrated to according to the node
+	// placement rules of the VirtualMachine
+	VirtualMachineInstanceMigrationTargetAvailable VirtualMachineInstanceConditionType = "MigrationTargetAvailable"
+
+	// Indicates that the VMI domain shut off before the guest OS could boot,
+	// typically caused by the absence of a bootable device.
+	VirtualMachineInstanceBootFailed VirtualMachineInstanceConditionType = "BootFailed"
+
+	// Indicates that the pod is being resized
+	VirtualMachineInstancePodResourceResizeInProgress VirtualMachineInstanceConditionType = "PodResourceResizeInProgress"
 )
 
 // These are valid reasons for VMI conditions.
@@ -768,13 +940,21 @@ const (
 	VirtualMachineInstanceReasonPRNotMigratable = "PersistentReservationNotLiveMigratable"
 	// Reason means that VMI is not decentralized live migratable, the reason is specified in the condition message
 	VirtualMachineInstanceReasonDecentralizedNotMigratable = "DecentralizedNotLiveMigratable"
+	// Reason means that VMI is not live migratable because no node in the cluster matches the node
+	// placement rules of the VirtualMachine
+	VirtualMachineInstanceReasonNoMigrationTarget = "NoMigrationTargetAvailable"
+	// Reason means that the cluster has a node the VMI can be migrated to
+	VirtualMachineInstanceReasonMigrationTargetAvailable = "MigrationTargetAvailable"
+	// Reason means that the nodes matching the node placement rules of the VirtualMachine are not
+	// available at the moment: they are excluded from scheduling or do not run the virtualization
+	VirtualMachineInstanceReasonMigrationTargetUnavailable = "MigrationTargetUnavailable"
 	// Reason means that not all of the VMI's DVs are ready
 	VirtualMachineInstanceReasonNotAllDVsReady = "NotAllDVsReady"
 	// Reason means that all of the VMI's DVs are bound and ready
 	VirtualMachineInstanceReasonAllDVsReady = "AllDVsReady"
 	// Indicates a generic reason that the VMI isn't migratable and more details are specified in the condition message.
 	VirtualMachineInstanceReasonNotMigratable = "NotMigratable"
-	// Reason means that the volume update change was cancelled
+	// Reason means that the volume update change was canceled
 	VirtualMachineInstanceReasonVolumesChangeCancellation = "VolumesChangeCancellation"
 
 	// Indicates that automatic migration is required due to a change made to a running VM
@@ -785,6 +965,19 @@ const (
 
 	// Indicates that an eviction has been requested for the VMI
 	VirtualMachineInstanceReasonEvictionRequested = "EvictionRequested"
+	// Indicates that the VMI is being resized
+	VirtualMachineInstanceReasonPodResizePending = "PodResizePending"
+	// Indicates that the VMI has been resized
+	VirtualMachineInstanceReasonPodResizeInProgress = "PodResizeInProgress"
+	// Indicates that the VMI resize has completed
+	VirtualMachineInstanceReasonPodResizeCompleted = "PodResizeCompleted"
+)
+
+const (
+	// VirtualMachineInstanceInPlaceResizeInProgressAnn is the annotation that is used to indicate that the VMI is in-place resizing
+	VirtualMachineInstanceInPlaceResizeInProgressAnn = "kubevirt.io/in-place-resize-in-progress"
+	// VirtualMachineInstanceDisableInPlaceResizeAnn is the annotation that is used to indicate that the VMI should not be in-place resized
+	VirtualMachineInstanceDisableInPlaceResizeAnn = "kubevirt.io/disable-in-place-resize"
 )
 
 const (
@@ -819,6 +1012,38 @@ const (
 	VirtualMachineInstanceDecentralizedMigrationBlocked VirtualMachineInstanceMigrationConditionType = "decentralizedMigrationBlocked"
 	// VirtualMachineInstanceMigrationBlockedByBackup indicates that migration is waiting for backup to complete or abort
 	VirtualMachineInstanceMigrationBlockedByBackup VirtualMachineInstanceMigrationConditionType = "migrationBlockedByBackup"
+	VirtualMachineInstanceMigrationFailed          VirtualMachineInstanceMigrationConditionType = "migrationFailed"
+	// VirtualMachineInstanceMigrationConcurrencyLimitReached is set on a pending migration
+	// whose target pod cannot be scheduled yet because a cluster-wide or per-node outbound
+	// migration concurrency limit is currently taken. It makes the reason observable instead
+	// of leaving the migration silently pending.
+	VirtualMachineInstanceMigrationConcurrencyLimitReached VirtualMachineInstanceMigrationConditionType = "MigrationConcurrencyLimitReached"
+)
+
+const (
+	VirtualMachineInstanceMigrationFailedReasonVMIDoesNotExist                                    string = "VMIDoesNotExist"
+	VirtualMachineInstanceMigrationFailedReasonVMIIsShutdown                                      string = "VMIIsShutdown"
+	VirtualMachineInstanceMigrationFailedReasonTargetPodWasDeletedBecauseTimeoutExceeded          string = "TargetPodWasDeletedBecauseTimeoutExceeded"
+	VirtualMachineInstanceMigrationFailedReasonTargetPodShutdownDuringMigration                   string = "TargetPodShutdownDuringMigration"
+	VirtualMachineInstanceMigrationFailedReasonTargetPodDisappearedDuringMigration                string = "TargetPodDisappearedDuringMigration"
+	VirtualMachineInstanceMigrationFailedReasonMigrationStateClearedDuringMigration               string = "MigrationStateClearedDuringMigration"
+	VirtualMachineInstanceMigrationFailedReasonMigrationStateWasTakenOverByAnotherMigrationObject string = "MigrationStateWasTakenOverByAnotherMigrationObject"
+	VirtualMachineInstanceMigrationFailedReasonSourceNodeReportedMigrationFailed                  string = "SourceNodeReportedMigrationFailed"
+	VirtualMachineInstanceMigrationFailedReasonTargetAttachmentPodShutdownDuringMigration         string = "TargetAttachmentPodShutdownDuringMigration"
+	VirtualMachineInstanceMigrationFailedReasonVolumeMigrationCanceled                            string = "VolumeMigrationCanceled"
+)
+
+// Machine-readable reasons for the VirtualMachineInstanceMigrationConcurrencyLimitReached
+// condition, so consumers can tell which limit blocks the migration without parsing the message.
+const (
+	VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonCluster      string = "ClusterMigrationLimitReached"
+	VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonOutboundNode string = "OutboundNodeMigrationLimitReached"
+	// The reasons below are set on a migration that has prepared its target and waits for an
+	// active migration slot before it starts transferring memory.
+	VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonActiveOutboundNode string = "ActiveOutboundNodeMigrationLimitReached"
+	VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonActiveInboundNode  string = "ActiveInboundNodeMigrationLimitReached"
+	VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonActiveNode         string = "ActiveNodeMigrationLimitReached"
+	VirtualMachineInstanceMigrationConcurrencyLimitReachedReasonActiveCluster      string = "ActiveClusterMigrationLimitReached"
 )
 
 type VirtualMachineInstanceCondition struct {
@@ -943,6 +1168,10 @@ type VirtualMachineInstanceCommonMigrationState struct {
 	DomainNamespace *string `json:"domainNamespace,omitempty"`
 	// The ip address/fqdn:port combination to use to synchronize the VMI with the target.
 	SyncAddress *string `json:"syncAddress,omitempty"`
+	// SyncPin is the pin (sha256 of the public key) of the synchronization controller key of this side, generated for this migration.
+	SyncPin string `json:"syncPin,omitempty"`
+	// ProxyPin is the pin (sha256 of the public key) of the migration proxy key of this side, generated for this migration.
+	ProxyPin string `json:"proxyPin,omitempty"`
 	// If the VMI being migrated uses persistent features (backend-storage), its source PVC name is saved here
 	PersistentStatePVCName *string `json:"persistentStatePVCName,omitempty"`
 	// SELinuxContext is the actual SELinux context of the pod
@@ -988,6 +1217,20 @@ type VirtualMachineInstanceMigrationTargetState struct {
 type MigrationConfigSource string
 
 // +k8s:openapi-gen=true
+type VirtualMachineInstanceMigrationTransferStatus struct {
+	// DataTotalBytes is the total amount of migration data reported by the source runtime.
+	DataTotalBytes *uint64 `json:"dataTotalBytes,omitempty"`
+	// DataProcessedBytes is the amount of migration data already processed by the source runtime.
+	DataProcessedBytes *uint64 `json:"dataProcessedBytes,omitempty"`
+	// DataRemainingBytes is the amount of migration data still remaining on the source runtime.
+	DataRemainingBytes *uint64 `json:"dataRemainingBytes,omitempty"`
+	// Iteration is the current migration iteration reported by the source runtime.
+	Iteration *uint32 `json:"iteration,omitempty"`
+	// AutoConvergeThrottle is the current auto-converge throttle reported by the source runtime.
+	AutoConvergeThrottle *uint32 `json:"autoConvergeThrottle,omitempty"`
+}
+
+// +k8s:openapi-gen=true
 type VirtualMachineInstanceMigrationState struct {
 	// The time the migration action began
 	// +nullable
@@ -1029,10 +1272,19 @@ type VirtualMachineInstanceMigrationState struct {
 	MigrationUID types.UID `json:"migrationUid,omitempty"`
 	// Lets us know if the vmi is currently running pre or post copy migration
 	Mode MigrationMode `json:"mode,omitempty"`
+	// TransferStatus contains migration transfer details reported by the source runtime.
+	TransferStatus *VirtualMachineInstanceMigrationTransferStatus `json:"transferStatus,omitempty"`
 	// Name of the migration policy. If string is empty, no policy is matched
 	MigrationPolicyName *string `json:"migrationPolicyName,omitempty"`
 	// Migration configurations to apply
 	VMIMConfigurationOptions *VMIMConfigurationOptions `json:"migrationConfiguration,omitempty"`
+	// TransferPermitRequired is set by virt-controller when it hands the migration off to
+	// the target with an active migration limit configured. The source then does not
+	// start transferring memory before TransferPermitted is set.
+	TransferPermitRequired bool `json:"transferPermitRequired,omitempty"`
+	// TransferPermitted is set by virt-controller once the migration fits the active
+	// migration limits.
+	TransferPermitted bool `json:"transferPermitted,omitempty"`
 	// If the VMI requires dedicated CPUs, this field will
 	// hold the dedicated CPU set on the target node
 	// +listType=atomic
@@ -1054,6 +1306,18 @@ type VirtualMachineInstanceMigrationState struct {
 	// TargetMemoryOverhead is the memory overhead of the target virt-launcher pod
 	// +optional
 	TargetMemoryOverhead *resource.Quantity `json:"targetMemoryOverhead,omitempty"`
+
+	// DowntimeMilliseconds is how long the guest was actually paused by this
+	// migration, as reported by the destination once it completed. It is the
+	// outcome a downtime target is set against.
+	//
+	// A migration that failed or was aborted leaves it unset rather than zero: a
+	// reported zero would read as "the guest was never paused".
+	DowntimeMilliseconds *uint64 `json:"downtimeMilliseconds,omitempty"`
+	// DowntimeWithoutNetworkMilliseconds is the paused time excluding what was
+	// spent transferring over the network. The gap to the total downtime is the
+	// part a faster or less congested path would remove.
+	DowntimeWithoutNetworkMilliseconds *uint64 `json:"downtimeWithoutNetworkMilliseconds,omitempty"`
 }
 
 type MigrationAbortStatus string
@@ -1099,7 +1363,7 @@ type VirtualMachineInstancePhase string
 
 // These are the valid statuses of pods.
 const (
-	//When a VirtualMachineInstance Object is first initialized and no phase, or Pending is present.
+	// When a VirtualMachineInstance Object is first initialized and no phase, or Pending is present.
 	VmPhaseUnset VirtualMachineInstancePhase = ""
 	// Pending means the VirtualMachineInstance has been accepted by the system.
 	Pending VirtualMachineInstancePhase = "Pending"
@@ -1127,6 +1391,7 @@ const (
 	// VGADisplayForEFIGuestsX86Annotation when set, x86 EFI guests will be started with VGA display instead of Bochs
 	VGADisplayForEFIGuestsX86Annotation string = "kubevirt.io/vga-display-efi-x86"
 )
+
 const (
 	// AppLabel and AppName labels marks resources that belong to KubeVirt. An optional value
 	// may indicate which specific KubeVirt component a resource belongs to.
@@ -1173,6 +1438,21 @@ const (
 	// Machine Instance migration job. Needed because with CRDs we can't use field
 	// selectors. Used on VirtualMachineInstance.
 	MigrationTargetNodeNameLabel string = "kubevirt.io/migrationTargetNodeName"
+	// A special label allows setting the priority of pod for cilium relative to other pods with the same IP address.
+	// Network traffic will be directed to the pod with the higher priority.
+	// Absence of the label means the lowest priority (pod with a network priority label is more prioritized than a pod without a label).
+	// The lower the numerical value, the higher the priority.
+	NetworkPriorityLabel string = "network.deckhouse.io/pod-common-ip-priority"
+	// A special label that excludes the pod from resource quota calculations.
+	// Used during migration to allow target pod creation without quota restrictions.
+	ResourceQuotaExclusionLabel string = "resource-quota-overrides.deckhouse.io/ignore"
+	// A special label that apply deckhouse policies on system Pods in user namespaces:
+	// forbid deletion, exec, connect for non-system users.
+	HeritageLabel string = "heritage"
+	HeritageValue string = "deckhouse"
+	// A special annotation through which information is passed from virt-launcher to virt-handler indicating
+	// that the virtual machine has been suspended for offline migration.
+	VirtualMachineSuspendedMigratedAnnotation string = "kubevirt.io/vm-suspended-migrated"
 	// This annotation indicates that a migration is the result of an
 	// automated evacuation
 	EvacuationMigrationAnnotation string = "kubevirt.io/evacuationMigration"
@@ -1212,13 +1492,13 @@ const (
 	ManagedByLabelOperatorValue    = "virt-operator"
 	ManagedByLabelOperatorOldValue = "kubevirt-operator"
 	// This annotation represents the kubevirt version for an install strategy configmap.
-	InstallStrategyVersionAnnotation = "kubevirt.io/install-strategy-version"
+	InstallStrategyVersionAnnotation = "install.internal.virtualization.deckhouse.io/install-strategy-version"
 	// This annotation represents the kubevirt registry used for an install strategy configmap.
-	InstallStrategyRegistryAnnotation = "kubevirt.io/install-strategy-registry"
+	InstallStrategyRegistryAnnotation = "install.internal.virtualization.deckhouse.io/install-strategy-registry"
 	// This annotation represents the kubevirt deployment identifier used for an install strategy configmap.
-	InstallStrategyIdentifierAnnotation = "kubevirt.io/install-strategy-identifier"
-	// This annotation shows the enconding used for the manifests in the Install Strategy ConfigMap.
-	InstallStrategyConfigMapEncoding = "kubevirt.io/install-strategy-cm-encoding"
+	InstallStrategyIdentifierAnnotation = "install.internal.virtualization.deckhouse.io/install-strategy-identifier"
+	// This annotation shows the encoding used for the manifests in the Install Strategy ConfigMap.
+	InstallStrategyConfigMapEncoding = "install.internal.virtualization.deckhouse.io/install-strategy-cm-encoding"
 	// This annotation is a hash of all customizations that live under spec.CustomizeComponents
 	KubeVirtCustomizeComponentAnnotationHash = "kubevirt.io/customizer-identifier"
 	// This annotation represents the kubevirt generation that was used to create a resource
@@ -1231,7 +1511,7 @@ const (
 	MemoryOverheadAnnotationBytes string = "kubevirt.io/memory-overhead-bytes"
 
 	// This label indicates the object is a part of the install strategy retrieval process.
-	InstallStrategyLabel = "kubevirt.io/install-strategy"
+	InstallStrategyLabel = "install.internal.virtualization.deckhouse.io/install-strategy"
 
 	// Set by virt-operator to coordinate component deletion
 	VirtOperatorComponentFinalizer string = "kubevirt.io/virtOperatorFinalizer"
@@ -1299,6 +1579,11 @@ const (
 
 	// This annotation is used to mark a VMI as a migration target, and to start a receiver pod.
 	CreateMigrationTarget = "kubevirt.io/create-migration-target"
+	// MigrationPeerSyncPinAnnotation pins the peer synchronization key for this migration.
+	MigrationPeerSyncPinAnnotation = "kubevirt.io/migration-peer-sync-pin"
+	// MigrationPeerSyncAddressAnnotation overrides the synchronization address exchanged in VMI status.
+	MigrationPeerSyncAddressAnnotation = "kubevirt.io/migration-peer-sync-address"
+
 	// This annotation is to keep virt launcher container alive when an VMI encounters a failure for debugging purpose
 	KeepLauncherAfterFailureAnnotation string = "kubevirt.io/keep-launcher-alive-after-failure"
 
@@ -1513,6 +1798,20 @@ const (
 	AllowAccessClusterServicesNPLabel string = "np.kubevirt.io/allow-access-cluster-services"
 )
 
+const (
+	// VCPUTopologyDynamicCoresAnnotation annotation indicates "distributed by sockets" or "dynamic cores number" VCPU topology.
+	VCPUTopologyDynamicCoresAnnotation = "internal.virtualization.deckhouse.io/vcpu-topology-dynamic-cores"
+
+	CPUResourcesRequestsFraction = "internal.virtualization.deckhouse.io/cpu-resources-requests-fraction"
+
+	// SpiceAnnotation marks a VirtualMachineInstance whose domain must carry the SPICE
+	// display. The platform sets it from spec.spice.enabled of the VirtualMachine; it
+	// is read both when the domain is built and when the memory overhead of the
+	// launcher pod is calculated, which is why it lives here rather than in either
+	// package.
+	SpiceAnnotation = "internal.virtualization.deckhouse.io/spice"
+)
+
 func NewVMI(name string, uid types.UID) *VirtualMachineInstance {
 	return &VirtualMachineInstance{
 		Spec: VirtualMachineInstanceSpec{},
@@ -1557,7 +1856,7 @@ func NewVMIReferenceFromName(name string) *VirtualMachineInstance {
 	return NewVMIReferenceFromNameWithNS(k8sv1.NamespaceDefault, name)
 }
 
-func NewVMIReferenceFromNameWithNS(namespace string, name string) *VirtualMachineInstance {
+func NewVMIReferenceFromNameWithNS(namespace, name string) *VirtualMachineInstance {
 	vmi := &VirtualMachineInstance{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -1569,7 +1868,7 @@ func NewVMIReferenceFromNameWithNS(namespace string, name string) *VirtualMachin
 	return vmi
 }
 
-func NewVMIReferenceWithUUID(namespace string, name string, uuid types.UID) *VirtualMachineInstance {
+func NewVMIReferenceWithUUID(namespace, name string, uuid types.UID) *VirtualMachineInstance {
 	vmi := NewVMIReferenceFromNameWithNS(namespace, name)
 	vmi.UID = uuid
 	return vmi
@@ -1580,7 +1879,7 @@ type VMISelector struct {
 	Name string `json:"name" valid:"required"`
 }
 
-func NewVMReferenceFromNameWithNS(namespace string, name string) *VirtualMachine {
+func NewVMReferenceFromNameWithNS(namespace, name string) *VirtualMachine {
 	vm := &VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -1960,7 +2259,7 @@ func (vm *VirtualMachine) RunStrategy() (VirtualMachineRunStrategy, error) {
 	}
 	RunStrategy := RunStrategyHalted
 	if vm.Spec.Running != nil {
-		if (*vm.Spec.Running) == true {
+		if *vm.Spec.Running {
 			RunStrategy = RunStrategyAlways
 		}
 	} else if vm.Spec.RunStrategy != nil {
@@ -2128,6 +2427,10 @@ type VirtualMachineStatus struct {
 	// hotplug on an active running VMI.
 	// +listType=atomic
 	VolumeRequests []VirtualMachineVolumeRequest `json:"volumeRequests,omitempty" optional:"true"`
+	// ResourceClaimRequests indicates a list of resource claims add or remove from the VMI template and
+	// hotplug on an active running VMI.
+	// +listType=atomic
+	ResourceClaimRequests []VirtualMachineResourceClaimRequest `json:"resourceClaimRequests,omitempty" optional:"true"`
 
 	// VolumeSnapshotStatuses indicates a list of statuses whether snapshotting is
 	// supported by each volume.
@@ -2292,6 +2595,14 @@ type VolumeSnapshotStatus struct {
 	Reason string `json:"reason,omitempty" optional:"true"`
 }
 
+type VirtualMachineResourceClaimRequest struct {
+	// AddResourceClaimOptions when set indicates a resource claim should be added.
+	// The details within this field specify how to add the resource claim
+	AddResourceClaimOptions *AddResourceClaimOptions `json:"addResourceClaimOptions,omitempty" optional:"true"`
+	// RemoveResourceClaimOptions when set indicates a resource claim should be removed.
+	// The details within this field specify how to remove the resource claim
+	RemoveResourceClaimOptions *RemoveResourceClaimOptions `json:"removeResourceClaimOptions,omitempty" optional:"true"`
+}
 type VirtualMachineVolumeRequest struct {
 	// AddVolumeOptions when set indicates a volume should be added. The details
 	// within this field specify how to add the volume
@@ -2379,7 +2690,7 @@ const (
 	CacheWriteBack DriverCache = "writeback"
 
 	// IOThreads - User mode based threads with a shared lock that perform I/O tasks. Can impact performance but offers
-	// more predictable behaviour. This method is also takes fewer CPU cycles to submit I/O requests.
+	// more predictable behavior. This method is also takes fewer CPU cycles to submit I/O requests.
 	IOThreads DriverIO = "threads"
 	// IONative - Kernel native I/O tasks (AIO) offer a better performance but can block the VM if the file is not fully
 	// allocated so this method recommended only when the backing file/disk/etc is fully preallocated.
@@ -3025,6 +3336,37 @@ type AddVolumeOptions struct {
 	DryRun []string `json:"dryRun,omitempty"`
 }
 
+type AddResourceClaimOptions struct {
+	// Name represents the name that will be used to map the
+	// device to the corresponding resource claim. This overrides any name
+	// that is set in the Device struct itself.
+	Name string `json:"name"`
+	// HostDevice represents the host device that will be plugged into the running VMI
+	HostDevice *HostDevice `json:"hostDevice"`
+	// ResourceClaim represents the resource claim to map to the host device
+	ResourceClaim *VirtualMachineInstanceResourceClaim `json:"resourceClaim"`
+	// When present, indicates that modifications should not be
+	// persisted. An invalid or unrecognized dryRun directive will
+	// result in an error response and no further processing of the
+	// request. Valid values are:
+	// - All: all dry run stages will be processed
+	// +optional
+	// +listType=atomic
+	DryRun []string `json:"dryRun,omitempty"`
+}
+
+type RemoveResourceClaimOptions struct {
+	Name string `json:"name"`
+	// When present, indicates that modifications should not be
+	// persisted. An invalid or unrecognized dryRun directive will
+	// result in an error response and no further processing of the
+	// request. Valid values are:
+	// - All: all dry run stages will be processed
+	// +optional
+	// +listType=atomic
+	DryRun []string `json:"dryRun,omitempty"`
+}
+
 type ScreenshotOptions struct {
 	MoveCursor bool `json:"moveCursor"`
 }
@@ -3065,14 +3407,14 @@ type RateLimiter struct {
 
 // RESTClientConfiguration allows configuring certain aspects of the k8s rest client.
 type RESTClientConfiguration struct {
-	//RateLimiter allows selecting and configuring different rate limiters for the k8s client.
+	// RateLimiter allows selecting and configuring different rate limiters for the k8s client.
 	RateLimiter *RateLimiter `json:"rateLimiter,omitempty"`
 }
 
 // ReloadableComponentConfiguration holds all generic k8s configuration options which can
 // be reloaded by components without requiring a restart.
 type ReloadableComponentConfiguration struct {
-	//RestClient can be used to tune certain aspects of the k8s client in use.
+	// RestClient can be used to tune certain aspects of the k8s client in use.
 	RestClient *RESTClientConfiguration `json:"restClient,omitempty"`
 }
 
@@ -3495,7 +3837,7 @@ type VMIMConfigurationOptions struct {
 	BandwidthPerMigration *resource.Quantity `json:"bandwidthPerMigration,omitempty"`
 	// CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.
 	// If the timeout is reached, the migration will be either paused, switched
-	// to post-copy or cancelled depending on other settings. Defaults to 150
+	// to post-copy or canceled depending on other settings. Defaults to 150
 	CompletionTimeoutPerGiB *int64 `json:"completionTimeoutPerGiB,omitempty"`
 	// MaxDowntimeMs specifies the maximum tolerable downtime (in milliseconds) during switchover.
 	// Defaults to 900
@@ -3504,7 +3846,7 @@ type VMIMConfigurationOptions struct {
 	MaxDowntimeMs *uint64 `json:"maxDowntimeMs,omitempty"`
 	// ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.
 	// Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is
-	// then considered stuck and therefore cancelled. Defaults to 150
+	// then considered stuck and therefore canceled. Defaults to 150
 	ProgressTimeout *int64 `json:"progressTimeout,omitempty"`
 	// UtilityVolumesTimeout is the maximum number of seconds a migration can wait in Pending state
 	// for utility volumes to be detached. If utility volumes are still present after this timeout,
@@ -3552,6 +3894,22 @@ type MigrationConfiguration struct {
 	// ParallelMigrationsPerCluster is the total number of concurrent live migrations
 	// allowed cluster-wide. Defaults to 5
 	ParallelMigrationsPerCluster *uint32 `json:"parallelMigrationsPerCluster,omitempty"`
+	// ActiveOutboundMigrationsPerNode is the maximum number of live migrations that transfer
+	// memory from a node at the same time. A migration that has prepared its target waits
+	// for a free slot before it starts transferring. Not limited when unset.
+	ActiveOutboundMigrationsPerNode *uint32 `json:"activeOutboundMigrationsPerNode,omitempty"`
+	// ActiveInboundMigrationsPerNode is the maximum number of live migrations that transfer
+	// memory to a node at the same time. Not limited when unset.
+	ActiveInboundMigrationsPerNode *uint32 `json:"activeInboundMigrationsPerNode,omitempty"`
+	// ActiveMigrationsPerNode is the maximum number of live migrations that transfer memory
+	// to or from a node at the same time, in any direction. When set, it replaces
+	// ActiveOutboundMigrationsPerNode and ActiveInboundMigrationsPerNode.
+	ActiveMigrationsPerNode *uint32 `json:"activeMigrationsPerNode,omitempty"`
+	// ActiveMigrationsPerCluster is the maximum number of live migrations that transfer
+	// memory in the whole cluster at the same time. Unlike ParallelMigrationsPerCluster, it
+	// does not count migrations that wait for their turn with a prepared target. Not
+	// limited when unset.
+	ActiveMigrationsPerCluster *uint32 `json:"activeMigrationsPerCluster,omitempty"`
 	// AllowAutoConverge allows the platform to compromise performance/availability of VMIs to
 	// guarantee successful VMI live migrations. Defaults to false
 	AllowAutoConverge *bool `json:"allowAutoConverge,omitempty"`
@@ -3560,7 +3918,7 @@ type MigrationConfiguration struct {
 	BandwidthPerMigration *resource.Quantity `json:"bandwidthPerMigration,omitempty"`
 	// CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take.
 	// If the timeout is reached, the migration will be either paused, switched
-	// to post-copy or cancelled depending on other settings. Defaults to 150
+	// to post-copy or canceled depending on other settings. Defaults to 150
 	CompletionTimeoutPerGiB *int64 `json:"completionTimeoutPerGiB,omitempty"`
 	// MaxDowntimeMs specifies the maximum tolerable downtime (in milliseconds) during switchover.
 	// Defaults to 900
@@ -3569,7 +3927,7 @@ type MigrationConfiguration struct {
 	MaxDowntimeMs *uint64 `json:"maxDowntimeMs,omitempty"`
 	// ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress.
 	// Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is
-	// then considered stuck and therefore cancelled. Defaults to 150
+	// then considered stuck and therefore canceled. Defaults to 150
 	ProgressTimeout *int64 `json:"progressTimeout,omitempty"`
 	// UtilityVolumesTimeout is the maximum number of seconds a migration can wait in Pending state
 	// for utility volumes to be detached. If utility volumes are still present after this timeout,
@@ -3853,8 +4211,7 @@ const (
 )
 
 // GuestAgentPing configures the guest-agent based ping probe
-type GuestAgentPing struct {
-}
+type GuestAgentPing struct{}
 
 type ProfilerResult struct {
 	PprofData map[string][]byte `json:"pprofData,omitempty"`

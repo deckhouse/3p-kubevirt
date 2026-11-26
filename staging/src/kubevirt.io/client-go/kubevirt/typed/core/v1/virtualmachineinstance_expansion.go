@@ -32,7 +32,10 @@ import (
 	"kubevirt.io/client-go/log"
 )
 
-const vmiSubresourceURL = "/apis/subresources.kubevirt.io/%s"
+const (
+	vmiSubresourceURL               = "/apis/subresources.kubevirt.io/%s"
+	vmiSubresourceVirtualizationURL = "/apis/subresources.virtualization.deckhouse.io/v1alpha2" // v1alpha2/namespaces/%s/virtualmachines/%s/%s
+)
 
 type SerialConsoleOptions struct {
 	ConnectionTimeout time.Duration
@@ -58,6 +61,8 @@ type VirtualMachineInstanceExpansion interface {
 	ObjectGraph(ctx context.Context, name string, objectGraphOptions *v1.ObjectGraphOptions) (v1.ObjectGraphNode, error)
 	AddVolume(ctx context.Context, name string, addVolumeOptions *v1.AddVolumeOptions) error
 	RemoveVolume(ctx context.Context, name string, removeVolumeOptions *v1.RemoveVolumeOptions) error
+	AddResourceClaim(ctx context.Context, name string, addResourceClaimOptions *v1.AddResourceClaimOptions) error
+	RemoveResourceClaim(ctx context.Context, name string, removeResourceClaimOptions *v1.RemoveResourceClaimOptions) error
 	VSOCK(name string, options *v1.VSOCKOptions) (StreamInterface, error)
 	SEVFetchCertChain(ctx context.Context, name string) (v1.SEVPlatformInfo, error)
 	SEVQueryLaunchMeasurement(ctx context.Context, name string) (v1.SEVMeasurementInfo, error)
@@ -344,9 +349,9 @@ func (c *virtualMachineInstances) AddVolume(ctx context.Context, name string, ad
 	}
 
 	return c.GetClient().Put().
-		AbsPath(fmt.Sprintf(vmiSubresourceURL, v1.ApiStorageVersion)).
+		AbsPath(vmiSubresourceVirtualizationURL).
 		Namespace(c.GetNamespace()).
-		Resource("virtualmachineinstances").
+		Resource("virtualmachines").
 		Name(name).
 		SubResource("addvolume").
 		Body(body).
@@ -361,9 +366,9 @@ func (c *virtualMachineInstances) RemoveVolume(ctx context.Context, name string,
 	}
 
 	return c.GetClient().Put().
-		AbsPath(fmt.Sprintf(vmiSubresourceURL, v1.ApiStorageVersion)).
+		AbsPath(vmiSubresourceVirtualizationURL).
 		Namespace(c.GetNamespace()).
-		Resource("virtualmachineinstances").
+		Resource("virtualmachines").
 		Name(name).
 		SubResource("removevolume").
 		Body(body).
@@ -449,7 +454,41 @@ func (c *virtualMachineInstances) EvacuateCancel(ctx context.Context, name strin
 		Namespace(c.GetNamespace()).
 		Resource("virtualmachineinstances").
 		Name(name).
-		SubResource("evacuate", "cancel").
+		SubResource("evacuatecancel").
+		Body(body).
+		Do(ctx).
+		Error()
+}
+
+func (c *virtualMachineInstances) AddResourceClaim(ctx context.Context, name string, addResourceClaimOptions *v1.AddResourceClaimOptions) error {
+	body, err := json.Marshal(addResourceClaimOptions)
+	if err != nil {
+		return err
+	}
+
+	return c.GetClient().Put().
+		AbsPath(vmiSubresourceVirtualizationURL).
+		Namespace(c.GetNamespace()).
+		Resource("virtualmachines").
+		Name(name).
+		SubResource("addresourceclaim").
+		Body(body).
+		Do(ctx).
+		Error()
+}
+
+func (c *virtualMachineInstances) RemoveResourceClaim(ctx context.Context, name string, removeResourceClaimOptions *v1.RemoveResourceClaimOptions) error {
+	body, err := json.Marshal(removeResourceClaimOptions)
+	if err != nil {
+		return err
+	}
+
+	return c.GetClient().Put().
+		AbsPath(vmiSubresourceVirtualizationURL).
+		Namespace(c.GetNamespace()).
+		Resource("virtualmachines").
+		Name(name).
+		SubResource("removeresourceclaim").
 		Body(body).
 		Do(ctx).
 		Error()

@@ -8707,6 +8707,55 @@
      }
     ]
    },
+   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/addresourceclaim": {
+    "put": {
+     "description": "Add a resource claim and host device to a running Virtual Machine Instance",
+     "consumes": [
+      "*/*"
+     ],
+     "operationId": "v1vmi-addresourceclaim",
+     "parameters": [
+      {
+       "name": "body",
+       "in": "body",
+       "required": true,
+       "schema": {
+        "$ref": "#/definitions/v1.AddResourceClaimOptions"
+       }
+      }
+     ],
+     "responses": {
+      "200": {
+       "description": "OK",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "400": {
+       "description": "Bad Request",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "401": {
+       "description": "Unauthorized"
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
    "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/addvolume": {
     "put": {
      "description": "Add a volume and disk to a running Virtual Machine Instance",
@@ -8835,7 +8884,7 @@
      }
     ]
    },
-   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/evacuate/cancel": {
+   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/evacuatecancel": {
     "put": {
      "description": "Cancel evacuation Virtual Machine Instance",
      "consumes": [
@@ -9230,6 +9279,55 @@
      }
     ]
    },
+   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/removeresourceclaim": {
+    "put": {
+     "description": "Removes a resource claim and host device from a running Virtual Machine Instance",
+     "consumes": [
+      "*/*"
+     ],
+     "operationId": "v1vmi-removeresourceclaim",
+     "parameters": [
+      {
+       "name": "body",
+       "in": "body",
+       "required": true,
+       "schema": {
+        "$ref": "#/definitions/v1.RemoveResourceClaimOptions"
+       }
+      }
+     ],
+     "responses": {
+      "200": {
+       "description": "OK",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "400": {
+       "description": "Bad Request",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "401": {
+       "description": "Unauthorized"
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
    "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/removevolume": {
     "put": {
      "description": "Removes a volume and disk from a running Virtual Machine Instance",
@@ -9521,6 +9619,30 @@
      }
     ]
    },
+   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/spice": {
+    "get": {
+     "description": "Open a websocket connection to connect to SPICE on the specified VirtualMachineInstance.",
+     "operationId": "v1SPICE",
+     "responses": {
+      "401": {
+       "description": "Unauthorized"
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
    "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/unfreeze": {
     "put": {
      "description": "Unfreeze a VirtualMachineInstance object.",
@@ -9756,6 +9878,55 @@
      }
     ]
    },
+   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachines/{name}/addresourceclaim": {
+    "put": {
+     "description": "Add a resource claim and host device to a running Virtual Machine.",
+     "consumes": [
+      "*/*"
+     ],
+     "operationId": "v1vm-addresourceclaim",
+     "parameters": [
+      {
+       "name": "body",
+       "in": "body",
+       "required": true,
+       "schema": {
+        "$ref": "#/definitions/v1.AddResourceClaimOptions"
+       }
+      }
+     ],
+     "responses": {
+      "200": {
+       "description": "OK",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "400": {
+       "description": "Bad Request",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "401": {
+       "description": "Unauthorized"
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
    "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachines/{name}/addvolume": {
     "put": {
      "description": "Add a volume and disk to a running Virtual Machine.",
@@ -9805,7 +9976,7 @@
      }
     ]
    },
-   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachines/{name}/evacuate/cancel": {
+   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachines/{name}/evacuatecancel": {
     "put": {
      "description": "Cancel evacuation Virtual Machine",
      "consumes": [
@@ -10137,6 +10308,55 @@
        "schema": {
         "type": "string"
        }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
+   "/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachines/{name}/removeresourceclaim": {
+    "put": {
+     "description": "Removes a resource claim and host device from a running Virtual Machine.",
+     "consumes": [
+      "*/*"
+     ],
+     "operationId": "v1vm-removeresourceclaim",
+     "parameters": [
+      {
+       "name": "body",
+       "in": "body",
+       "required": true,
+       "schema": {
+        "$ref": "#/definitions/v1.RemoveResourceClaimOptions"
+       }
+      }
+     ],
+     "responses": {
+      "200": {
+       "description": "OK",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "400": {
+       "description": "Bad Request",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "401": {
+       "description": "Unauthorized"
       }
      }
     },
@@ -10538,6 +10758,55 @@
      }
     ]
    },
+   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachineinstances/{name}/addresourceclaim": {
+    "put": {
+     "description": "Add a resource claim and host device to a running Virtual Machine Instance",
+     "consumes": [
+      "*/*"
+     ],
+     "operationId": "v1alpha3vmi-addresourceclaim",
+     "parameters": [
+      {
+       "name": "body",
+       "in": "body",
+       "required": true,
+       "schema": {
+        "$ref": "#/definitions/v1.AddResourceClaimOptions"
+       }
+      }
+     ],
+     "responses": {
+      "200": {
+       "description": "OK",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "400": {
+       "description": "Bad Request",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "401": {
+       "description": "Unauthorized"
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
    "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachineinstances/{name}/addvolume": {
     "put": {
      "description": "Add a volume and disk to a running Virtual Machine Instance",
@@ -10666,7 +10935,7 @@
      }
     ]
    },
-   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachineinstances/{name}/evacuate/cancel": {
+   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachineinstances/{name}/evacuatecancel": {
     "put": {
      "description": "Cancel evacuation Virtual Machine Instance",
      "consumes": [
@@ -11061,6 +11330,55 @@
      }
     ]
    },
+   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachineinstances/{name}/removeresourceclaim": {
+    "put": {
+     "description": "Removes a resource claim and host device from a running Virtual Machine Instance",
+     "consumes": [
+      "*/*"
+     ],
+     "operationId": "v1alpha3vmi-removeresourceclaim",
+     "parameters": [
+      {
+       "name": "body",
+       "in": "body",
+       "required": true,
+       "schema": {
+        "$ref": "#/definitions/v1.RemoveResourceClaimOptions"
+       }
+      }
+     ],
+     "responses": {
+      "200": {
+       "description": "OK",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "400": {
+       "description": "Bad Request",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "401": {
+       "description": "Unauthorized"
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
    "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachineinstances/{name}/removevolume": {
     "put": {
      "description": "Removes a volume and disk from a running Virtual Machine Instance",
@@ -11352,6 +11670,30 @@
      }
     ]
    },
+   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachineinstances/{name}/spice": {
+    "get": {
+     "description": "Open a websocket connection to connect to SPICE on the specified VirtualMachineInstance.",
+     "operationId": "v1alpha3SPICE",
+     "responses": {
+      "401": {
+       "description": "Unauthorized"
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
    "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachineinstances/{name}/unfreeze": {
     "put": {
      "description": "Unfreeze a VirtualMachineInstance object.",
@@ -11587,6 +11929,55 @@
      }
     ]
    },
+   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachines/{name}/addresourceclaim": {
+    "put": {
+     "description": "Add a resource claim and host device to a running Virtual Machine.",
+     "consumes": [
+      "*/*"
+     ],
+     "operationId": "v1alpha3vm-addresourceclaim",
+     "parameters": [
+      {
+       "name": "body",
+       "in": "body",
+       "required": true,
+       "schema": {
+        "$ref": "#/definitions/v1.AddResourceClaimOptions"
+       }
+      }
+     ],
+     "responses": {
+      "200": {
+       "description": "OK",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "400": {
+       "description": "Bad Request",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "401": {
+       "description": "Unauthorized"
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
    "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachines/{name}/addvolume": {
     "put": {
      "description": "Add a volume and disk to a running Virtual Machine.",
@@ -11636,7 +12027,7 @@
      }
     ]
    },
-   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachines/{name}/evacuate/cancel": {
+   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachines/{name}/evacuatecancel": {
     "put": {
      "description": "Cancel evacuation Virtual Machine",
      "consumes": [
@@ -11968,6 +12359,55 @@
        "schema": {
         "type": "string"
        }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "uniqueItems": true,
+      "type": "string",
+      "description": "Name of the resource",
+      "name": "name",
+      "in": "path",
+      "required": true
+     },
+     {
+      "$ref": "#/parameters/namespace-nfszEHZ0"
+     }
+    ]
+   },
+   "/apis/subresources.kubevirt.io/v1alpha3/namespaces/{namespace}/virtualmachines/{name}/removeresourceclaim": {
+    "put": {
+     "description": "Removes a resource claim and host device from a running Virtual Machine.",
+     "consumes": [
+      "*/*"
+     ],
+     "operationId": "v1alpha3vm-removeresourceclaim",
+     "parameters": [
+      {
+       "name": "body",
+       "in": "body",
+       "required": true,
+       "schema": {
+        "$ref": "#/definitions/v1.RemoveResourceClaimOptions"
+       }
+      }
+     ],
+     "responses": {
+      "200": {
+       "description": "OK",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "400": {
+       "description": "Bad Request",
+       "schema": {
+        "type": "string"
+       }
+      },
+      "401": {
+       "description": "Unauthorized"
       }
      }
     },
@@ -13876,6 +14316,38 @@
      }
     }
    },
+   "v1.AddResourceClaimOptions": {
+    "type": "object",
+    "required": [
+     "name",
+     "hostDevice",
+     "resourceClaim"
+    ],
+    "properties": {
+     "dryRun": {
+      "description": "When present, indicates that modifications should not be persisted. An invalid or unrecognized dryRun directive will result in an error response and no further processing of the request. Valid values are: - All: all dry run stages will be processed",
+      "type": "array",
+      "items": {
+       "type": "string",
+       "default": ""
+      },
+      "x-kubernetes-list-type": "atomic"
+     },
+     "hostDevice": {
+      "description": "HostDevice represents the host device that will be plugged into the running VMI",
+      "$ref": "#/definitions/v1.HostDevice"
+     },
+     "name": {
+      "description": "Name represents the name that will be used to map the device to the corresponding resource claim. This overrides any name that is set in the Device struct itself.",
+      "type": "string",
+      "default": ""
+     },
+     "resourceClaim": {
+      "description": "ResourceClaim represents the resource claim to map to the host device",
+      "$ref": "#/definitions/v1.VirtualMachineInstanceResourceClaim"
+     }
+    }
+   },
    "v1.AddVolumeOptions": {
     "description": "AddVolumeOptions is provided when dynamically hot plugging a volume and disk",
     "type": "object",
@@ -13989,7 +14461,7 @@
     "type": "object",
     "properties": {
      "bus": {
-      "description": "Bus indicates the type of disk device to emulate. supported values: virtio, sata, scsi.",
+      "description": "Bus indicates the type of disk device to emulate. supported values: virtio, sata, scsi, ide.",
       "type": "string"
      },
      "readonly": {
@@ -14389,6 +14861,9 @@
      "image"
     ],
     "properties": {
+     "hotpluggable": {
+      "type": "boolean"
+     },
      "image": {
       "description": "Image is the name of the image with the embedded disk.",
       "type": "string",
@@ -14697,6 +15172,106 @@
      }
     }
    },
+   "v1.DeviceAttribute": {
+    "description": "DeviceAttribute must have exactly one field set.",
+    "type": "object",
+    "properties": {
+     "mDevUUID": {
+      "description": "MDevUUID is the mediated device uuid of the allocated device",
+      "type": "string"
+     },
+     "pciAddress": {
+      "description": "PCIAddress is the PCIe bus address of the allocated device",
+      "type": "string"
+     },
+     "usbAddress": {
+      "description": "USBAddress is the USB bus address of the allocated device",
+      "$ref": "#/definitions/v1.USBAddress"
+     }
+    }
+   },
+   "v1.DeviceResourceClaimStatus": {
+    "description": "DeviceResourceClaimStatus has to be before SyncVMI call from virt-handler to virt-launcher",
+    "type": "object",
+    "properties": {
+     "allowMultipleAllocations": {
+      "description": "AllowMultipleAllocations is a flag to allow multiple allocations of the same device",
+      "type": "boolean"
+     },
+     "attributes": {
+      "description": "Attributes are properties of the device that could be used by kubevirt and other copmonents to learn more about the device, like pciAddress or mdevUUID",
+      "$ref": "#/definitions/v1.DeviceAttribute"
+     },
+     "bindsToNode": {
+      "description": "BindsToNode is a flag to bind the device to the node",
+      "type": "boolean"
+     },
+     "name": {
+      "description": "Name is the name of actual device on the host provisioned by the driver as reflected in resourceclaim.status",
+      "type": "string"
+     },
+     "resourceClaimName": {
+      "description": "ResourceClaimName is the name of the resource claims object used to provision this resource",
+      "type": "string"
+     }
+    }
+   },
+   "v1.DeviceStatus": {
+    "description": "DeviceStatus has the information of all devices allocated spec.domain.devices",
+    "type": "object",
+    "properties": {
+     "gpuStatuses": {
+      "description": "GPUStatuses reflects the state of GPUs requested in spec.domain.devices.gpus",
+      "type": "array",
+      "items": {
+       "default": {},
+       "$ref": "#/definitions/v1.DeviceStatusInfo"
+      },
+      "x-kubernetes-list-type": "atomic"
+     },
+     "hostDeviceStatuses": {
+      "description": "HostDeviceStatuses reflects the state of GPUs requested in spec.domain.devices.hostDevices DRA",
+      "type": "array",
+      "items": {
+       "default": {},
+       "$ref": "#/definitions/v1.DeviceStatusInfo"
+      },
+      "x-kubernetes-list-type": "atomic"
+     }
+    }
+   },
+   "v1.DeviceStatusInfo": {
+    "type": "object",
+    "required": [
+     "name"
+    ],
+    "properties": {
+     "address": {
+      "type": "string"
+     },
+     "deviceResourceClaimStatus": {
+      "description": "DeviceResourceClaimStatus reflects the DRA related information for the device",
+      "$ref": "#/definitions/v1.DeviceResourceClaimStatus"
+     },
+     "hotplug": {
+      "$ref": "#/definitions/v1.HotplugDeviceStatus"
+     },
+     "message": {
+      "type": "string"
+     },
+     "name": {
+      "description": "Name of the device as specified in spec.domain.devices.gpus.name or spec.domain.devices.hostDevices.name",
+      "type": "string",
+      "default": ""
+     },
+     "phase": {
+      "type": "string"
+     },
+     "reason": {
+      "type": "string"
+     }
+    }
+   },
    "v1.Devices": {
     "type": "object",
     "properties": {
@@ -14929,7 +15504,7 @@
     "type": "object",
     "properties": {
      "bus": {
-      "description": "Bus indicates the type of disk device to emulate. supported values: virtio, sata, scsi, usb.",
+      "description": "Bus indicates the type of disk device to emulate. supported values: virtio, sata, scsi, usb, ide.",
       "type": "string"
      },
      "pciAddress": {
@@ -15544,10 +16119,26 @@
      }
     }
    },
+   "v1.HotplugDeviceStatus": {
+    "type": "object",
+    "properties": {
+     "attachPodName": {
+      "description": "AttachPodName is the name of the pod used to attach the device to the node.",
+      "type": "string"
+     },
+     "attachPodUID": {
+      "description": "AttachPodUID is the UID of the pod used to attach the device to the node.",
+      "type": "string"
+     }
+    }
+   },
    "v1.HotplugVolumeSource": {
     "description": "HotplugVolumeSource Represents the source of a volume to mount which are capable of being hotplugged on a live running VMI. Only one of its members may be specified.",
     "type": "object",
     "properties": {
+     "containerDisk": {
+      "$ref": "#/definitions/v1.ContainerDiskSource"
+     },
      "dataVolume": {
       "description": "DataVolume represents the dynamic creation a PVC for this volume as well as the process of populating that PVC with a disk image.",
       "$ref": "#/definitions/v1.DataVolumeSource"
@@ -15883,7 +16474,7 @@
     "type": "object",
     "properties": {
      "container": {
-      "description": "Container defines the container that containes kernel artifacts",
+      "description": "Container defines the container that contains kernel artifacts",
       "$ref": "#/definitions/v1.KernelBootContainer"
      },
      "kernelArgs": {
@@ -16708,6 +17299,26 @@
     "description": "MigrationConfiguration holds migration options. Can be overridden for specific groups of VMs though migration policies. Visit https://kubevirt.io/user-guide/operations/migration_policies/ for more information.",
     "type": "object",
     "properties": {
+     "activeInboundMigrationsPerNode": {
+      "description": "ActiveInboundMigrationsPerNode is the maximum number of live migrations that transfer memory to a node at the same time. Not limited when unset.",
+      "type": "integer",
+      "format": "int64"
+     },
+     "activeMigrationsPerCluster": {
+      "description": "ActiveMigrationsPerCluster is the maximum number of live migrations that transfer memory in the whole cluster at the same time. Unlike ParallelMigrationsPerCluster, it does not count migrations that wait for their turn with a prepared target. Not limited when unset.",
+      "type": "integer",
+      "format": "int64"
+     },
+     "activeMigrationsPerNode": {
+      "description": "ActiveMigrationsPerNode is the maximum number of live migrations that transfer memory to or from a node at the same time, in any direction. When set, it replaces ActiveOutboundMigrationsPerNode and ActiveInboundMigrationsPerNode.",
+      "type": "integer",
+      "format": "int64"
+     },
+     "activeOutboundMigrationsPerNode": {
+      "description": "ActiveOutboundMigrationsPerNode is the maximum number of live migrations that transfer memory from a node at the same time. A migration that has prepared its target waits for a free slot before it starts transferring. Not limited when unset.",
+      "type": "integer",
+      "format": "int64"
+     },
      "allowAutoConverge": {
       "description": "AllowAutoConverge allows the platform to compromise performance/availability of VMIs to guarantee successful VMI live migrations. Defaults to false",
       "type": "boolean"
@@ -16725,7 +17336,7 @@
       "$ref": "#/definitions/k8s.io.apimachinery.pkg.api.resource.Quantity"
      },
      "completionTimeoutPerGiB": {
-      "description": "CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take. If the timeout is reached, the migration will be either paused, switched to post-copy or cancelled depending on other settings. Defaults to 150",
+      "description": "CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take. If the timeout is reached, the migration will be either paused, switched to post-copy or canceled depending on other settings. Defaults to 150",
       "type": "integer",
       "format": "int64"
      },
@@ -16761,7 +17372,7 @@
       "format": "int64"
      },
      "progressTimeout": {
-      "description": "ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress. Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is then considered stuck and therefore cancelled. Defaults to 150",
+      "description": "ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress. Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is then considered stuck and therefore canceled. Defaults to 150",
       "type": "integer",
       "format": "int64"
      },
@@ -17383,6 +17994,27 @@
      }
     }
    },
+   "v1.RemoveResourceClaimOptions": {
+    "type": "object",
+    "required": [
+     "name"
+    ],
+    "properties": {
+     "dryRun": {
+      "description": "When present, indicates that modifications should not be persisted. An invalid or unrecognized dryRun directive will result in an error response and no further processing of the request. Valid values are: - All: all dry run stages will be processed",
+      "type": "array",
+      "items": {
+       "type": "string",
+       "default": ""
+      },
+      "x-kubernetes-list-type": "atomic"
+     },
+     "name": {
+      "type": "string",
+      "default": ""
+     }
+    }
+   },
    "v1.RemoveVolumeOptions": {
     "description": "RemoveVolumeOptions is provided when dynamically hot unplugging volume and disk",
     "type": "object",
@@ -17975,7 +18607,7 @@
       "type": "boolean"
      },
      "persistent": {
-      "description": "Persistent indicates the state of the TPM device should be kept accross reboots Defaults to false",
+      "description": "Persistent indicates the state of the TPM device should be kept across reboots Defaults to false",
       "type": "boolean"
      }
     }
@@ -18033,6 +18665,25 @@
      "tscFrequency": {
       "type": "integer",
       "format": "int64"
+     }
+    }
+   },
+   "v1.USBAddress": {
+    "type": "object",
+    "required": [
+     "bus",
+     "deviceNumber"
+    ],
+    "properties": {
+     "bus": {
+      "type": "integer",
+      "format": "int64",
+      "default": 0
+     },
+     "deviceNumber": {
+      "type": "integer",
+      "format": "int64",
+      "default": 0
      }
     }
    },
@@ -18210,7 +18861,7 @@
       "$ref": "#/definitions/k8s.io.apimachinery.pkg.api.resource.Quantity"
      },
      "completionTimeoutPerGiB": {
-      "description": "CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take. If the timeout is reached, the migration will be either paused, switched to post-copy or cancelled depending on other settings. Defaults to 150",
+      "description": "CompletionTimeoutPerGiB is the maximum number of seconds per GiB a migration is allowed to take. If the timeout is reached, the migration will be either paused, switched to post-copy or canceled depending on other settings. Defaults to 150",
       "type": "integer",
       "format": "int64"
      },
@@ -18250,7 +18901,7 @@
       "format": "int64"
      },
      "progressTimeout": {
-      "description": "ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress. Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is then considered stuck and therefore cancelled. Defaults to 150",
+      "description": "ProgressTimeout is the maximum number of seconds a live migration is allowed to make no progress. Hitting this timeout means a migration transferred 0 data for that many seconds. The migration is then considered stuck and therefore canceled. Defaults to 150",
       "type": "integer",
       "format": "int64"
      },
@@ -19183,12 +19834,20 @@
       "description": "The source pod that the VMI is originated on",
       "type": "string"
      },
+     "proxyPin": {
+      "description": "ProxyPin is the pin (sha256 of the public key) of the migration proxy key of this side, generated for this migration.",
+      "type": "string"
+     },
      "selinuxContext": {
       "description": "SELinuxContext is the actual SELinux context of the pod",
       "type": "string"
      },
      "syncAddress": {
       "description": "The ip address/fqdn:port combination to use to synchronize the VMI with the target.",
+      "type": "string"
+     },
+     "syncPin": {
+      "description": "SyncPin is the pin (sha256 of the public key) of the synchronization controller key of this side, generated for this migration.",
       "type": "string"
      },
      "virtualMachineInstanceUID": {
@@ -19240,6 +19899,16 @@
      "completed": {
       "description": "Indicates the migration completed",
       "type": "boolean"
+     },
+     "downtimeMilliseconds": {
+      "description": "DowntimeMilliseconds is how long the guest was actually paused by this migration, as reported by the destination once it completed. It is the outcome a downtime target is set against.\n\nA migration that failed or was aborted leaves it unset rather than zero: a reported zero would read as \"the guest was never paused\".",
+      "type": "integer",
+      "format": "int64"
+     },
+     "downtimeWithoutNetworkMilliseconds": {
+      "description": "DowntimeWithoutNetworkMilliseconds is the paused time excluding what was spent transferring over the network. The gap to the total downtime is the part a faster or less congested path would remove.",
+      "type": "integer",
+      "format": "int64"
      },
      "endTimestamp": {
       "description": "The time the migration action ended",
@@ -19350,6 +20019,18 @@
      "targetState": {
       "description": "TargetState contains migration state managed by the target virt handler",
       "$ref": "#/definitions/v1.VirtualMachineInstanceMigrationTargetState"
+     },
+     "transferPermitRequired": {
+      "description": "TransferPermitRequired is set by virt-controller when it hands the migration off to the target with an active migration limit configured. The source then does not start transferring memory before TransferPermitted is set.",
+      "type": "boolean"
+     },
+     "transferPermitted": {
+      "description": "TransferPermitted is set by virt-controller once the migration fits the active migration limits.",
+      "type": "boolean"
+     },
+     "transferStatus": {
+      "description": "TransferStatus contains migration transfer details reported by the source runtime.",
+      "$ref": "#/definitions/v1.VirtualMachineInstanceMigrationTransferStatus"
      }
     }
    },
@@ -19471,6 +20152,10 @@
       "description": "The source pod that the VMI is originated on",
       "type": "string"
      },
+     "proxyPin": {
+      "description": "ProxyPin is the pin (sha256 of the public key) of the migration proxy key of this side, generated for this migration.",
+      "type": "string"
+     },
      "selinuxContext": {
       "description": "SELinuxContext is the actual SELinux context of the pod",
       "type": "string"
@@ -19479,9 +20164,43 @@
       "description": "The ip address/fqdn:port combination to use to synchronize the VMI with the target.",
       "type": "string"
      },
+     "syncPin": {
+      "description": "SyncPin is the pin (sha256 of the public key) of the synchronization controller key of this side, generated for this migration.",
+      "type": "string"
+     },
      "virtualMachineInstanceUID": {
       "description": "VirtualMachineInstanceUID is the UID of the target virtual machine instance",
       "type": "string"
+     }
+    }
+   },
+   "v1.VirtualMachineInstanceMigrationTransferStatus": {
+    "type": "object",
+    "properties": {
+     "autoConvergeThrottle": {
+      "description": "AutoConvergeThrottle is the current auto-converge throttle reported by the source runtime.",
+      "type": "integer",
+      "format": "int64"
+     },
+     "dataProcessedBytes": {
+      "description": "DataProcessedBytes is the amount of migration data already processed by the source runtime.",
+      "type": "integer",
+      "format": "int64"
+     },
+     "dataRemainingBytes": {
+      "description": "DataRemainingBytes is the amount of migration data still remaining on the source runtime.",
+      "type": "integer",
+      "format": "int64"
+     },
+     "dataTotalBytes": {
+      "description": "DataTotalBytes is the total amount of migration data reported by the source runtime.",
+      "type": "integer",
+      "format": "int64"
+     },
+     "iteration": {
+      "description": "Iteration is the current migration iteration reported by the source runtime.",
+      "type": "integer",
+      "format": "int64"
      }
     }
    },
@@ -19775,6 +20494,10 @@
      "name"
     ],
     "properties": {
+     "hotpluggable": {
+      "description": "Hotpluggable marks a claim that is attached to a running VMI through an attachment pod instead of the virt-launcher pod.",
+      "type": "boolean"
+     },
      "name": {
       "description": "Name uniquely identifies this resource claim inside the VMI. This field is required and must be a DNS_LABEL.",
       "type": "string",
@@ -19898,7 +20621,7 @@
       "type": "string"
      },
      "terminationGracePeriodSeconds": {
-      "description": "Grace period observed after signalling a VirtualMachineInstance to stop after which the VirtualMachineInstance is force terminated.",
+      "description": "Grace period observed after signaling a VirtualMachineInstance to stop after which the VirtualMachineInstance is force terminated.",
       "type": "integer",
       "format": "int64"
      },
@@ -19980,6 +20703,10 @@
      "currentCPUTopology": {
       "description": "CurrentCPUTopology specifies the current CPU topology used by the VM workload. Current topology may differ from the desired topology in the spec while CPU hotplug takes place.",
       "$ref": "#/definitions/v1.CPUTopology"
+     },
+     "deviceStatus": {
+      "description": "DeviceStatus reflects the state of devices requested in spec.domain.devices. This is an optional field available only when DRA feature gate is enabled This field will only be populated if one of the feature-gates GPUsWithDRA or HostDevicesWithDRA is enabled. This feature is in alpha.",
+      "$ref": "#/definitions/v1.DeviceStatus"
      },
      "evacuationNodeName": {
       "description": "EvacuationNodeName is used to track the eviction process of a VMI. It stores the name of the node that we want to evacuate. It is meant to be used by KubeVirt core components only and can't be set or modified by users.",
@@ -20192,6 +20919,19 @@
      }
     }
    },
+   "v1.VirtualMachineResourceClaimRequest": {
+    "type": "object",
+    "properties": {
+     "addResourceClaimOptions": {
+      "description": "AddResourceClaimOptions when set indicates a resource claim should be added. The details within this field specify how to add the resource claim",
+      "$ref": "#/definitions/v1.AddResourceClaimOptions"
+     },
+     "removeResourceClaimOptions": {
+      "description": "RemoveResourceClaimOptions when set indicates a resource claim should be removed. The details within this field specify how to remove the resource claim",
+      "$ref": "#/definitions/v1.RemoveResourceClaimOptions"
+     }
+    }
+   },
    "v1.VirtualMachineSpec": {
     "description": "VirtualMachineSpec describes how the proper VirtualMachine should look like",
     "type": "object",
@@ -20324,6 +21064,15 @@
      "ready": {
       "description": "Ready indicates if the virtual machine is running and ready",
       "type": "boolean"
+     },
+     "resourceClaimRequests": {
+      "description": "ResourceClaimRequests indicates a list of resource claims add or remove from the VMI template and hotplug on an active running VMI.",
+      "type": "array",
+      "items": {
+       "default": {},
+       "$ref": "#/definitions/v1.VirtualMachineResourceClaimRequest"
+      },
+      "x-kubernetes-list-type": "atomic"
      },
      "restoreInProgress": {
       "description": "RestoreInProgress is the name of the VirtualMachineRestore currently executing",
@@ -20860,7 +21609,7 @@
       "type": "boolean"
      },
      "mode": {
-      "description": "Mode specifies the way the backup output will be recieved",
+      "description": "Mode specifies the way the backup output will be received",
       "type": "string"
      },
      "pvcName": {
@@ -22620,7 +23369,7 @@
       "type": "string"
      },
      "preferredTerminationGracePeriodSeconds": {
-      "description": "Grace period observed after signalling a VirtualMachineInstance to stop after which the VirtualMachineInstance is force terminated.",
+      "description": "Grace period observed after signaling a VirtualMachineInstance to stop after which the VirtualMachineInstance is force terminated.",
       "type": "integer",
       "format": "int64"
      },
