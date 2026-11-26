@@ -30,6 +30,10 @@
 | kubevirt_vm_running_status_last_transition_timestamp_seconds | Metric | Counter | Virtual Machine last transition timestamp to running status. |
 | kubevirt_vm_starting_status_last_transition_timestamp_seconds | Metric | Counter | Virtual Machine last transition timestamp to starting status. |
 | kubevirt_vm_vnic_info | Metric | Gauge | Details of Virtual Machine (VM) vNIC interfaces, such as vNIC name, binding type, network name, and binding name for each vNIC defined in the VM's configuration. |
+| kubevirt_vmi_conntrack_sync_exported_bytes_total | Metric | Counter | Total bytes sent during conntrack sync for live migrations. |
+| kubevirt_vmi_conntrack_sync_exports_total | Metric | Counter | Total conntrack sync export attempts during live migration, by result (success, skipped, error). |
+| kubevirt_vmi_conntrack_sync_hook_waits_total | Metric | Counter | Total virt-launcher hook waits for conntrack injection, by result (completed, timeout). |
+| kubevirt_vmi_conntrack_sync_imports_total | Metric | Counter | Total conntrack sync import attempts on the migration target, by result (success, aborted, error). |
 | kubevirt_vmi_cpu_system_usage_seconds_total | Metric | Counter | Total CPU time spent in system mode. |
 | kubevirt_vmi_cpu_usage_seconds_total | Metric | Counter | Total CPU time spent in all modes (sum of both vcpu and hypervisor usage). |
 | kubevirt_vmi_cpu_user_usage_seconds_total | Metric | Counter | Total CPU time spent in user mode. |
@@ -59,6 +63,8 @@
 | kubevirt_vmi_migration_data_processed_bytes | Metric | Gauge | The total Guest OS data processed and migrated to the new VM. |
 | kubevirt_vmi_migration_data_remaining_bytes | Metric | Gauge | The remaining guest OS data to be migrated to the new VM. |
 | kubevirt_vmi_migration_dirty_memory_rate_bytes | Metric | Gauge | The rate of memory being dirty in the Guest OS. |
+| kubevirt_vmi_migration_downtime_seconds | Metric | Gauge | How long the guest was actually paused by the migration it arrived on. This is the outcome a downtime target is set against. A migration that failed or was aborted leaves no value behind. |
+| kubevirt_vmi_migration_downtime_without_network_seconds | Metric | Gauge | The paused time excluding what was spent transferring over the network. The gap to the total downtime is the part a faster or less congested path would remove. |
 | kubevirt_vmi_migration_end_time_seconds | Metric | Gauge | The time at which the migration ended. |
 | kubevirt_vmi_migration_failed | Metric | Gauge | Indicates if the VMI migration failed. |
 | kubevirt_vmi_migration_memory_transfer_rate_bytes | Metric | Gauge | The rate at which the memory is being transferred. |

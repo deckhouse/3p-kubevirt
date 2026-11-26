@@ -87,7 +87,7 @@ func virtControllerAlerts(namespace string) []promv1.Rule {
 			// per-namespace alert. Do not sum by namespace: that would
 			// split the 200-pod threshold across VM namespaces.
 			Alert: "VirtLauncherPodsStuckFailed",
-			Expr:  intstr.FromString("sum(kube_pod_status_phase{phase='Failed', pod=~'virt-launcher-.*'}) >= 200"),
+			Expr:  intstr.FromString("sum(kube_pod_status_phase{phase='Failed', pod=~'d8v-vm-.*'}) >= 200"),
 			For:   ptr.To(promv1.Duration("10m")),
 			Annotations: map[string]string{
 				summaryAnnotationKey: "At least 200 virt-launcher pods are stuck in Failed state and not deleted for 10 minutes.",

@@ -75,7 +75,7 @@ func virtHandlerAlerts(namespace string) []promv1.Rule {
 			Expr: intstr.FromString(
 				"(((max by (node) (kube_pod_status_ready{condition='true',pod=~'virt-handler.*'} " +
 					"* on(pod) group_left(node) max by(pod,node)(kube_pod_info{pod=~'virt-handler.*',node!=''})) ) == 1) " +
-					"or (count by (node)( kube_pod_info{pod=~'virt-launcher.*',node!=''})*0)) == 0",
+					"or (count by (node)( kube_pod_info{pod=~'d8v-vm.*',node!=''})*0)) == 0",
 			),
 			For: ptr.To(promv1.Duration("10m")),
 			Annotations: map[string]string{
