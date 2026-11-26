@@ -233,12 +233,12 @@ func GetxattrNoFollow(path *Path, attr string) ([]byte, error) {
 		return nil, err
 	}
 	defer pathFd.Close()
-	size, err := syscall.Getxattr(pathFd.SafePath(), attr, ret)
+	size, err := getxattr(pathFd.SafePath(), attr, ret)
 	if err != nil {
 		return nil, err
 	}
 	ret = make([]byte, size)
-	_, err = syscall.Getxattr(pathFd.SafePath(), attr, ret)
+	_, err = getxattr(pathFd.SafePath(), attr, ret)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +429,19 @@ func UnlinkAtNoFollow(path *Path) error {
 		return fmt.Errorf("failed unlinking path %v: %w", path, err)
 	}
 	return nil
+}
+
+// UnmountAtNoFollow lazily unmounts the mount on name inside dir without opening
+// the mount target itself, which fails with ESTALE once an NFS export behind it
+// is gone. umount(2) does not revalidate its target, and a symlink in place of
+// name is not followed.
+func UnmountAtNoFollow(dir *Path, name string) error {
+	if err := isSingleElement(name); err != nil {
+		return err
+	}
+	return dir.ExecuteNoFollow(func(safeDir string) error {
+		return unix.Unmount(filepath.Join(safeDir, name), unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
+	})
 }
 
 // ListenUnixNoFollow safely creates a socket in user-owned path

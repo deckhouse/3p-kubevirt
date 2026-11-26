@@ -36,10 +36,11 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
 	"kubevirt.io/client-go/log"
-	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	"kubevirt.io/kubevirt/pkg/apimachinery/patch"
 )
@@ -284,6 +285,10 @@ func ApplyVolumeRequestOnVMISpec(vmiSpec *v1.VirtualMachineInstanceSpec, request
 				dvSource := request.AddVolumeOptions.VolumeSource.DataVolume.DeepCopy()
 				dvSource.Hotpluggable = true
 				newVolume.VolumeSource.DataVolume = dvSource
+			} else if request.AddVolumeOptions.VolumeSource.ContainerDisk != nil {
+				containerDiskSource := request.AddVolumeOptions.VolumeSource.ContainerDisk.DeepCopy()
+				containerDiskSource.Hotpluggable = true
+				newVolume.VolumeSource.ContainerDisk = containerDiskSource
 			}
 
 			vmiSpec.Volumes = append(vmiSpec.Volumes, newVolume)
@@ -315,6 +320,62 @@ func ApplyVolumeRequestOnVMISpec(vmiSpec *v1.VirtualMachineInstanceSpec, request
 
 		vmiSpec.Volumes = newVolumesList
 		vmiSpec.Domain.Devices.Disks = newDisksList
+	}
+
+	return vmiSpec
+}
+
+func ApplyResourceClaimRequestOnVMISpec(vmiSpec *v1.VirtualMachineInstanceSpec, request *v1.VirtualMachineResourceClaimRequest) *v1.VirtualMachineInstanceSpec {
+	if request.AddResourceClaimOptions != nil {
+		alreadyAdded := false
+		for _, resourceClaim := range vmiSpec.ResourceClaims {
+			if resourceClaim.Name == request.AddResourceClaimOptions.Name {
+				alreadyAdded = true
+				break
+			}
+		}
+
+		if !alreadyAdded {
+			newResourceClaim := v1.VirtualMachineInstanceResourceClaim{
+				Name:         request.AddResourceClaimOptions.Name,
+				Hotpluggable: true,
+			}
+
+			if request.AddResourceClaimOptions.ResourceClaim.ResourceClaimTemplateName != nil {
+				newResourceClaim.ResourceClaimTemplateName = request.AddResourceClaimOptions.ResourceClaim.ResourceClaimTemplateName
+			} else if request.AddResourceClaimOptions.ResourceClaim.ResourceClaimName != nil {
+				newResourceClaim.ResourceClaimName = request.AddResourceClaimOptions.ResourceClaim.ResourceClaimName
+			}
+
+			vmiSpec.ResourceClaims = append(vmiSpec.ResourceClaims, newResourceClaim)
+
+			if request.AddResourceClaimOptions.HostDevice != nil {
+				newHostDevice := request.AddResourceClaimOptions.HostDevice.DeepCopy()
+				newHostDevice.Name = request.AddResourceClaimOptions.Name
+
+				vmiSpec.Domain.Devices.HostDevices = append(vmiSpec.Domain.Devices.HostDevices, *newHostDevice)
+			}
+		}
+
+	} else if request.RemoveResourceClaimOptions != nil {
+		var (
+			newResourceClaimsList []v1.VirtualMachineInstanceResourceClaim
+			newHostDevicesList    []v1.HostDevice
+		)
+
+		for _, resourceClaim := range vmiSpec.ResourceClaims {
+			if resourceClaim.Name != request.RemoveResourceClaimOptions.Name {
+				newResourceClaimsList = append(newResourceClaimsList, resourceClaim)
+			}
+		}
+		for _, hostDevice := range vmiSpec.Domain.Devices.HostDevices {
+			if hostDevice.Name != request.RemoveResourceClaimOptions.Name {
+				newHostDevicesList = append(newHostDevicesList, hostDevice)
+			}
+		}
+
+		vmiSpec.ResourceClaims = newResourceClaimsList
+		vmiSpec.Domain.Devices.HostDevices = newHostDevicesList
 	}
 
 	return vmiSpec
@@ -450,6 +511,9 @@ func VMIHasHotplugVolumes(vmi *v1.VirtualMachineInstance) bool {
 		if volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.Hotpluggable {
 			return true
 		}
+		if volume.ContainerDisk != nil && volume.ContainerDisk.Hotpluggable {
+			return true
+		}
 	}
 	return false
 }
@@ -498,7 +562,7 @@ func IsPodReady(pod *k8sv1.Pod) bool {
 		// The compute container potentially holds a readiness probe for the VMI. Therefore
 		// don't wait for the compute container to become ready (the VMI later on will trigger the change to ready)
 		// and only check that the container started
-		if containerStatus.Name == "compute" {
+		if strings.HasSuffix(containerStatus.Name, "compute") {
 			if containerStatus.State.Running == nil {
 				return false
 			}
@@ -528,7 +592,7 @@ func IsPodFailedOrGoingDown(pod *k8sv1.Pod) bool {
 
 func isComputeContainerDown(pod *k8sv1.Pod) bool {
 	for _, containerStatus := range pod.Status.ContainerStatuses {
-		if containerStatus.Name == "compute" {
+		if strings.HasSuffix(containerStatus.Name, "compute") {
 			return containerStatus.State.Terminated != nil
 		}
 	}
@@ -537,7 +601,7 @@ func isComputeContainerDown(pod *k8sv1.Pod) bool {
 
 func isComputeContainerFailed(pod *k8sv1.Pod) bool {
 	for _, containerStatus := range pod.Status.ContainerStatuses {
-		if containerStatus.Name == "compute" {
+		if strings.HasSuffix(containerStatus.Name, "compute") {
 			return containerStatus.State.Terminated != nil && containerStatus.State.Terminated.ExitCode != 0
 		}
 	}
@@ -555,23 +619,6 @@ func isPodFailed(pod *k8sv1.Pod) bool {
 func PodExists(pod *k8sv1.Pod) bool {
 	return pod != nil
 }
-func GetHotplugVolumes(vmi *v1.VirtualMachineInstance, virtlauncherPod *k8sv1.Pod) []*v1.Volume {
-	hotplugVolumes := make([]*v1.Volume, 0)
-	podVolumes := virtlauncherPod.Spec.Volumes
-	vmiVolumes := vmi.Spec.Volumes
-
-	podVolumeMap := make(map[string]k8sv1.Volume)
-	for _, podVolume := range podVolumes {
-		podVolumeMap[podVolume.Name] = podVolume
-	}
-	for _, vmiVolume := range vmiVolumes {
-		if _, ok := podVolumeMap[vmiVolume.Name]; !ok && (vmiVolume.DataVolume != nil || vmiVolume.PersistentVolumeClaim != nil || vmiVolume.MemoryDump != nil) {
-			hotplugVolumes = append(hotplugVolumes, vmiVolume.DeepCopy())
-		}
-	}
-	return hotplugVolumes
-}
-
 func SyncPodAnnotations(clientset kubecli.KubevirtClient, pod *k8sv1.Pod, newAnnotations map[string]string) (*k8sv1.Pod, error) {
 	patchSet := patch.New()
 	for key, newValue := range newAnnotations {
@@ -594,4 +641,83 @@ func SyncPodAnnotations(clientset kubecli.KubevirtClient, pod *k8sv1.Pod, newAnn
 		return nil, err
 	}
 	return patchedPod, nil
+}
+
+func VMIHasHotplugResourceClaims(vmi *v1.VirtualMachineInstance) bool {
+	if vmi.Status.DeviceStatus != nil {
+		for _, deviceStatus := range vmi.Status.DeviceStatus.HostDeviceStatuses {
+			if deviceStatus.Hotplug != nil {
+				return true
+			}
+		}
+	}
+	for _, resourceClaim := range vmi.Spec.ResourceClaims {
+		if resourceClaim.Hotpluggable {
+			return true
+		}
+	}
+	return false
+}
+
+func GetHotplugResourceClaims(vmi *v1.VirtualMachineInstance) []*v1.VirtualMachineInstanceResourceClaim {
+	var hotplugResourceClaims []*v1.VirtualMachineInstanceResourceClaim
+	for _, resourceClaim := range vmi.Spec.ResourceClaims {
+		if resourceClaim.Hotpluggable {
+			hotplugResourceClaims = append(hotplugResourceClaims, resourceClaim.DeepCopy())
+		}
+	}
+	return hotplugResourceClaims
+}
+
+func GetResourceClaimsByName(spec *v1.VirtualMachineInstanceSpec) map[string]*v1.VirtualMachineInstanceResourceClaim {
+	claims := make(map[string]*v1.VirtualMachineInstanceResourceClaim, len(spec.ResourceClaims))
+	for _, claim := range spec.ResourceClaims {
+		claims[claim.Name] = &claim
+	}
+	return claims
+}
+
+func GetHostDevicesByName(spec *v1.VirtualMachineInstanceSpec) map[string]*v1.HostDevice {
+	devices := make(map[string]*v1.HostDevice, len(spec.Domain.Devices.HostDevices))
+	for _, device := range spec.Domain.Devices.HostDevices {
+		devices[device.Name] = &device
+	}
+	return devices
+}
+
+// ResolveControllerRef returns the controller referenced by a ControllerRef,
+// or nil if the ControllerRef could not be resolved to a matching controller
+// of the correct Kind.
+func ResolveControllerRef(namespace string, controllerRef *metav1.OwnerReference, podIndexer, vmiIndexer cache.Indexer) *v1.VirtualMachineInstance {
+	if controllerRef != nil && controllerRef.Kind == "Pod" {
+		// This could be an attachment pod, look up the pod, and check if it is owned by a VMI.
+		obj, exists, err := podIndexer.GetByKey(namespace + "/" + controllerRef.Name)
+		if err != nil {
+			return nil
+		}
+		if !exists {
+			return nil
+		}
+		pod, _ := obj.(*k8sv1.Pod)
+		controllerRef = metav1.GetControllerOf(pod)
+	}
+	// We can't look up by UID, so look up by Name and then verify UID.
+	// Don't even try to look up by Name if it is nil or the wrong Kind.
+	if controllerRef == nil || controllerRef.Kind != v1.VirtualMachineInstanceGroupVersionKind.Kind {
+		return nil
+	}
+	vmi, exists, err := vmiIndexer.GetByKey(namespace + "/" + controllerRef.Name)
+	if err != nil {
+		return nil
+	}
+	if !exists {
+		return nil
+	}
+
+	if vmi.(*v1.VirtualMachineInstance).UID != controllerRef.UID {
+		// The controller we found with this Name is not the same one that the
+		// ControllerRef points to.
+		return nil
+	}
+	return vmi.(*v1.VirtualMachineInstance)
 }
