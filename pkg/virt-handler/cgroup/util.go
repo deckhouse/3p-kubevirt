@@ -123,7 +123,7 @@ func addCurrentRules(currentRules, newRules []*devices.Rule) ([]*devices.Rule, e
 
 func getSourceBlockToFsMigratedVolumes(vmi *v1.VirtualMachineInstance, host string) map[string]bool {
 	vols := make(map[string]bool)
-	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.SourceNode != host {
+	if vmi.IsMigrationTarget() || (vmi.Status.MigrationState != nil && vmi.Status.MigrationState.SourceNode != host) {
 		return vols
 	}
 	for _, vol := range vmi.Status.MigratedVolumes {
@@ -234,6 +234,65 @@ func generateDeviceRulesForVMI(vmi *v1.VirtualMachineInstance, mountRoot *safepa
 	}
 
 	return vmiDeviceRules, nil
+}
+
+// generateDeviceRulesForAttachedHotplugDevices builds allow-rules for hotplug block disks that are ALREADY attached
+// to the virt-launcher pod, i.e. whose device node currently exists.
+//
+// This is required because a fresh cgroup manager is created on every reconcile and, in cgroup v2, every Set call
+// rewrites the whole device allowlist. generateDeviceRulesForVMI intentionally skips hotpluggable volumes, so
+// without seeding the manager with the currently attached hotplug disks, an early Set that runs before the
+// hotplug-disk mount (e.g. the USB host device attach) would transiently drop the disk from the allowlist and
+// briefly deny access to it. The seeded rules are merged with every subsequent Set via addCurrentRules; explicit
+// removal rules (allow=false) emitted by detach/unmount still override them. Hotplugged USB host devices are
+// covered by the /dev/bus/usb discovery in generateDeviceRulesForVMI.
+func generateDeviceRulesForAttachedHotplugDevices(vmi *v1.VirtualMachineInstance, mountRoot *safepath.Path) ([]*devices.Rule, error) {
+	var rules []*devices.Rule
+
+	// /var/run is a symlink to /run in the upstream virt-launcher image, and safepath does not
+	// follow symlinks. Resolve the hotplug disks directory inside the launcher root, then open
+	// the device nodes in it without following links.
+	var hotplugDisksDir *safepath.Path
+	hotplugDisksDirMissing := false
+
+	// Filesystem hotplug volumes are files, not device nodes, so they are skipped.
+	for _, volumeStatus := range vmi.Status.VolumeStatus {
+		if volumeStatus.HotplugVolume == nil {
+			continue
+		}
+		if volumeStatus.PersistentVolumeClaimInfo == nil ||
+			!storagetypes.IsPVCBlock(volumeStatus.PersistentVolumeClaimInfo.VolumeMode) {
+			continue
+		}
+		if hotplugDisksDirMissing {
+			continue
+		}
+		if hotplugDisksDir == nil {
+			var err error
+			hotplugDisksDir, err = mountRoot.AppendAndResolveWithRelativeRoot("var/run/kubevirt/hotplug-disks")
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					hotplugDisksDirMissing = true
+					continue
+				}
+				return nil, fmt.Errorf("failed to resolve the hotplug disks directory: %v", err)
+			}
+		}
+		// A missing node means the disk is not attached yet; the mount flow adds it later.
+		rule, err := newAllowedDeviceRule(hotplugDisksDir, volumeStatus.Name, getDeviceRwmPermissions())
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("failed to create device rule for hotplug volume %s: %v", volumeStatus.Name, err)
+		}
+		if rule != nil {
+			log.Log.V(loggingVerbosity).Infof("seeding cgroup with attached hotplug volume %s: %v", volumeStatus.Name, rule)
+			rules = append(rules, rule)
+		}
+	}
+
+	return rules, nil
 }
 
 // discoverDeviceRulesInDir recursively scans a directory under the

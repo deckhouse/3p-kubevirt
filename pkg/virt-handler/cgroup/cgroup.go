@@ -156,6 +156,15 @@ func NewManagerFromVM(vmi *v1.VirtualMachineInstance, host string, hypervisorDev
 		return nil, err
 	}
 
+	// Seed the manager with hotplug devices that are already attached. Otherwise the first Set of a reconcile
+	// (which rewrites the whole cgroup v2 device allowlist) could transiently drop them - see
+	// generateDeviceRulesForAttachedHotplugDevices for details.
+	hotplugDeviceRules, err := generateDeviceRulesForAttachedHotplugDevices(vmi, mountRoot)
+	if err != nil {
+		return nil, err
+	}
+	vmiDeviceRules = append(vmiDeviceRules, hotplugDeviceRules...)
+
 	return newManagerFromPid(isolationRes.Pid(), vmiDeviceRules)
 }
 
@@ -185,13 +194,12 @@ func getCpuSetPath(manager Manager, cpusetFile string) (string, error) {
 // detectVMIsolation detects VM's IsolationResult, which can then be useful for receiving information such as PID.
 // Socket is optional and makes the execution faster
 func detectVMIsolation(vm *v1.VirtualMachineInstance) (isolationRes isolation.IsolationResult, err error) {
-	const detectionErrFormat = "cannot detect vm \"%s\", err: %v"
 	detector := isolation.NewSocketBasedIsolationDetector()
 
 	isolationRes, err = detector.Detect(vm)
 
 	if err != nil {
-		return nil, fmt.Errorf(detectionErrFormat, vm.Name, err)
+		return nil, fmt.Errorf("cannot detect vm %q, err: %w", vm.Name, err)
 	}
 
 	return isolationRes, nil
