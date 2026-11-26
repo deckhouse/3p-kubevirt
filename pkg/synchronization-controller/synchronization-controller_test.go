@@ -27,7 +27,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+
+	kvtls "kubevirt.io/kubevirt/pkg/util/tls"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -35,8 +44,10 @@ import (
 
 	k8sv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	virtv1 "kubevirt.io/api/core/v1"
 	clientgoapi "kubevirt.io/client-go/api"
@@ -44,7 +55,6 @@ import (
 	kubevirtfake "kubevirt.io/client-go/kubevirt/fake"
 
 	"kubevirt.io/kubevirt/pkg/apimachinery/patch"
-	"kubevirt.io/kubevirt/pkg/certificates"
 	kvcontroller "kubevirt.io/kubevirt/pkg/controller"
 	virtcontroller "kubevirt.io/kubevirt/pkg/controller"
 	"kubevirt.io/kubevirt/pkg/libvmi"
@@ -73,7 +83,6 @@ var _ = Describe("VMI status synchronization controller", func() {
 	var virtfakeClient *kubevirtfake.Clientset
 	var vmiInformer cache.SharedIndexInformer
 	var migrationInformer cache.SharedIndexInformer
-	var tlsConfig *tls.Config
 
 	addVMI := func(vmi *virtv1.VirtualMachineInstance) {
 		// It doesn't really matter what store does get this
@@ -95,20 +104,8 @@ var _ = Describe("VMI status synchronization controller", func() {
 		virtClient.EXPECT().VirtualMachineInstanceMigration(targetNamespace).Return(virtfakeClient.KubevirtV1().VirtualMachineInstanceMigrations(targetNamespace)).AnyTimes()
 		vmiInformer, _ = testutils.NewFakeInformerWithIndexersFor(&virtv1.VirtualMachineInstance{}, kvcontroller.GetVMIInformerIndexers())
 		migrationInformer, _ = testutils.NewFakeInformerFor(&virtv1.VirtualMachineInstanceMigration{})
-		tmpDir, err := os.MkdirTemp("", "synchronizationcontrollertest")
-		Expect(err).ToNot(HaveOccurred())
-		store, err := certificates.GenerateSelfSignedCert(tmpDir, "test", "test")
-		Expect(err).ToNot(HaveOccurred())
-
-		tlsConfig = &tls.Config{
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-			GetCertificate: func(info *tls.ClientHelloInfo) (certificate *tls.Certificate, e error) {
-				return store.Current()
-			},
-		}
-
-		controller, err = NewSynchronizationController(virtClient, vmiInformer, migrationInformer, tlsConfig, tlsConfig, "0.0.0.0", 9185, "")
+		var err error
+		controller, err = NewSynchronizationController(virtClient, vmiInformer, migrationInformer, "0.0.0.0", 9185, "")
 		Expect(err).ToNot(HaveOccurred())
 		mockQueue = testutils.NewMockWorkQueue(controller.queue)
 		controller.queue = mockQueue
@@ -116,6 +113,22 @@ var _ = Describe("VMI status synchronization controller", func() {
 	})
 
 	Context("controller", func() {
+		DescribeTable("resolves the known synchronization pin for this migration", func(sourcePin, targetPin, requestedID, expected string) {
+			source := createSourceMigration(testMigrationID, "vm", "peer:9185", metav1.NamespaceDefault)
+			source.Annotations = map[string]string{virtv1.MigrationPeerSyncPinAnnotation: sourcePin}
+			target := createTargetMigration(testMigrationID, "vm", targetNamespace)
+			target.Annotations = map[string]string{virtv1.MigrationPeerSyncPinAnnotation: targetPin}
+			Expect(controller.migrationInformer.GetStore().Add(source)).To(Succeed())
+			Expect(controller.migrationInformer.GetStore().Add(target)).To(Succeed())
+			Expect(controller.peerSyncPin(requestedID)).To(Equal(expected))
+		},
+			Entry("sender pin is known before the receive record is updated", "source-pin", "", testMigrationID, "source-pin"),
+			Entry("receiver pin is known", "", "target-pin", testMigrationID, "target-pin"),
+			Entry("an existing receiver pin keeps precedence", "source-pin", "target-pin", testMigrationID, "target-pin"),
+			Entry("neither pin is known", "", "", testMigrationID, ""),
+			Entry("pins of another migration cannot be used", "source-pin", "target-pin", "another-migration", ""),
+		)
+
 		It("Should not do anything if not migrating", func() {
 			vmi := clientgoapi.NewMinimalVMI("testvmi")
 			vmi.Status.Phase = virtv1.Running
@@ -161,11 +174,23 @@ var _ = Describe("VMI status synchronization controller", func() {
 			Expect(foundMig).To(Equal(migration))
 		})
 
+		It("rejects an absent remote Source state without panicking", func() {
+			raw, err := json.Marshal(&virtv1.VirtualMachineInstanceStatus{
+				MigrationState: &virtv1.VirtualMachineInstanceMigrationState{TargetState: &virtv1.VirtualMachineInstanceMigrationTargetState{}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			request := &syncv1.VMIStatusRequest{MigrationID: testMigrationID, VmiStatus: &syncv1.VMIStatus{VmiStatusJson: raw}}
+			Expect(func() {
+				_, err = controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
+			}).NotTo(Panic())
+			Expect(err).To(HaveOccurred())
+		})
+
 		It("should return proper error if no source migration state passed in", func() {
 			request := &syncv1.VMIStatusRequest{
 				MigrationID: testMigrationID,
 			}
-			resp, err := controller.SyncSourceMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).To(HaveOccurred())
 			Expect(resp.Message).To(Equal("must pass source status"))
 		})
@@ -178,7 +203,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 				},
 			}
 			controller.migrationInformer.GetStore().Delete(migration)
-			resp, err := controller.SyncSourceMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).To(HaveOccurred())
 			Expect(resp.Message).To(Equal(fmt.Sprintf(sourceUnableToLocateVMIMigrationIDErrorMsg, testMigrationID)))
 		})
@@ -191,7 +216,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 				},
 			}
 			controller.vmiInformer.GetStore().Delete(vmi)
-			resp, err := controller.SyncSourceMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).To(HaveOccurred())
 			Expect(resp.Message).To(Equal(fmt.Sprintf(sourceUnableToLocateVMIMigrationIDErrorMsgVMI, testMigrationID, fmt.Sprintf("%s/%s", vmi.Namespace, vmi.Name))))
 		})
@@ -203,7 +228,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 					VmiStatusJson: []byte{1, 2, 3},
 				},
 			}
-			resp, err := controller.SyncSourceMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("invalid character"))
 			Expect(resp.Message).To(ContainSubstring(fmt.Sprintf("unable to unmarshal vmistatus for migrationID %s", request.MigrationID)))
@@ -227,7 +252,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 					VmiStatusJson: vmiStatusJson,
 				},
 			}
-			_, err = controller.SyncSourceMigrationStatus(context.TODO(), request)
+			_, err = controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
 			if expectedMessage != "" {
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring(expectedMessage))
@@ -316,17 +341,17 @@ var _ = Describe("VMI status synchronization controller", func() {
 					},
 				},
 			}
-			vmiStatusJson, err := json.Marshal(remoteStatus)
+			vmiStatusJSON, err := json.Marshal(remoteStatus)
 			Expect(err).ToNot(HaveOccurred())
 			request := &syncv1.VMIStatusRequest{
 				MigrationID: testMigrationID,
 				VmiStatus: &syncv1.VMIStatus{
-					VmiStatusJson: vmiStatusJson,
+					VmiStatusJson: vmiStatusJSON,
 				},
 			}
 
 			By("Call SyncSourceMigrationStatus")
-			resp, err := controller.SyncSourceMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(resp.Message).To(Equal(successMessage))
 
@@ -342,7 +367,8 @@ var _ = Describe("VMI status synchronization controller", func() {
 			vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
 				MigrationUID: types.UID(differentMigrationUID),
 			}
-			vmi, err := controller.client.VirtualMachineInstance(vmi.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
+			var err error
+			vmi, err = controller.client.VirtualMachineInstance(vmi.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 			err = controller.vmiInformer.GetStore().Update(vmi)
 			Expect(err).ToNot(HaveOccurred())
@@ -357,17 +383,17 @@ var _ = Describe("VMI status synchronization controller", func() {
 					},
 				},
 			}
-			vmiStatusJson, err := json.Marshal(remoteStatus)
+			vmiStatusJSON, err := json.Marshal(remoteStatus)
 			Expect(err).ToNot(HaveOccurred())
 			request := &syncv1.VMIStatusRequest{
 				MigrationID: testMigrationID,
 				VmiStatus: &syncv1.VMIStatus{
-					VmiStatusJson: vmiStatusJson,
+					VmiStatusJson: vmiStatusJSON,
 				},
 			}
 
 			By("Call SyncSourceMigrationStatus")
-			resp, err := controller.SyncSourceMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(resp.Message).To(Equal(successMessage))
 
@@ -397,7 +423,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 					VmiStatusJson: vmiStatusJson,
 				},
 			}
-			_, err = controller.SyncSourceMigrationStatus(context.TODO(), request)
+			_, err = controller.SyncSourceMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).ToNot(HaveOccurred())
 
 			updatedVMI, err := controller.client.VirtualMachineInstance(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
@@ -423,7 +449,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 			Expect(string(payload)).To(ContainSubstring(`"node-1"`))
 			Expect(string(payload)).To(ContainSubstring(`/status/migrationState/targetPod`))
 			Expect(string(payload)).To(ContainSubstring(`"pod-1"`))
-			Expect(string(payload)).ToNot(ContainSubstring(`"op":"test"`))
+			Expect(string(payload)).To(ContainSubstring(`"path":"/status/migrationState","value":{}`))
 		})
 
 		It("should generate test+replace operations for fields changing from non-zero to non-zero", func() {
@@ -446,12 +472,14 @@ var _ = Describe("VMI status synchronization controller", func() {
 
 		It("should skip unchanged fields", func() {
 			origMS := &virtv1.VirtualMachineInstanceMigrationState{
-				TargetNode: "same-node",
-				SourceNode: "source",
+				MigrationUID: "current-migration",
+				TargetNode:   "same-node",
+				SourceNode:   "source",
 			}
 			newMS := &virtv1.VirtualMachineInstanceMigrationState{
-				TargetNode: "same-node",
-				SourceNode: "new-source",
+				MigrationUID: "current-migration",
+				TargetNode:   "same-node",
+				SourceNode:   "new-source",
 			}
 			patchSet := patch.New()
 			addMigrationStateFieldPatches(patchSet, origMS, newMS)
@@ -487,6 +515,81 @@ var _ = Describe("VMI status synchronization controller", func() {
 		})
 	})
 
+	Context("concurrent migration state patches", func() {
+		newVMI := func() *virtv1.VirtualMachineInstance {
+			vmi := libvmi.New(libvmi.WithNamespace(metav1.NamespaceDefault))
+			vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{MigrationUID: "current-migration"}
+			created, err := controller.client.VirtualMachineInstance(vmi.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			return created
+		}
+		It("preserves concurrently published target ports while updating source state", func() {
+			orig := newVMI()
+			current := orig.DeepCopy()
+			current.Status.MigrationState.TargetDirectMigrationNodePorts = map[string]int{"49152": 12345}
+			_, err := controller.client.VirtualMachineInstance(current.Namespace).Update(context.Background(), current, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			changed := orig.DeepCopy()
+			changed.Status.MigrationState.SourceNode = "source-node"
+			Expect(controller.patchVMI(context.Background(), orig, changed)).To(Succeed())
+			got, err := controller.client.VirtualMachineInstance(orig.Namespace).Get(context.Background(), orig.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Status.MigrationState.SourceNode).To(Equal("source-node"))
+			Expect(got.Status.MigrationState.TargetDirectMigrationNodePorts).To(Equal(map[string]int{"49152": 12345}))
+		})
+		It("rejects a write after another migration replaced the state", func() {
+			orig := newVMI()
+			current := orig.DeepCopy()
+			current.Status.MigrationState.MigrationUID = "next-migration"
+			_, err := controller.client.VirtualMachineInstance(current.Namespace).Update(context.Background(), current, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			changed := orig.DeepCopy()
+			changed.Status.MigrationState.SourceNode = "stale-source"
+			Expect(controller.patchVMI(context.Background(), orig, changed)).NotTo(Succeed())
+			got, err := controller.client.VirtualMachineInstance(orig.Namespace).Get(context.Background(), orig.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Status.MigrationState.MigrationUID).To(Equal(types.UID("next-migration")))
+			Expect(got.Status.MigrationState.SourceNode).To(BeEmpty())
+		})
+		It("rejects an early receive patch after another migration replaced its empty top-level UID", func() {
+			orig := newVMI()
+			orig.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+				TargetState: &virtv1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{MigrationUID: "old-receive"},
+				},
+			}
+			_, err := controller.client.VirtualMachineInstance(orig.Namespace).Update(context.Background(), orig, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			current := orig.DeepCopy()
+			current.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{MigrationUID: "next-migration"}
+			_, err = controller.client.VirtualMachineInstance(current.Namespace).Update(context.Background(), current, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			changed := orig.DeepCopy()
+			changed.Status.MigrationState.SourceNode = "stale-source"
+			Expect(controller.patchVMI(context.Background(), orig, changed)).NotTo(Succeed())
+			got, err := controller.client.VirtualMachineInstance(orig.Namespace).Get(context.Background(), orig.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Status.MigrationState.SourceNode).To(BeEmpty())
+			Expect(got.Status.MigrationState.MigrationUID).To(Equal(types.UID("next-migration")))
+		})
+
+		It("persists the fork's transfer permissions, progress and downtime", func() {
+			orig := newVMI()
+			changed := orig.DeepCopy()
+			changed.Status.MigrationState.TransferPermitRequired = true
+			changed.Status.MigrationState.TransferPermitted = true
+			changed.Status.MigrationState.TransferStatus = &virtv1.VirtualMachineInstanceMigrationTransferStatus{
+				DataTotalBytes: pointer.P(uint64(1024)),
+			}
+			changed.Status.MigrationState.DowntimeMilliseconds = pointer.P(uint64(15))
+			changed.Status.MigrationState.DowntimeWithoutNetworkMilliseconds = pointer.P(uint64(5))
+			Expect(controller.patchVMI(context.Background(), orig, changed)).To(Succeed())
+			got, err := controller.client.VirtualMachineInstance(orig.Namespace).Get(context.Background(), orig.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Status.MigrationState).To(Equal(changed.Status.MigrationState))
+		})
+	})
+
 	Context("grpc SyncTargetMigrationStatus", func() {
 		var (
 			vmi       *virtv1.VirtualMachineInstance
@@ -505,11 +608,23 @@ var _ = Describe("VMI status synchronization controller", func() {
 			Expect(foundMig).To(Equal(migration))
 		})
 
+		It("rejects an absent remote Target state without panicking", func() {
+			raw, err := json.Marshal(&virtv1.VirtualMachineInstanceStatus{
+				MigrationState: &virtv1.VirtualMachineInstanceMigrationState{SourceState: &virtv1.VirtualMachineInstanceMigrationSourceState{}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			request := &syncv1.VMIStatusRequest{MigrationID: testMigrationID, VmiStatus: &syncv1.VMIStatus{VmiStatusJson: raw}}
+			Expect(func() {
+				_, err = controller.SyncTargetMigrationStatus(migrationPeerContext(testMigrationID), request)
+			}).NotTo(Panic())
+			Expect(err).To(HaveOccurred())
+		})
+
 		It("should return proper error if no target migration state passed in", func() {
 			request := &syncv1.VMIStatusRequest{
 				MigrationID: testMigrationID,
 			}
-			resp, err := controller.SyncTargetMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncTargetMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).To(HaveOccurred())
 			Expect(resp.Message).To(Equal("must pass target status"))
 		})
@@ -522,7 +637,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 				},
 			}
 			controller.migrationInformer.GetStore().Delete(migration)
-			resp, err := controller.SyncTargetMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncTargetMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).To(HaveOccurred())
 			Expect(resp.Message).To(Equal(fmt.Sprintf(targetUnableToLocateVMIMigrationIDErrorMsg, testMigrationID)))
 		})
@@ -535,7 +650,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 				},
 			}
 			controller.vmiInformer.GetStore().Delete(vmi)
-			resp, err := controller.SyncTargetMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncTargetMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).To(HaveOccurred())
 			Expect(resp.Message).To(Equal(fmt.Sprintf(targetUnableToLocateVMIMigrationIDErrorMsgVMI, testMigrationID, fmt.Sprintf("%s/%s", vmi.Namespace, vmi.Name))))
 		})
@@ -547,7 +662,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 					VmiStatusJson: []byte{1, 2, 3},
 				},
 			}
-			resp, err := controller.SyncTargetMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncTargetMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("invalid character"))
 			Expect(resp.Message).To(ContainSubstring(fmt.Sprintf("unable to unmarshal vmistatus for migrationID %s", request.MigrationID)))
@@ -571,7 +686,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 					VmiStatusJson: vmiStatusJson,
 				},
 			}
-			_, err = controller.SyncTargetMigrationStatus(context.TODO(), request)
+			_, err = controller.SyncTargetMigrationStatus(migrationPeerContext(testMigrationID), request)
 			if expectedMessage != "" {
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring(expectedMessage))
@@ -660,17 +775,17 @@ var _ = Describe("VMI status synchronization controller", func() {
 					},
 				},
 			}
-			vmiStatusJson, err := json.Marshal(remoteStatus)
+			vmiStatusJSON, err := json.Marshal(remoteStatus)
 			Expect(err).ToNot(HaveOccurred())
 			request := &syncv1.VMIStatusRequest{
 				MigrationID: testMigrationID,
 				VmiStatus: &syncv1.VMIStatus{
-					VmiStatusJson: vmiStatusJson,
+					VmiStatusJson: vmiStatusJSON,
 				},
 			}
 
 			By("Call SyncTargetMigrationStatus")
-			resp, err := controller.SyncTargetMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncTargetMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(resp.Message).To(Equal(successMessage))
 
@@ -686,7 +801,8 @@ var _ = Describe("VMI status synchronization controller", func() {
 			vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
 				MigrationUID: types.UID(differentMigrationUID),
 			}
-			vmi, err := controller.client.VirtualMachineInstance(vmi.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
+			var err error
+			vmi, err = controller.client.VirtualMachineInstance(vmi.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 			err = controller.vmiInformer.GetStore().Update(vmi)
 			Expect(err).ToNot(HaveOccurred())
@@ -701,17 +817,17 @@ var _ = Describe("VMI status synchronization controller", func() {
 					},
 				},
 			}
-			vmiStatusJson, err := json.Marshal(remoteStatus)
+			vmiStatusJSON, err := json.Marshal(remoteStatus)
 			Expect(err).ToNot(HaveOccurred())
 			request := &syncv1.VMIStatusRequest{
 				MigrationID: testMigrationID,
 				VmiStatus: &syncv1.VMIStatus{
-					VmiStatusJson: vmiStatusJson,
+					VmiStatusJson: vmiStatusJSON,
 				},
 			}
 
 			By("Call SyncTargetMigrationStatus")
-			resp, err := controller.SyncTargetMigrationStatus(context.TODO(), request)
+			resp, err := controller.SyncTargetMigrationStatus(migrationPeerContext(testMigrationID), request)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(resp.Message).To(Equal(successMessage))
 
@@ -760,6 +876,8 @@ var _ = Describe("VMI status synchronization controller", func() {
 				defer close(done)
 				controller.grpcServer.Serve(localTCPConn)
 			}()
+			id, err := controller.identity(testMigrationID)
+			Expect(err).ToNot(HaveOccurred())
 
 			targetVMI = libvmi.New(libvmi.WithNamespace(targetNamespace))
 			targetVMI.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{}
@@ -768,6 +886,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 			_, err = virtClient.VirtualMachineInstance(targetVMI.Namespace).Create(context.TODO(), targetVMI, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 			targetMigration = createTargetMigration(testMigrationID, targetVMI.Name, targetVMI.Namespace)
+			targetMigration.Annotations = map[string]string{virtv1.MigrationPeerSyncPinAnnotation: id.Pin}
 			err = migrationInformer.GetStore().Add(targetMigration)
 			Expect(err).ToNot(HaveOccurred())
 			_, err = virtfakeClient.KubevirtV1().VirtualMachineInstanceMigrations(targetVMI.Namespace).Create(context.TODO(), targetMigration, metav1.CreateOptions{})
@@ -780,10 +899,77 @@ var _ = Describe("VMI status synchronization controller", func() {
 			Expect(err).ToNot(HaveOccurred())
 			remoteURL, err := controller.getLocalSynchronizationAddress()
 			sourceMigration = createSourceMigration(testMigrationID, sourceVMI.Name, remoteURL, sourceVMI.Namespace)
+			sourceMigration.Annotations = map[string]string{virtv1.MigrationPeerSyncPinAnnotation: id.Pin}
 			err = migrationInformer.GetStore().Add(sourceMigration)
 			Expect(err).ToNot(HaveOccurred())
 			_, err = virtfakeClient.KubevirtV1().VirtualMachineInstanceMigrations(k8sv1.NamespaceDefault).Create(context.TODO(), sourceMigration, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
+		})
+
+		It("publishes source state between namespaces before the receiving migration gets its peer pin", func() {
+			delete(targetMigration.Annotations, virtv1.MigrationPeerSyncPinAnnotation)
+			Expect(migrationInformer.GetStore().Update(targetMigration)).To(Succeed())
+			sourceVMI.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+				SourceState: &virtv1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+						MigrationUID: sourceMigration.UID,
+					},
+				},
+				TargetState: &virtv1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+						SyncAddress: pointer.P(localTCPConn.Addr().String()),
+					},
+				},
+			}
+			targetVMI.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+				TargetState: &virtv1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+						MigrationUID: targetMigration.UID,
+					},
+				},
+			}
+			storeVMI(controller, sourceVMI)
+			storeVMI(controller, targetVMI)
+			Expect(controller.handleSourceState(sourceVMI, sourceMigration)).To(Succeed())
+			updated, err := controller.client.VirtualMachineInstance(targetVMI.Namespace).Get(
+				context.Background(), targetVMI.Name, metav1.GetOptions{},
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated.Status.MigrationState.SourceState).NotTo(BeNil(),
+				"a known receiving endpoint must start source publication before its own pin returns")
+			Expect(updated.Status.MigrationState.SourceState.MigrationUID).To(Equal(sourceMigration.UID))
+		})
+
+		It("uses the peer endpoint from migration annotations and replaces connections when either address rotates", func() {
+			for _, source := range []bool{true, false} {
+				var first, second *SynchronizationConnection
+				var connectionErr error
+				if source {
+					sourceVMI.Status.MigrationState.SourceState = &virtv1.VirtualMachineInstanceMigrationSourceState{
+						VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{MigrationUID: sourceMigration.UID},
+					}
+					sourceMigration.Annotations[virtv1.MigrationPeerSyncAddressAnnotation] = "127.0.0.1:19001"
+					first, connectionErr = controller.getOutboundMigrationConnection(sourceVMI, sourceVMI.Status.MigrationState, sourceMigration)
+					Expect(connectionErr).NotTo(HaveOccurred())
+					Expect(first).NotTo(BeNil())
+					sourceMigration.Annotations[virtv1.MigrationPeerSyncAddressAnnotation] = "127.0.0.1:19002"
+					second, connectionErr = controller.getOutboundMigrationConnection(sourceVMI, sourceVMI.Status.MigrationState, sourceMigration)
+				} else {
+					targetVMI.Status.MigrationState.TargetState = &virtv1.VirtualMachineInstanceMigrationTargetState{
+						VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{MigrationUID: targetMigration.UID},
+					}
+					targetMigration.Annotations[virtv1.MigrationPeerSyncAddressAnnotation] = "127.0.0.1:19001"
+					first, connectionErr = controller.getOutboundMigrationConnection(targetVMI, targetVMI.Status.MigrationState, targetMigration)
+					Expect(connectionErr).NotTo(HaveOccurred())
+					Expect(first).NotTo(BeNil())
+					targetMigration.Annotations[virtv1.MigrationPeerSyncAddressAnnotation] = "127.0.0.1:19002"
+					second, connectionErr = controller.getOutboundMigrationConnection(targetVMI, targetVMI.Status.MigrationState, targetMigration)
+				}
+				Expect(connectionErr).NotTo(HaveOccurred())
+				Expect(second).NotTo(BeNil())
+				Expect(second).NotTo(BeIdenticalTo(first))
+				Expect(second.grpcClientConnection.Target()).To(Equal("127.0.0.1:19002"))
+			}
 		})
 
 		AfterEach(func() {
@@ -806,6 +992,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 
 			It("should not do anything if source sync addres is not set", func() {
 				sourceVMI.Status.MigrationState.SourceState = &virtv1.VirtualMachineInstanceMigrationSourceState{}
+				storeVMI(controller, sourceVMI)
 				err := controller.handleSourceState(sourceVMI, sourceMigration)
 				Expect(err).ToNot(HaveOccurred())
 			})
@@ -825,6 +1012,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 				}
 				err = controller.vmiInformer.GetStore().Delete(targetVMI)
 				Expect(err).ToNot(HaveOccurred())
+				storeVMI(controller, sourceVMI)
 				err = controller.handleSourceState(sourceVMI, sourceMigration)
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring(fmt.Sprintf(sourceUnableToLocateVMIMigrationIDErrorMsg, testMigrationID)))
@@ -843,6 +1031,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 						MigrationUID: targetTestMigrationUID,
 					},
 				}
+				storeVMI(controller, sourceVMI)
 				err := controller.handleSourceState(sourceVMI, sourceMigration)
 				Expect(err).ToNot(HaveOccurred())
 				verifyTarget(controller, targetVMI, localTCPConn.Addr().String())
@@ -850,6 +1039,56 @@ var _ = Describe("VMI status synchronization controller", func() {
 		})
 
 		Context("handleTargetState", func() {
+			DescribeTable("clears receive state only after successful terminal publication and target cleanup", func(finalized, remotePresent bool) {
+				targetVMI.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+					MigrationUID: targetMigration.UID, Completed: true,
+					SourceState: &virtv1.VirtualMachineInstanceMigrationSourceState{
+						VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+							MigrationUID: sourceMigration.UID, SyncAddress: pointer.P(localTCPConn.Addr().String()),
+						},
+					},
+					TargetState: &virtv1.VirtualMachineInstanceMigrationTargetState{
+						VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+							MigrationUID: targetMigration.UID, SyncAddress: pointer.P(localTCPConn.Addr().String()),
+						},
+					},
+				}
+				if !finalized {
+					targetVMI.Annotations = map[string]string{virtv1.CreateMigrationTarget: "true"}
+				}
+				targetMigration.Status.Phase = virtv1.MigrationSucceeded
+				storeVMI(controller, targetVMI)
+				if !remotePresent {
+					Expect(controller.vmiInformer.GetStore().Delete(sourceVMI)).To(Succeed())
+				}
+				err = controller.handleTargetState(targetVMI.DeepCopy(), targetMigration)
+				if remotePresent {
+					Expect(err).NotTo(HaveOccurred())
+					source, getErr := controller.client.VirtualMachineInstance(sourceVMI.Namespace).Get(
+						context.Background(), sourceVMI.Name, metav1.GetOptions{},
+					)
+					Expect(getErr).NotTo(HaveOccurred())
+					Expect(source.Status.MigrationState.Completed).To(BeTrue())
+				} else {
+					Expect(err).To(HaveOccurred())
+				}
+				got, getErr := controller.client.VirtualMachineInstance(targetVMI.Namespace).Get(
+					context.Background(), targetVMI.Name, metav1.GetOptions{},
+				)
+				Expect(getErr).NotTo(HaveOccurred())
+				if finalized && remotePresent {
+					Expect(got.Status.MigrationState.SourceState).To(BeNil())
+					Expect(got.Status.MigrationState.TargetState).To(BeNil())
+				} else {
+					Expect(got.Status.MigrationState.SourceState).NotTo(BeNil())
+					Expect(got.Status.MigrationState.TargetState).NotTo(BeNil())
+				}
+			},
+				Entry("after acknowledgement", true, true),
+				Entry("while target cleanup is pending", false, true),
+				Entry("when publication fails", true, false),
+			)
+
 			It("should not do anything if target doesn't have target migration", func() {
 				// no source migration
 				err := controller.handleTargetState(targetVMI, targetMigration)
@@ -862,6 +1101,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 
 			It("should not do anything if target sync addres is not set", func() {
 				targetVMI.Status.MigrationState.TargetState = &virtv1.VirtualMachineInstanceMigrationTargetState{}
+				storeVMI(controller, targetVMI)
 				err := controller.handleTargetState(targetVMI, targetMigration)
 				Expect(err).ToNot(HaveOccurred())
 			})
@@ -881,6 +1121,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 				}
 				err = controller.vmiInformer.GetStore().Delete(sourceVMI)
 				Expect(err).ToNot(HaveOccurred())
+				storeVMI(controller, targetVMI)
 				err = controller.handleTargetState(targetVMI, targetMigration)
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring(fmt.Sprintf(targetUnableToLocateVMIMigrationIDErrorMsg, testMigrationID)))
@@ -899,6 +1140,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 						MigrationUID: sourceTestMigrationUID,
 					},
 				}
+				storeVMI(controller, targetVMI)
 				err := controller.handleTargetState(targetVMI, targetMigration)
 				Expect(err).ToNot(HaveOccurred())
 				verifySource(controller, sourceVMI, localTCPConn.Addr().String())
@@ -1034,6 +1276,8 @@ var _ = Describe("VMI status synchronization controller", func() {
 			Expect(err).ToNot(HaveOccurred())
 			targetKey, err := kvcontroller.KeyFunc(targetVMI)
 			Expect(err).ToNot(HaveOccurred())
+			refreshVMI(controller, sourceVMI)
+			refreshVMI(controller, targetVMI)
 			err = controller.execute(targetKey)
 			Expect(err).ToNot(HaveOccurred())
 			verifyTarget(controller, targetVMI, localTCPConn.Addr().String())
@@ -1054,7 +1298,12 @@ var _ = Describe("VMI status synchronization controller", func() {
 
 		BeforeEach(func() {
 			remoteMigrationInformer, _ := testutils.NewFakeInformerFor(&virtv1.VirtualMachineInstanceMigration{})
-			remoteController, err = NewSynchronizationController(virtClient, vmiInformer, remoteMigrationInformer, tlsConfig, tlsConfig, "0.0.0.0", 9186, "")
+			remoteController, err = NewSynchronizationController(virtClient, vmiInformer, remoteMigrationInformer, "0.0.0.0", 9186, "")
+			Expect(err).ToNot(HaveOccurred())
+			// The pins the management layer hands over between the clusters.
+			localID, err := controller.identity(testMigrationID)
+			Expect(err).ToNot(HaveOccurred())
+			remoteID, err := remoteController.identity(testMigrationID)
 			Expect(err).ToNot(HaveOccurred())
 
 			remoteTCPConn, err := remoteController.createTcpListener()
@@ -1080,6 +1329,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 			_, err = virtClient.VirtualMachineInstance(targetVMI.Namespace).Create(context.TODO(), targetVMI, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 			targetMigration = createTargetMigration(testMigrationID, targetVMI.Name, targetVMI.Namespace)
+			targetMigration.Annotations = map[string]string{virtv1.MigrationPeerSyncPinAnnotation: localID.Pin}
 			err = remoteMigrationInformer.GetStore().Add(targetMigration)
 			Expect(err).ToNot(HaveOccurred())
 			_, err = virtfakeClient.KubevirtV1().VirtualMachineInstanceMigrations(targetVMI.Namespace).Create(context.TODO(), targetMigration, metav1.CreateOptions{})
@@ -1092,6 +1342,7 @@ var _ = Describe("VMI status synchronization controller", func() {
 			Expect(err).ToNot(HaveOccurred())
 			remoteURL, err = remoteController.getLocalSynchronizationAddress()
 			sourceMigration = createSourceMigration(testMigrationID, sourceVMI.Name, remoteURL, sourceVMI.Namespace)
+			sourceMigration.Annotations = map[string]string{virtv1.MigrationPeerSyncPinAnnotation: remoteID.Pin}
 			err = migrationInformer.GetStore().Add(sourceMigration)
 			Expect(err).ToNot(HaveOccurred())
 			_, err = virtfakeClient.KubevirtV1().VirtualMachineInstanceMigrations(sourceVMI.Namespace).Create(context.TODO(), sourceMigration, metav1.CreateOptions{})
@@ -1151,6 +1402,8 @@ var _ = Describe("VMI status synchronization controller", func() {
 			By("calling execute on the target")
 			targetKey, err := kvcontroller.KeyFunc(targetVMI)
 			Expect(err).ToNot(HaveOccurred())
+			refreshVMI(controller, sourceVMI)
+			refreshVMI(remoteController, targetVMI)
 			err = remoteController.execute(targetKey)
 			Expect(err).ToNot(HaveOccurred())
 
@@ -1192,6 +1445,8 @@ var _ = Describe("VMI status synchronization controller", func() {
 			Expect(updatedTargetVMI.Status.MigrationState.SourceState.Pod).To(Equal(sourcePodName))
 
 			By("updating the target state")
+			targetVMI, err = remoteController.client.VirtualMachineInstance(targetVMI.Namespace).Get(context.Background(), targetVMI.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
 			targetVMI.Status.MigrationState.TargetState.Pod = targetPodName
 			err = remoteController.vmiInformer.GetStore().Update(targetVMI)
 			Expect(err).ToNot(HaveOccurred())
@@ -1300,6 +1555,151 @@ var _ = Describe("VMI status synchronization controller", func() {
 			Expect(count).To(Equal(1), "there should be one item in the map")
 		})
 
+		It("requeues a VMI lookup error without aborting startup recovery", func() {
+			sourceMigration.Status.Phase = virtv1.MigrationRunning
+			Expect(controller.migrationInformer.GetStore().Update(sourceMigration)).To(Succeed())
+			controller.vmiInformer = &informerWithVMIStoreError{SharedIndexInformer: controller.vmiInformer}
+			Expect(controller.rebuildConnectionsAndUpdateSyncAddress()).To(Succeed())
+			Expect(controller.queue.NumRequeues(virtcontroller.NamespacedKey(sourceVMI.Namespace, sourceVMI.Name))).To(BeNumerically(">", 0))
+		})
+
+		It("publishes an address rotation even when the synchronization pin stays unchanged", func() {
+			id, identityErr := controller.identity(testMigrationID)
+			Expect(identityErr).NotTo(HaveOccurred())
+			sourceVMI.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+				MigrationUID: sourceTestMigrationUID,
+				SourceState: &virtv1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+						MigrationUID: sourceTestMigrationUID, SyncPin: id.Pin, SyncAddress: pointer.P("old-address:9185"),
+					},
+				},
+			}
+			_, err = controller.client.VirtualMachineInstance(sourceVMI.Namespace).Update(context.Background(), sourceVMI, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			state := &sourceVMI.Status.MigrationState.SourceState.VirtualMachineInstanceCommonMigrationState
+			Expect(controller.publishSyncEndpoint(sourceVMI, testMigrationID, sourceTestMigrationUID, state)).To(Succeed())
+			actual, getErr := controller.client.VirtualMachineInstance(sourceVMI.Namespace).Get(
+				context.Background(), sourceVMI.Name, metav1.GetOptions{},
+			)
+			Expect(getErr).NotTo(HaveOccurred())
+			address, addressErr := controller.getLocalSynchronizationAddress()
+			Expect(addressErr).NotTo(HaveOccurred())
+			Expect(actual.Status.MigrationState.SourceState.SyncAddress).To(Equal(pointer.P(address)))
+			Expect(actual.Status.MigrationState.SourceState.SyncPin).To(Equal(id.Pin))
+		})
+
+		It("retries a failed startup patch and republishes the local endpoint after restart", func() {
+			sourceVMI.Status.MigrationState.SourceState = &virtv1.VirtualMachineInstanceMigrationSourceState{
+				VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+					MigrationUID: sourceTestMigrationUID,
+					SyncAddress:  pointer.P("old-controller:9185"),
+					SyncPin:      "old-pin",
+				},
+			}
+			sourceVMI.Status.MigrationState.TargetState = &virtv1.VirtualMachineInstanceMigrationTargetState{
+				VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{SyncAddress: pointer.P(remoteURL)},
+			}
+			_, err := controller.client.VirtualMachineInstance(sourceVMI.Namespace).Update(context.Background(), sourceVMI, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(controller.vmiInformer.GetStore().Update(sourceVMI)).To(Succeed())
+			failPatch := true
+			virtfakeClient.PrependReactor("patch", "virtualmachineinstances", func(clienttesting.Action) (bool, runtime.Object, error) {
+				if failPatch {
+					return true, nil, fmt.Errorf("temporary API error during recovery")
+				}
+				return false, nil, nil
+			})
+			Expect(controller.rebuildConnectionsAndUpdateSyncAddress()).To(Succeed(), "an API error for one migration must not abort controller startup")
+			key := virtcontroller.NamespacedKey(sourceVMI.Namespace, sourceVMI.Name)
+			Expect(controller.queue.NumRequeues(key)).To(BeNumerically(">", 0), "the affected VMI must be retried")
+			failPatch = false
+			vmi := sourceVMI.DeepCopy()
+			Expect(controller.publishSyncEndpoint(vmi, testMigrationID, "previous-migration",
+				&vmi.Status.MigrationState.SourceState.VirtualMachineInstanceCommonMigrationState)).NotTo(Succeed())
+			Expect(controller.publishSyncEndpoint(vmi, testMigrationID, sourceTestMigrationUID,
+				&vmi.Status.MigrationState.SourceState.VirtualMachineInstanceCommonMigrationState)).To(Succeed())
+			updated, err := controller.client.VirtualMachineInstance(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated.Status.MigrationState.SourceState.SyncAddress).To(Equal(pointer.P(localURL)))
+			id, err := controller.identity(testMigrationID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated.Status.MigrationState.SourceState.SyncPin).To(Equal(id.Pin))
+		})
+
+		DescribeTable("republishes the endpoint after completion without changing the outcome", func(target, failed bool) {
+			vmi, syncController := sourceVMI, controller
+			uid := sourceTestMigrationUID
+			if target {
+				vmi, syncController = targetVMI, remoteController
+				uid = targetTestMigrationUID
+			}
+			vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+				MigrationUID: types.UID(uid), Completed: true, Failed: failed, FailureReason: "recorded outcome",
+				SourceState: &virtv1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+						MigrationUID: sourceTestMigrationUID, SyncPin: "old-source-key", SyncAddress: pointer.P("old-source:9185"),
+					},
+				},
+				TargetState: &virtv1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+						MigrationUID: targetTestMigrationUID, SyncPin: "old-target-key", SyncAddress: pointer.P("old-target:9185"),
+					},
+				},
+			}
+			_, err = syncController.client.VirtualMachineInstance(vmi.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			local := vmi.DeepCopy()
+			own := &local.Status.MigrationState.SourceState.VirtualMachineInstanceCommonMigrationState
+			if target {
+				own = &local.Status.MigrationState.TargetState.VirtualMachineInstanceCommonMigrationState
+			}
+			Expect(syncController.publishSyncEndpoint(local, testMigrationID, types.UID(uid), own)).To(Succeed())
+			actual, err := syncController.client.VirtualMachineInstance(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			id, err := syncController.identity(testMigrationID)
+			Expect(err).NotTo(HaveOccurred())
+			address, err := syncController.getLocalSynchronizationAddress()
+			Expect(err).NotTo(HaveOccurred())
+			expected := vmi.Status.MigrationState.DeepCopy()
+			expectedOwn := &expected.SourceState.VirtualMachineInstanceCommonMigrationState
+			if target {
+				expectedOwn = &expected.TargetState.VirtualMachineInstanceCommonMigrationState
+			}
+			expectedOwn.SyncAddress, expectedOwn.SyncPin = &address, id.Pin
+			Expect(actual.Status.MigrationState).To(Equal(expected))
+		},
+			Entry("successful source", false, false), Entry("failed source", false, true),
+			Entry("successful target", true, false), Entry("failed target", true, true),
+		)
+
+		DescribeTable("rejects endpoint publication after another migration takes over", func(nestedOnly bool) {
+			sourceVMI.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
+				MigrationUID: sourceTestMigrationUID, Completed: true,
+				SourceState: &virtv1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
+						MigrationUID: sourceTestMigrationUID, SyncPin: "old-key",
+					},
+				},
+			}
+			if nestedOnly {
+				sourceVMI.Status.MigrationState.MigrationUID = ""
+			}
+			stale := sourceVMI.DeepCopy()
+			current := sourceVMI.DeepCopy()
+			if !nestedOnly {
+				current.Status.MigrationState.MigrationUID = "next-migration"
+			}
+			current.Status.MigrationState.SourceState.MigrationUID = "next-migration"
+			_, err = controller.client.VirtualMachineInstance(current.Namespace).Update(context.Background(), current, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(controller.publishSyncEndpoint(stale, testMigrationID, sourceTestMigrationUID,
+				&stale.Status.MigrationState.SourceState.VirtualMachineInstanceCommonMigrationState)).NotTo(Succeed())
+			actual, err := controller.client.VirtualMachineInstance(current.Namespace).Get(context.Background(), current.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(actual.Status.MigrationState).To(Equal(current.Status.MigrationState))
+			Expect(stale.Status.MigrationState.SourceState.SyncPin).To(Equal("old-key"))
+		}, Entry("top-level UID", false), Entry("early nested UID", true))
+
 		It("should properly rebuild source", func() {
 			remoteURL, err := controller.getLocalSynchronizationAddress()
 			Expect(err).ToNot(HaveOccurred())
@@ -1366,29 +1766,11 @@ var _ = Describe("VMI status synchronization controller", func() {
 			err = remoteController.migrationInformer.GetStore().Update(targetMigration)
 			Expect(err).ToNot(HaveOccurred())
 
-			res, err := controller.CancelMigration(context.Background(), &syncv1.MigrationCancelRequest{
-				MigrationUID: targetTestMigrationUID,
+			res, err := controller.CancelMigration(migrationPeerContext(testMigrationID), &syncv1.MigrationCancelRequest{
+				MigrationUID: sourceTestMigrationUID,
 			})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(res.Message).To(Equal("migration canceled"))
-		})
-
-		It("should not orphan-sync when source abort has not completed yet", func() {
-			sourceVMI.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{
-				MigrationUID:   sourceTestMigrationUID,
-				AbortRequested: true,
-				SourceState: &virtv1.VirtualMachineInstanceMigrationSourceState{
-					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
-						MigrationUID: sourceTestMigrationUID,
-					},
-				},
-				TargetState: &virtv1.VirtualMachineInstanceMigrationTargetState{
-					VirtualMachineInstanceCommonMigrationState: virtv1.VirtualMachineInstanceCommonMigrationState{
-						MigrationUID: targetTestMigrationUID,
-					},
-				},
-			}
-			Expect(needsOrphanSourceAbortSync(sourceVMI)).To(BeFalse())
 		})
 
 		It("should request source cancel when target migration is deleted", func() {
@@ -1627,10 +2009,64 @@ var _ = Describe("VMI status synchronization controller", func() {
 		Expect(loaded).To(BeFalse())
 	})
 
-	Context("resource handler functions", func() {
-		var (
-			sourceMigration, targetMigration *virtv1.VirtualMachineInstanceMigration
+	DescribeTable("changes migration finalizers without mutating the informer cache", func(final bool) {
+		migration := createTargetMigration("cache-migration", "cache-vmi", metav1.NamespaceDefault)
+		migration.Finalizers = []string{"keep"}
+		migration.Status.Phase = virtv1.MigrationRunning
+		if final {
+			migration.Status.Phase = virtv1.MigrationSucceeded
+			migration.Finalizers = append(migration.Finalizers, SynchronizationFinalizer)
+		}
+		Expect(controller.migrationInformer.GetStore().Add(migration)).To(Succeed())
+		_, err := controller.client.VirtualMachineInstanceMigration(migration.Namespace).Create(
+			context.Background(), migration, metav1.CreateOptions{},
 		)
+		Expect(err).NotTo(HaveOccurred())
+		before := migration.DeepCopy()
+		Expect(controller.handleMigrationFinalizer(migration)).To(Succeed())
+		cached, exists, err := controller.migrationInformer.GetStore().GetByKey(migration.Namespace + "/" + migration.Name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(exists).To(BeTrue())
+		Expect(cached).To(Equal(before))
+		actual, err := controller.client.VirtualMachineInstanceMigration(migration.Namespace).Get(
+			context.Background(), migration.Name, metav1.GetOptions{},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(actual.Finalizers).To(ContainElement("keep"))
+		if final {
+			Expect(actual.Finalizers).NotTo(ContainElement(SynchronizationFinalizer))
+		} else {
+			Expect(actual.Finalizers).To(ContainElement(SynchronizationFinalizer))
+		}
+	}, Entry("adds the active migration finalizer", false), Entry("removes the final migration finalizer", true))
+
+	DescribeTable("removes final migration finalizers independently of VMI state", func(present, superseded bool) {
+		migration := createTargetMigration(testMigrationID, "finished-vmi", metav1.NamespaceDefault)
+		migration.Status.Phase = virtv1.MigrationSucceeded
+		migration.Finalizers = []string{SynchronizationFinalizer}
+		Expect(controller.migrationInformer.GetStore().Add(migration)).To(Succeed())
+		_, err := controller.client.VirtualMachineInstanceMigration(migration.Namespace).Create(
+			context.Background(), migration, metav1.CreateOptions{},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		if present {
+			vmi := clientgoapi.NewMinimalVMI(migration.Spec.VMIName)
+			vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{MigrationUID: migration.UID, Completed: true}
+			if superseded {
+				vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{MigrationUID: "next-migration"}
+			}
+			Expect(controller.vmiInformer.GetStore().Add(vmi)).To(Succeed())
+		}
+		Expect(controller.execute(migration.Namespace + "/" + migration.Spec.VMIName)).To(Succeed())
+		got, err := controller.client.VirtualMachineInstanceMigration(migration.Namespace).Get(
+			context.Background(), migration.Name, metav1.GetOptions{},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.Finalizers).NotTo(ContainElement(SynchronizationFinalizer))
+	}, Entry("after target state cleanup", true, false), Entry("after VMI deletion", false, false), Entry("after a new migration", true, true))
+
+	Context("resource handler functions", func() {
+		var sourceMigration, targetMigration *virtv1.VirtualMachineInstanceMigration
 		BeforeEach(func() {
 			sourceMigration = createSourceMigration(testMigrationID, "test-vmi", "", k8sv1.NamespaceDefault)
 			targetMigration = createTargetMigration(testMigrationID, "test-vmi", k8sv1.NamespaceDefault)
@@ -2598,4 +3034,162 @@ func verifyVolumes(result []virtv1.StorageMigratedVolumeInfo, expectedLen int, v
 			verifyVolume(result[i], verifyOpts...)
 		}
 	}
+}
+
+var _ = Describe("copyLegacySourceFields", func() {
+	newSourceState := func(failed bool) *virtv1.VirtualMachineInstanceMigrationState {
+		now := metav1.Now()
+		return &virtv1.VirtualMachineInstanceMigrationState{
+			SourceState:    &virtv1.VirtualMachineInstanceMigrationSourceState{},
+			StartTimestamp: &now,
+			EndTimestamp:   &now,
+			Failed:         failed,
+			FailureReason:  "Domain job failed",
+		}
+	}
+
+	It("ends the migration on the target when the source failed", func() {
+		vmi := &virtv1.VirtualMachineInstance{}
+		vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{}
+
+		copyLegacySourceFields(vmi, newSourceState(true))
+
+		Expect(vmi.Status.MigrationState.EndTimestamp).ToNot(BeNil())
+		Expect(vmi.Status.MigrationState.Failed).To(BeTrue())
+		Expect(vmi.Status.MigrationState.FailureReason).To(Equal("Domain job failed"))
+	})
+
+	It("leaves the outcome to the target when the source has not failed", func() {
+		vmi := &virtv1.VirtualMachineInstance{}
+		vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{}
+
+		copyLegacySourceFields(vmi, newSourceState(false))
+
+		Expect(vmi.Status.MigrationState.Failed).To(BeFalse())
+		Expect(vmi.Status.MigrationState.Completed).To(BeFalse())
+	})
+})
+
+// storeVMI pushes the VMI of the informer to the client, as the controller patches the VMI it reads.
+func storeVMI(c *SynchronizationController, vmi *virtv1.VirtualMachineInstance) {
+	_, err := c.client.VirtualMachineInstance(vmi.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
+	Expect(err).ToNot(HaveOccurred())
+}
+
+// refreshVMI brings the informer up to date with the client after a patch by a handler.
+func refreshVMI(c *SynchronizationController, vmi *virtv1.VirtualMachineInstance) {
+	updated, err := c.client.VirtualMachineInstance(vmi.Namespace).Get(context.Background(), vmi.Name, metav1.GetOptions{})
+	Expect(err).ToNot(HaveOccurred())
+	Expect(c.vmiInformer.GetStore().Update(updated)).To(Succeed())
+}
+
+var _ = Describe("synchronization key", func() {
+	It("outlives the connection closed on the final state", func() {
+		s := &SynchronizationController{}
+		id, err := s.identity("m1")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(s.closeConnectionForMigrationID(&sync.Map{}, "m1")).To(Succeed())
+		again, err := s.identity("m1")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(again.Pin).To(Equal(id.Pin))
+	})
+})
+
+func migrationPeerContext(migrationID string) context.Context {
+	return peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{ServerName: migrationID}}})
+}
+
+var _ = Describe("Migration RPC authorization", func() {
+	DescribeTable("rejects unauthorized calls before accessing state", func(ctx context.Context, expected codes.Code) {
+		controller := &SynchronizationController{}
+		_, err := controller.SyncSourceMigrationStatus(ctx, &syncv1.VMIStatusRequest{MigrationID: "requested"})
+		Expect(status.Code(err)).To(Equal(expected))
+		_, err = controller.SyncTargetMigrationStatus(ctx, &syncv1.VMIStatusRequest{MigrationID: "requested"})
+		Expect(status.Code(err)).To(Equal(expected))
+		if expected == codes.Unauthenticated {
+			_, err = controller.CancelMigration(ctx, &syncv1.MigrationCancelRequest{MigrationUID: "uid"})
+			Expect(status.Code(err)).To(Equal(expected))
+		}
+	},
+		Entry("without a peer", context.Background(), codes.Unauthenticated),
+		Entry("without TLS", peer.NewContext(context.Background(), &peer.Peer{}), codes.Unauthenticated),
+		Entry("without SNI", migrationPeerContext(""), codes.Unauthenticated),
+		Entry("with another migration", migrationPeerContext("other"), codes.PermissionDenied),
+	)
+
+	DescribeTable("authorizes cancellation against the stored migration", func(receiving bool) {
+		informer, _ := testutils.NewFakeInformerFor(&virtv1.VirtualMachineInstanceMigration{})
+		Expect(informer.AddIndexers(cache.Indexers{"byUID": indexByMigrationUID})).To(Succeed())
+		migration := createSourceMigration("requested", "vmi", "", metav1.NamespaceDefault)
+		if receiving {
+			migration = createTargetMigration("requested", "vmi", metav1.NamespaceDefault)
+		}
+		Expect(informer.GetStore().Add(migration)).To(Succeed())
+		fakeClient := kubevirtfake.NewSimpleClientset(migration)
+		mock := kubecli.NewMockKubevirtClient(gomock.NewController(GinkgoT()))
+		mock.EXPECT().VirtualMachineInstanceMigration(migration.Namespace).Return(fakeClient.KubevirtV1().VirtualMachineInstanceMigrations(migration.Namespace)).AnyTimes()
+		controller := &SynchronizationController{migrationInformer: informer, client: mock}
+		request := &syncv1.MigrationCancelRequest{MigrationUID: string(migration.UID)}
+		_, err := controller.CancelMigration(migrationPeerContext("other"), request)
+		Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
+		Expect(fakeClient.Actions()).To(BeEmpty())
+		_, err = controller.CancelMigration(migrationPeerContext("requested"), request)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fakeClient.Actions()).To(HaveLen(1))
+		_, err = controller.CancelMigration(migrationPeerContext("requested"), &syncv1.MigrationCancelRequest{MigrationUID: "missing"})
+		Expect(status.Code(err)).To(Equal(codes.NotFound))
+	}, Entry("source", false), Entry("target", true))
+
+	It("preserves authenticated SNI through the gRPC TLS server", func() {
+		serverID, err := kvtls.NewEphemeralIdentity("server")
+		Expect(err).ToNot(HaveOccurred())
+		clientID, err := kvtls.NewEphemeralIdentity("client")
+		Expect(err).ToNot(HaveOccurred())
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		Expect(err).ToNot(HaveOccurred())
+		server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			config := serverID.ServerConfig(func() string { return clientID.Pin })
+			config.NextProtos = []string{"h2"}
+			return config, nil
+		}})))
+		syncv1.RegisterSynchronizeServer(server, &SynchronizationController{})
+		go server.Serve(listener)
+		DeferCleanup(server.Stop)
+		connection, err := grpc.Dial(listener.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(clientID.ClientConfig(func() string { return serverID.Pin }, "requested"))))
+		Expect(err).ToNot(HaveOccurred())
+		DeferCleanup(connection.Close)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rpc := syncv1.NewSynchronizeClient(connection)
+		_, err = rpc.SyncSourceMigrationStatus(ctx, &syncv1.VMIStatusRequest{MigrationID: "other"})
+		Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
+		_, err = rpc.SyncSourceMigrationStatus(ctx, &syncv1.VMIStatusRequest{MigrationID: "requested"})
+		Expect(err.Error()).To(ContainSubstring(noSourceStatusErrorMsg))
+	})
+})
+
+var _ = Describe("terminal target synchronization", func() {
+	DescribeTable("does not undo an established local outcome with an older remote status", func(failed bool) {
+		vmi := &virtv1.VirtualMachineInstance{}
+		vmi.Status.MigrationState = &virtv1.VirtualMachineInstanceMigrationState{Completed: true, Failed: failed}
+		remote := &virtv1.VirtualMachineInstanceMigrationState{TargetState: &virtv1.VirtualMachineInstanceMigrationTargetState{}}
+		copyLegacyTargetFields(vmi, remote)
+		Expect(vmi.Status.MigrationState.Completed).To(BeTrue())
+		Expect(vmi.Status.MigrationState.Failed).To(Equal(failed))
+	},
+		Entry("after successful completion", false),
+		Entry("after local failure", true),
+	)
+})
+
+type informerWithVMIStoreError struct{ cache.SharedIndexInformer }
+
+func (i *informerWithVMIStoreError) GetStore() cache.Store {
+	return vmiStoreWithLookupError{Store: i.SharedIndexInformer.GetStore()}
+}
+
+type vmiStoreWithLookupError struct{ cache.Store }
+
+func (vmiStoreWithLookupError) GetByKey(string) (item interface{}, exists bool, err error) {
+	return nil, false, fmt.Errorf("temporary VMI cache lookup failure")
 }

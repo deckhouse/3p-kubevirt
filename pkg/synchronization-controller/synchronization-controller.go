@@ -45,11 +45,15 @@ import (
 
 	context "golang.org/x/net/context"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 	"kubevirt.io/client-go/kubecli"
 	"kubevirt.io/client-go/log"
 
 	syncv1 "kubevirt.io/kubevirt/pkg/synchronizer-com/synchronization/v1"
+	kvtls "kubevirt.io/kubevirt/pkg/util/tls"
 )
 
 const (
@@ -79,13 +83,13 @@ type SynchronizationController struct {
 	vmiInformer       cache.SharedIndexInformer
 	migrationInformer cache.SharedIndexInformer
 
-	listener        net.Listener
-	bindAddress     string
-	bindPort        int
-	ip              string
-	clientTLSConfig *tls.Config
-	serverTLSConfig *tls.Config
-	timeout         int
+	listener    net.Listener
+	bindAddress string
+	bindPort    int
+	ip          string
+	timeout     int
+	// identities holds the ephemeral TLS key of each decentralized migration by its ID.
+	identities sync.Map
 
 	queue     workqueue.TypedRateLimitingInterface[string]
 	hasSynced func() bool
@@ -100,8 +104,6 @@ func NewSynchronizationController(
 	client kubecli.KubevirtClient,
 	vmiInformer cache.SharedIndexInformer,
 	migrationInformer cache.SharedIndexInformer,
-	clientTLSConfig,
-	serverTLSConfig *tls.Config,
 	bindAddress string,
 	bindPort int,
 	ip string,
@@ -109,8 +111,6 @@ func NewSynchronizationController(
 	syncController := &SynchronizationController{
 		vmiInformer:       vmiInformer,
 		migrationInformer: migrationInformer,
-		clientTLSConfig:   clientTLSConfig,
-		serverTLSConfig:   serverTLSConfig,
 		timeout:           defaultTimeout,
 		bindAddress:       bindAddress,
 		bindPort:          bindPort,
@@ -118,8 +118,10 @@ func NewSynchronizationController(
 		ip:                ip,
 	}
 
+	// The peer refuses the connection until it learns the pin of this cluster, which takes a few seconds:
+	// the default limiter would put the next attempt minutes away after a second of refusals.
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
-		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.NewTypedItemExponentialFailureRateLimiter[string](5*time.Millisecond, 5*time.Second),
 		workqueue.TypedRateLimitingQueueConfig[string]{Name: "sync-vmi-status"},
 	)
 	syncController.queue = queue
@@ -158,7 +160,9 @@ func NewSynchronizationController(
 		return nil, err
 	}
 
-	syncController.grpcServer = grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLSConfig)))
+	syncController.grpcServer = grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		GetConfigForClient: syncController.pinnedServerConfig,
+	})))
 	syncv1.RegisterSynchronizeServer(syncController.grpcServer, syncController)
 
 	return syncController, nil
@@ -201,18 +205,136 @@ func (s *SynchronizationController) deleteMigrationFunc(delObj interface{}) {
 		if !migration.IsDecentralized() {
 			return
 		}
+		// The key goes with the migration, not with the connection: a connection closed on the final state
+		// may be reopened, and the peer holds the pin of this very key.
 		if migration.Spec.Receive != nil {
+			s.identities.Delete(migration.Spec.Receive.MigrationID)
 			log.Log.V(4).Object(migration).Infof("closing receiving connection for migrationID %s", migration.Spec.Receive.MigrationID)
 			if err := s.closeConnectionForMigrationID(s.syncReceivingConnectionMap, migration.Spec.Receive.MigrationID); err != nil {
 				log.Log.Reason(err).Infof("unable to close connection for migrationID %s, possibly leaked connection", migration.Spec.Receive.MigrationID)
 			}
 		} else if migration.Spec.SendTo != nil {
+			s.identities.Delete(migration.Spec.SendTo.MigrationID)
 			log.Log.V(4).Object(migration).Infof("closing outbound connection for migrationID %s", migration.Spec.SendTo.MigrationID)
 			if err := s.closeConnectionForMigrationID(s.syncOutboundConnectionMap, migration.Spec.SendTo.MigrationID); err != nil {
 				log.Log.Reason(err).Infof("unable to close connection for migrationID %s, possibly leaked connection", migration.Spec.SendTo.MigrationID)
 			}
 		}
 	}
+}
+
+// The peers of a decentralized migration share no CA: each synchronization controller
+// generates a key for the migration and the peers verify each other by the pin of the
+// public key. The own pin is published in the VMI, the pin of the peer arrives in the
+// migration annotations, both handed over by the management layer out of band. The
+// client sends the migration ID as SNI for the server to pick the matching key.
+
+func (s *SynchronizationController) identity(migrationID string) (*kvtls.Identity, error) {
+	if obj, ok := s.identities.Load(migrationID); ok {
+		return obj.(*kvtls.Identity), nil
+	}
+	id, err := kvtls.NewEphemeralIdentity(migrationID)
+	if err != nil {
+		return nil, fmt.Errorf("generate the synchronization key for migration %s: %w", migrationID, err)
+	}
+	obj, _ := s.identities.LoadOrStore(migrationID, id)
+	return obj.(*kvtls.Identity), nil
+}
+
+func (s *SynchronizationController) pinnedServerConfig(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+	migrationID := hello.ServerName
+	obj, ok := s.identities.Load(migrationID)
+	if !ok {
+		return nil, fmt.Errorf("no synchronization key for migration %q: unknown or over", migrationID)
+	}
+	config := obj.(*kvtls.Identity).ServerConfig(func() string { return s.peerSyncPin(migrationID) })
+	config.NextProtos = []string{"h2"}
+	return config, nil
+}
+
+func (s *SynchronizationController) peerSyncPin(migrationID string) string {
+	migration, _ := s.findTargetMigrationFromMigrationID(migrationID)
+	if migration != nil {
+		if pin := migration.Annotations[virtv1.MigrationPeerSyncPinAnnotation]; pin != "" {
+			return pin
+		}
+	}
+	// When both migrations are local, the sender can already have the pin needed to publish source state.
+	migration, _ = s.findSourceMigrationFromMigrationID(migrationID)
+	if migration == nil {
+		return ""
+	}
+	return migration.Annotations[virtv1.MigrationPeerSyncPinAnnotation]
+}
+
+func syncEndpointStateField(vmi *virtv1.VirtualMachineInstance, state *virtv1.VirtualMachineInstanceCommonMigrationState) (string, error) {
+	ms := vmi.Status.MigrationState
+	if ms != nil && ms.SourceState != nil && state == &ms.SourceState.VirtualMachineInstanceCommonMigrationState {
+		return "sourceState", nil
+	}
+	if ms != nil && ms.TargetState != nil && state == &ms.TargetState.VirtualMachineInstanceCommonMigrationState {
+		return "targetState", nil
+	}
+	return "", fmt.Errorf("synchronization endpoint has no local migration state")
+}
+
+// publishSyncEndpoint refreshes the local address and key together so retries recover after a controller restart.
+func (s *SynchronizationController) publishSyncEndpoint(
+	vmi *virtv1.VirtualMachineInstance, migrationID string, migrationUID types.UID,
+	state *virtv1.VirtualMachineInstanceCommonMigrationState,
+) error {
+	if state.MigrationUID != migrationUID || migrationUID == "" {
+		return fmt.Errorf("synchronization endpoint belongs to migration %s, expected %s", state.MigrationUID, migrationUID)
+	}
+	id, err := s.identity(migrationID)
+	if err != nil {
+		return err
+	}
+	address, err := s.getLocalSynchronizationAddress()
+	if err != nil {
+		return err
+	}
+	if state.SyncPin == id.Pin && state.SyncAddress != nil && *state.SyncAddress == address {
+		return nil
+	}
+	field, err := syncEndpointStateField(vmi, state)
+	if err != nil {
+		return err
+	}
+	ms := vmi.Status.MigrationState
+	// Transport identity may rotate after Completed, until the final state is delivered.
+	// Patch only our address and pin; the final outcome and the peer's state are immutable here.
+	patchSet := patch.New()
+	if vmi.UID != "" {
+		patchSet.AddOption(patch.WithTest("/metadata/uid", vmi.UID))
+	}
+	if ms.MigrationUID != "" {
+		patchSet.AddOption(patch.WithTest("/status/migrationState/migrationUid", ms.MigrationUID))
+	} else {
+		patchSet.AddOption(patch.WithTest("/status/migrationState", ms))
+	}
+	path := "/status/migrationState/" + field
+	if state.MigrationUID != "" {
+		patchSet.AddOption(patch.WithTest(path+"/migrationUID", state.MigrationUID))
+	}
+	patchSet.AddOption(
+		patch.WithAdd(path+"/syncAddress", address),
+		patch.WithAdd(path+"/syncPin", id.Pin),
+	)
+	payload, err := patchSet.GeneratePayload()
+	if err != nil {
+		return err
+	}
+	_, err = s.client.VirtualMachineInstance(vmi.Namespace).Patch(
+		context.Background(), vmi.Name, types.JSONPatchType, payload, metav1.PatchOptions{},
+	)
+	if err != nil {
+		return err
+	}
+	state.SyncPin = id.Pin
+	state.SyncAddress = &address
+	log.Log.Object(vmi).Infof("published the synchronization endpoint for migration %s", migrationID)
+	return nil
 }
 
 func (s *SynchronizationController) closeConnectionForMigrationID(syncMap *sync.Map, migrationID string) error {
@@ -333,6 +455,11 @@ func (s *SynchronizationController) Execute() bool {
 }
 
 func (s *SynchronizationController) execute(key string) error {
+	// A VMI may have finished cleanup, started another migration, or disappeared.
+	// None of these may strand the finalizer on its previous final migration.
+	if err := s.removeFinalizerFromFinalMigrations(key); err != nil {
+		return err
+	}
 	// Fetch the latest VMI state from cache
 	obj, exists, _ := s.vmiInformer.GetStore().GetByKey(key)
 	if !exists {
@@ -390,7 +517,7 @@ func (s *SynchronizationController) execute(key string) error {
 		if err := s.clearDecentralizedLiveMigrationFailure(vmi); err != nil {
 			return err
 		}
-		log.Log.Object(vmi).V(4).Info("no active decentralized migration found for VMI")
+		log.Log.Object(vmi).V(2).Info("no active decentralized migration found for VMI")
 		return nil
 	}
 }
@@ -471,9 +598,30 @@ func (s *SynchronizationController) clearDecentralizedLiveMigrationFailure(vmi *
 	return nil
 }
 
+func (s *SynchronizationController) removeFinalizerFromFinalMigrations(key string) error {
+	namespace, name, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil {
+		return err
+	}
+	objects, err := s.migrationInformer.GetIndexer().ByIndex("byActiveVMIName", name)
+	if err != nil {
+		return err
+	}
+	for _, obj := range objects {
+		migration := obj.(*virtv1.VirtualMachineInstanceMigration)
+		if migration.Namespace == namespace && migration.IsDecentralized() && migration.IsFinal() {
+			if err := s.handleMigrationFinalizer(migration); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *SynchronizationController) handleMigrationFinalizer(migration *virtv1.VirtualMachineInstanceMigration) error {
-	originalMigration := migration.DeepCopy()
-	if !migration.IsFinal() && migration.DeletionTimestamp == nil {
+	originalMigration := migration
+	migration = migration.DeepCopy()
+	if !migration.IsFinal() {
 		controller.AddFinalizer(migration, SynchronizationFinalizer)
 	} else {
 		controller.RemoveFinalizer(migration, SynchronizationFinalizer)
@@ -564,20 +712,6 @@ func (s *SynchronizationController) getMigrationIDFromUID(migrationUID types.UID
 	return migrationID, nil
 }
 
-func (s *SynchronizationController) getOutboundSourceConnection(vmi *virtv1.VirtualMachineInstance, migrationState *virtv1.VirtualMachineInstanceMigrationState) (*SynchronizationConnection, error) {
-	if migrationState.TargetState == nil || migrationState.TargetState.SyncAddress == nil || *migrationState.TargetState.SyncAddress == "" {
-		return nil, nil
-	}
-	migrationID, err := s.resolveSourceOutboundMigrationID(migrationState)
-	if err != nil {
-		return nil, err
-	}
-	if migrationID == "" {
-		return nil, nil
-	}
-	return s.getOutboundConnectionByMigrationID(vmi, migrationID, *migrationState.TargetState.SyncAddress, s.syncOutboundConnectionMap)
-}
-
 func (s *SynchronizationController) resolveSourceOutboundMigrationID(migrationState *virtv1.VirtualMachineInstanceMigrationState) (string, error) {
 	if migrationState == nil || migrationState.SourceState == nil {
 		return "", nil
@@ -593,11 +727,47 @@ func (s *SynchronizationController) resolveSourceOutboundMigrationID(migrationSt
 	return "", nil
 }
 
-func (s *SynchronizationController) getOutboundTargetConnection(vmi *virtv1.VirtualMachineInstance, migrationState *virtv1.VirtualMachineInstanceMigrationState) (*SynchronizationConnection, error) {
-	if migrationState.SourceState == nil || migrationState.SourceState.SyncAddress == nil || *migrationState.SourceState.SyncAddress == "" {
+// getOutboundMigrationConnection prefers the migration annotation over the address exchanged in VMI status.
+func (s *SynchronizationController) getOutboundMigrationConnection(
+	vmi *virtv1.VirtualMachineInstance,
+	state *virtv1.VirtualMachineInstanceMigrationState,
+	migration *virtv1.VirtualMachineInstanceMigration,
+) (*SynchronizationConnection, error) {
+	if state == nil {
 		return nil, nil
 	}
-	return s.getOutboundConnection(vmi, migrationState.TargetState.MigrationUID, *migrationState.SourceState.SyncAddress, s.syncReceivingConnectionMap)
+	if migration == nil {
+		migrationID, err := s.resolveSourceOutboundMigrationID(state)
+		if err != nil || migrationID == "" || state.TargetState == nil || state.TargetState.SyncAddress == nil {
+			return nil, err
+		}
+		return s.getOutboundConnectionByMigrationID(vmi, migrationID, *state.TargetState.SyncAddress, s.syncOutboundConnectionMap)
+	}
+	var localState, remoteState *virtv1.VirtualMachineInstanceCommonMigrationState
+	connections := s.syncOutboundConnectionMap
+	switch {
+	case migration.Spec.SendTo != nil && state.SourceState != nil:
+		localState = &state.SourceState.VirtualMachineInstanceCommonMigrationState
+		if state.TargetState != nil {
+			remoteState = &state.TargetState.VirtualMachineInstanceCommonMigrationState
+		}
+	case migration.Spec.Receive != nil && state.TargetState != nil:
+		localState = &state.TargetState.VirtualMachineInstanceCommonMigrationState
+		if state.SourceState != nil {
+			remoteState = &state.SourceState.VirtualMachineInstanceCommonMigrationState
+		}
+		connections = s.syncReceivingConnectionMap
+	default:
+		return nil, nil
+	}
+	address := migration.Annotations[virtv1.MigrationPeerSyncAddressAnnotation]
+	if address == "" && remoteState != nil && remoteState.SyncAddress != nil {
+		address = *remoteState.SyncAddress
+	}
+	if address == "" {
+		return nil, nil
+	}
+	return s.getOutboundConnection(vmi, localState.MigrationUID, address, connections)
 }
 
 func (s *SynchronizationController) getOutboundConnection(vmi *virtv1.VirtualMachineInstance, migrationUID types.UID, syncAddress string, connectionMap *sync.Map) (*SynchronizationConnection, error) {
@@ -617,8 +787,26 @@ func (s *SynchronizationController) getOutboundConnectionByMigrationID(vmi *virt
 	}
 	log.Log.Object(vmi).V(4).Infof("found migration ID %s", migrationID)
 	obj, ok := connectionMap.Load(migrationID)
+	if ok {
+		current, valid := obj.(*SynchronizationConnection)
+		if valid && current.grpcClientConnection != nil && current.grpcClientConnection.Target() != syncAddress {
+			if err := current.Close(); err != nil {
+				return nil, err
+			}
+			connectionMap.Delete(migrationID)
+			ok = false
+		}
+	}
 	if !ok {
-		grpcClientConnection, err := s.createOutboundConnection(syncAddress)
+		if s.peerSyncPin(migrationID) == "" {
+			log.Log.Object(vmi).V(4).Infof("the pin of the peer synchronization controller for migration %s is not known yet", migrationID)
+			return nil, nil
+		}
+		id, err := s.identity(migrationID)
+		if err != nil {
+			return nil, err
+		}
+		grpcClientConnection, err := s.createOutboundConnection(syncAddress, id.ClientConfig(func() string { return s.peerSyncPin(migrationID) }, migrationID))
 		if err != nil {
 			return nil, err
 		}
@@ -643,12 +831,25 @@ func (s *SynchronizationController) handleSourceState(vmi *virtv1.VirtualMachine
 		// No migration state, don't do anything
 		return nil
 	}
-	if vmi.Status.MigrationState.SourceState == nil || vmi.Status.MigrationState.TargetState == nil {
-		// No migration state, don't do anything
+	if vmi.Status.MigrationState.SourceState == nil || vmi.Status.MigrationState.SourceState.MigrationUID == "" {
+		log.Log.Object(vmi).V(2).Info("source: no source state yet")
 		return nil
 	}
-
+	// The own pin goes out before anything of the peer is known: the peer waits for it to start.
+	// Without the migration object (the final push after an abort) there is no key to publish:
+	// the key went with the migration, and only a connection still open reaches the peer.
 	sourceState := vmi.Status.MigrationState.SourceState
+	if migration != nil {
+		err = s.publishSyncEndpoint(vmi, migration.Spec.SendTo.MigrationID, migration.UID,
+			&sourceState.VirtualMachineInstanceCommonMigrationState)
+		if err != nil {
+			return err
+		}
+	}
+	if vmi.Status.MigrationState.TargetState == nil {
+		log.Log.Object(vmi).V(2).Info("source: waiting for the target state")
+		return nil
+	}
 	if sourceState.SyncAddress == nil || *sourceState.SyncAddress == "" {
 		syncAddress, err := s.getLocalSynchronizationAddress()
 		if err != nil {
@@ -657,8 +858,8 @@ func (s *SynchronizationController) handleSourceState(vmi *virtv1.VirtualMachine
 		sourceState.SyncAddress = &syncAddress
 	}
 	targetState := vmi.Status.MigrationState.TargetState
-	if targetState.SyncAddress != nil && sourceState.MigrationUID != "" {
-		if outboundConnection, err = s.getOutboundSourceConnection(vmi, vmi.Status.MigrationState); err != nil {
+	if (targetState.SyncAddress != nil || migration.Annotations[virtv1.MigrationPeerSyncAddressAnnotation] != "") && sourceState.MigrationUID != "" {
+		if outboundConnection, err = s.getOutboundMigrationConnection(vmi, vmi.Status.MigrationState, migration); err != nil {
 			return err
 		}
 	}
@@ -697,15 +898,27 @@ func (s *SynchronizationController) handleTargetState(vmi *virtv1.VirtualMachine
 		// No migration state, don't do anything
 		return nil
 	}
-	if vmi.Status.MigrationState.TargetState == nil || vmi.Status.MigrationState.SourceState == nil {
-		// No migration state, don't do anything
+	if vmi.Status.MigrationState.TargetState == nil || vmi.Status.MigrationState.TargetState.MigrationUID == "" {
+		log.Log.Object(vmi).V(2).Infof("target: no target state yet for migration %s", migration.Spec.Receive.MigrationID)
+		return nil
+	}
+	// The own pin goes out before anything of the source is known: the source state arrives through
+	// the synchronization, which the source starts only once it holds this pin.
+	targetState := vmi.Status.MigrationState.TargetState
+	if err := s.publishSyncEndpoint(vmi, migration.Spec.Receive.MigrationID, migration.UID,
+		&targetState.VirtualMachineInstanceCommonMigrationState); err != nil {
+		return err
+	}
+	// Endpoint publication has updated the API; final cleanup tests this snapshot.
+	originalState := vmi.Status.MigrationState.DeepCopy()
+	if vmi.Status.MigrationState.SourceState == nil {
+		log.Log.Object(vmi).V(2).Infof("target: waiting for the source state of migration %s", migration.Spec.Receive.MigrationID)
 		return nil
 	}
 
 	var outboundConnection *SynchronizationConnection
 	var err error
 	sourceState := vmi.Status.MigrationState.SourceState
-	targetState := vmi.Status.MigrationState.TargetState
 	if targetState.SyncAddress == nil || *targetState.SyncAddress == "" {
 		syncAddress, err := s.getLocalSynchronizationAddress()
 		if err != nil {
@@ -714,8 +927,8 @@ func (s *SynchronizationController) handleTargetState(vmi *virtv1.VirtualMachine
 		targetState.SyncAddress = &syncAddress
 	}
 
-	if sourceState.SyncAddress != nil && targetState.MigrationUID != "" {
-		if outboundConnection, err = s.getOutboundTargetConnection(vmi, vmi.Status.MigrationState); err != nil {
+	if (sourceState.SyncAddress != nil || migration.Annotations[virtv1.MigrationPeerSyncAddressAnnotation] != "") && targetState.MigrationUID != "" {
+		if outboundConnection, err = s.getOutboundMigrationConnection(vmi, vmi.Status.MigrationState, migration); err != nil {
 			return err
 		}
 	}
@@ -748,6 +961,20 @@ func (s *SynchronizationController) handleTargetState(vmi *virtv1.VirtualMachine
 		}
 	}
 
+	// Only a successful final publication may discard the peer identity. The
+	// target handler must finish its own cleanup first (it removes the annotation).
+	if migration.IsFinal() && vmi.Status.MigrationState.Completed && !vmi.Status.MigrationState.Failed && !vmi.IsMigrationTarget() {
+		payload, err := patch.New(
+			patch.WithTest("/status/migrationState", originalState),
+			patch.WithRemove("/status/migrationState/sourceState"),
+			patch.WithRemove("/status/migrationState/targetState"),
+		).GeneratePayload()
+		if err != nil {
+			return err
+		}
+		_, err = s.client.VirtualMachineInstance(vmi.Namespace).Patch(ctx, vmi.Name, types.JSONPatchType, payload, metav1.PatchOptions{})
+		return err
+	}
 	return nil
 }
 
@@ -802,7 +1029,8 @@ func (s *SynchronizationController) rebuildConnectionsAndUpdateSyncAddress() err
 		if isOnGoingMigration(migration) {
 			vmi, err := s.getVMIFromMigration(migration)
 			if err != nil {
-				return err
+				s.requeueAfterRebuildError(migration, err)
+				continue
 			}
 			if vmi == nil {
 				// No VMI found, can't update it, so skip it.
@@ -813,13 +1041,13 @@ func (s *SynchronizationController) rebuildConnectionsAndUpdateSyncAddress() err
 				// We are the target
 				log.Log.Object(migration).Object(vmi).Info("found ongoing target migration for vmi, rebuilding connection")
 				if err := s.rebuildTargetConnection(migration, vmi); err != nil {
-					return err
+					s.requeueAfterRebuildError(migration, err)
 				}
 			} else if migration.Spec.SendTo != nil {
 				// We are the source
 				log.Log.Object(migration).Object(vmi).Info("found ongoing source migration for vmi, rebuilding connection")
 				if err := s.rebuildSourceConnection(migration, vmi); err != nil {
-					return err
+					s.requeueAfterRebuildError(migration, err)
 				}
 			}
 		}
@@ -827,54 +1055,45 @@ func (s *SynchronizationController) rebuildConnectionsAndUpdateSyncAddress() err
 	return nil
 }
 
+func (s *SynchronizationController) requeueAfterRebuildError(migration *virtv1.VirtualMachineInstanceMigration, err error) {
+	log.Log.Object(migration).Reason(err).Error("unable to restore the synchronization connection; retrying")
+	s.queue.AddRateLimited(controller.NamespacedKey(migration.Namespace, migration.Spec.VMIName))
+}
+
 func isOnGoingMigration(migration *virtv1.VirtualMachineInstanceMigration) bool {
 	return migration.IsDecentralized() && migration.Status.Phase != virtv1.MigrationFailed && migration.Status.Phase != virtv1.MigrationSucceeded
 }
 
 func (s *SynchronizationController) rebuildTargetConnection(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) error {
-	conn, err := s.getOutboundTargetConnection(vmi, vmi.Status.MigrationState)
+	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.TargetState != nil {
+		if err := s.publishSyncEndpoint(vmi, migration.Spec.Receive.MigrationID, migration.UID,
+			&vmi.Status.MigrationState.TargetState.VirtualMachineInstanceCommonMigrationState); err != nil {
+			return err
+		}
+	}
+	conn, err := s.getOutboundMigrationConnection(vmi, vmi.Status.MigrationState, migration)
 	if err != nil {
 		return err
 	}
-	if conn == nil {
-		return nil
-	}
-	s.syncReceivingConnectionMap.Store(migration.Spec.Receive.MigrationID, conn)
-	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.TargetState != nil {
-		url, err := s.getLocalSynchronizationAddress()
-		if err != nil {
-			return err
-		}
-		origVMI := vmi.DeepCopy()
-		vmi.Status.MigrationState.TargetState.SyncAddress = &url
-		// patching will cause reconcile loop to connect to remote to update
-		if err := s.patchVMI(context.Background(), origVMI, vmi); err != nil {
-			return err
-		}
+	if conn != nil {
+		s.syncReceivingConnectionMap.Store(migration.Spec.Receive.MigrationID, conn)
 	}
 	return nil
 }
 
 func (s *SynchronizationController) rebuildSourceConnection(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance) error {
-	conn, err := s.getOutboundSourceConnection(vmi, vmi.Status.MigrationState)
+	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.SourceState != nil {
+		if err := s.publishSyncEndpoint(vmi, migration.Spec.SendTo.MigrationID, migration.UID,
+			&vmi.Status.MigrationState.SourceState.VirtualMachineInstanceCommonMigrationState); err != nil {
+			return err
+		}
+	}
+	conn, err := s.getOutboundMigrationConnection(vmi, vmi.Status.MigrationState, migration)
 	if err != nil {
 		return err
 	}
-	if conn == nil {
-		return nil
-	}
-	s.syncOutboundConnectionMap.Store(migration.Spec.SendTo.MigrationID, conn)
-	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.SourceState != nil {
-		url, err := s.getLocalSynchronizationAddress()
-		if err != nil {
-			return err
-		}
-		origVMI := vmi.DeepCopy()
-		vmi.Status.MigrationState.SourceState.SyncAddress = &url
-		// patching will cause reconcile loop to connect to remote to update
-		if err := s.patchVMI(context.Background(), origVMI, vmi); err != nil {
-			return err
-		}
+	if conn != nil {
+		s.syncOutboundConnectionMap.Store(migration.Spec.SendTo.MigrationID, conn)
 	}
 	return nil
 }
@@ -899,11 +1118,11 @@ func (s *SynchronizationController) getLocalSynchronizationAddress() (string, er
 	return s.listener.Addr().String(), nil
 }
 
-func (s *SynchronizationController) createOutboundConnection(connectionURL string) (*grpc.ClientConn, error) {
+func (s *SynchronizationController) createOutboundConnection(connectionURL string, tlsConfig *tls.Config) (*grpc.ClientConn, error) {
 	logger := log.Log.With("outbound", connectionURL)
 	logger.Info("creating new synchronization grpc connection")
 
-	client, err := grpc.NewClient(connectionURL, grpc.WithTransportCredentials(credentials.NewTLS(s.clientTLSConfig)))
+	client, err := grpc.NewClient(connectionURL, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	return client, err
 }
 
@@ -947,6 +1166,9 @@ func (s *SynchronizationController) findMigrationFromMigrationIDByIndex(indexNam
 }
 
 func (s *SynchronizationController) SyncSourceMigrationStatus(ctx context.Context, request *syncv1.VMIStatusRequest) (*syncv1.VMIStatusResponse, error) {
+	if err := authorizeMigration(ctx, request.MigrationID); err != nil {
+		return nil, err
+	}
 	if request.VmiStatus == nil || len(request.VmiStatus.VmiStatusJson) == 0 {
 		return &syncv1.VMIStatusResponse{
 			Message: noSourceStatusErrorMsg,
@@ -976,7 +1198,7 @@ func (s *SynchronizationController) SyncSourceMigrationStatus(ctx context.Contex
 			Message: fmt.Sprintf("unable to unmarshal vmistatus for migrationID %s", request.MigrationID),
 		}, err
 	}
-	if remoteStatus.MigrationState == nil {
+	if remoteStatus.MigrationState == nil || remoteStatus.MigrationState.SourceState == nil {
 		return &syncv1.VMIStatusResponse{
 			Message: noSourceStatusErrorMsg,
 		}, fmt.Errorf(noSourceStatusErrorMsg)
@@ -1087,6 +1309,9 @@ func getMergedSourceMigratedVolumes(vmiMigratedVolumes []virtv1.StorageMigratedV
 }
 
 func (s *SynchronizationController) SyncTargetMigrationStatus(ctx context.Context, request *syncv1.VMIStatusRequest) (*syncv1.VMIStatusResponse, error) {
+	if err := authorizeMigration(ctx, request.MigrationID); err != nil {
+		return nil, err
+	}
 	if request.VmiStatus == nil || len(request.VmiStatus.VmiStatusJson) == 0 {
 		return &syncv1.VMIStatusResponse{
 			Message: noTargetStatusErrorMsg,
@@ -1117,7 +1342,7 @@ func (s *SynchronizationController) SyncTargetMigrationStatus(ctx context.Contex
 			Message: fmt.Sprintf("unable to unmarshal vmistatus for migrationID %s", request.MigrationID),
 		}, err
 	}
-	if remoteStatus.MigrationState == nil {
+	if remoteStatus.MigrationState == nil || remoteStatus.MigrationState.TargetState == nil {
 		return &syncv1.VMIStatusResponse{
 			Message: noTargetStatusErrorMsg,
 		}, fmt.Errorf(noTargetStatusErrorMsg)
@@ -1270,6 +1495,9 @@ func (s *SynchronizationController) patchVMI(ctx context.Context, origVMI, newVM
 // unrelated MigrationState fields (e.g. the virt-handler setting
 // ports while the sync controller sets SourceState).
 func addMigrationStateFieldPatches(patchSet *patch.PatchSet, origMS, newMS *virtv1.VirtualMachineInstanceMigrationState) {
+	if apiequality.Semantic.DeepEqual(origMS, newMS) {
+		return
+	}
 	if newMS == nil {
 		patchSet.AddOption(
 			patch.WithTest("/status/migrationState", origMS),
@@ -1278,12 +1506,25 @@ func addMigrationStateFieldPatches(patchSet *patch.PatchSet, origMS, newMS *virt
 		return
 	}
 
+	// Reject a patch if a new migration took over after the informer snapshot.
+	if origMS.MigrationUID != "" && origMS.MigrationUID == newMS.MigrationUID {
+		patchSet.AddOption(patch.WithTest("/status/migrationState/migrationUid", origMS.MigrationUID))
+	} else {
+		// Early receives have only a nested UID. Test the snapshot so that a
+		// subsequently installed migration cannot inherit this stale patch.
+		patchSet.AddOption(patch.WithTest("/status/migrationState", origMS))
+	}
+
 	patchMigrationStateField(patchSet, "startTimestamp", origMS.StartTimestamp, newMS.StartTimestamp)
 	patchMigrationStateField(patchSet, "endTimestamp", origMS.EndTimestamp, newMS.EndTimestamp)
-	patchMigrationStateField(patchSet, "targetNodeDomainReadyTimestamp", origMS.TargetNodeDomainReadyTimestamp, newMS.TargetNodeDomainReadyTimestamp)
+	patchMigrationStateField(patchSet, "targetNodeDomainReadyTimestamp",
+		origMS.TargetNodeDomainReadyTimestamp, newMS.TargetNodeDomainReadyTimestamp,
+	)
 	patchMigrationStateField(patchSet, "targetNodeDomainDetected", origMS.TargetNodeDomainDetected, newMS.TargetNodeDomainDetected)
 	patchMigrationStateField(patchSet, "targetNodeAddress", origMS.TargetNodeAddress, newMS.TargetNodeAddress)
-	patchMigrationStateField(patchSet, "targetDirectMigrationNodePorts", origMS.TargetDirectMigrationNodePorts, newMS.TargetDirectMigrationNodePorts)
+	patchMigrationStateField(patchSet, "targetDirectMigrationNodePorts",
+		origMS.TargetDirectMigrationNodePorts, newMS.TargetDirectMigrationNodePorts,
+	)
 	patchMigrationStateField(patchSet, "targetNode", origMS.TargetNode, newMS.TargetNode)
 	patchMigrationStateField(patchSet, "targetPod", origMS.TargetPod, newMS.TargetPod)
 	patchMigrationStateField(patchSet, "targetAttachmentPodUID", origMS.TargetAttachmentPodUID, newMS.TargetAttachmentPodUID)
@@ -1306,6 +1547,14 @@ func addMigrationStateFieldPatches(patchSet *patch.PatchSet, origMS, newMS *virt
 	patchMigrationStateField(patchSet, "targetState", origMS.TargetState, newMS.TargetState)
 	patchMigrationStateField(patchSet, "migrationNetworkType", origMS.MigrationNetworkType, newMS.MigrationNetworkType)
 	patchMigrationStateField(patchSet, "targetMemoryOverhead", origMS.TargetMemoryOverhead, newMS.TargetMemoryOverhead)
+	// Preserve the additional migration state maintained by this fork.
+	patchMigrationStateField(patchSet, "transferStatus", origMS.TransferStatus, newMS.TransferStatus)
+	patchMigrationStateField(patchSet, "transferPermitRequired", origMS.TransferPermitRequired, newMS.TransferPermitRequired)
+	patchMigrationStateField(patchSet, "transferPermitted", origMS.TransferPermitted, newMS.TransferPermitted)
+	patchMigrationStateField(patchSet, "downtimeMilliseconds", origMS.DowntimeMilliseconds, newMS.DowntimeMilliseconds)
+	patchMigrationStateField(patchSet, "downtimeWithoutNetworkMilliseconds",
+		origMS.DowntimeWithoutNetworkMilliseconds, newMS.DowntimeWithoutNetworkMilliseconds,
+	)
 }
 
 // patchMigrationStateField generates an add or test+replace JSON
@@ -1313,18 +1562,18 @@ func addMigrationStateFieldPatches(patchSet *patch.PatchSet, origMS, newMS *virt
 // omitempty). Unchanged fields are skipped. Zero originals use add
 // (field absent from JSON), non-zero use test+replace for conflict
 // detection.
-func patchMigrationStateField[T any](patchSet *patch.PatchSet, field string, orig, new T) {
-	if apiequality.Semantic.DeepEqual(orig, new) {
+func patchMigrationStateField[T any](patchSet *patch.PatchSet, field string, orig, changed T) {
+	if apiequality.Semantic.DeepEqual(orig, changed) {
 		return
 	}
 	path := "/status/migrationState/" + field
 	var zero T
 	if apiequality.Semantic.DeepEqual(orig, zero) {
-		patchSet.AddOption(patch.WithAdd(path, new))
+		patchSet.AddOption(patch.WithAdd(path, changed))
 	} else {
 		patchSet.AddOption(
 			patch.WithTest(path, orig),
-			patch.WithReplace(path, new),
+			patch.WithReplace(path, changed),
 		)
 	}
 }
@@ -1388,8 +1637,10 @@ func copyLegacyTargetFields(vmi *virtv1.VirtualMachineInstance, migrationState *
 	}
 	vmi.Status.MigrationState.TargetPod = targetState.Pod
 	copyCommonLegacyFields(vmi.Status.MigrationState, migrationState)
-	vmi.Status.MigrationState.Completed = migrationState.Completed
-	vmi.Status.MigrationState.Failed = migrationState.Failed
+	// Completion and failure are final within one migration UID. A delayed target
+	// update must not clear an outcome already established by the source controller.
+	vmi.Status.MigrationState.Completed = vmi.Status.MigrationState.Completed || migrationState.Completed
+	vmi.Status.MigrationState.Failed = vmi.Status.MigrationState.Failed || migrationState.Failed
 }
 
 func copyLegacySourceFields(vmi *virtv1.VirtualMachineInstance, migrationState *virtv1.VirtualMachineInstanceMigrationState) {
@@ -1406,6 +1657,15 @@ func copyLegacySourceFields(vmi *virtv1.VirtualMachineInstance, migrationState *
 			vmi.Status.MigrationState.AbortStatus = migrationState.AbortStatus
 		}
 		if migrationState.FailureReason != "" {
+			vmi.Status.MigrationState.FailureReason = migrationState.FailureReason
+		}
+	}
+	// A failure the source reports ends the migration on the target too. Without it the target sees the
+	// end timestamp the source sets on the failure, takes the migration for finished and completes it.
+	// Only a failure with that end timestamp counts: an abort in progress is not over yet.
+	if migrationState.Failed && migrationState.EndTimestamp != nil {
+		vmi.Status.MigrationState.Failed = true
+		if vmi.Status.MigrationState.FailureReason == "" {
 			vmi.Status.MigrationState.FailureReason = migrationState.FailureReason
 		}
 	}
@@ -1456,6 +1716,10 @@ func (s *SynchronizationController) runConnectionCleanup() {
 }
 
 func (s *SynchronizationController) CancelMigration(ctx context.Context, request *syncv1.MigrationCancelRequest) (*syncv1.MigrationCancelResponse, error) {
+	authenticatedID, err := authenticatedMigrationID(ctx)
+	if err != nil {
+		return nil, err
+	}
 	migrationUID := request.MigrationUID
 
 	migration, err := s.findMigrationFromMigrationIDByIndex("byUID", migrationUID)
@@ -1464,16 +1728,45 @@ func (s *SynchronizationController) CancelMigration(ctx context.Context, request
 			Message: fmt.Sprintf("unable to find migration to cancel for migrationUID %s", migrationUID),
 		}, err
 	}
-	if migration != nil {
-		log.Log.V(2).Object(migration).Infof("found migration to cancel for migrationUID %s", migrationUID)
-		if err := s.client.VirtualMachineInstanceMigration(migration.Namespace).Delete(ctx, migration.Name, metav1.DeleteOptions{}); err != nil {
-			return &syncv1.MigrationCancelResponse{
-				Message: fmt.Sprintf("unable to cancel migration for migrationUID %s", migrationUID),
-			}, err
-		}
-		log.Log.V(2).Object(migration).Infof("successfully deleted migration %s/%s for migrationUID %s", migration.Namespace, migration.Name, migrationUID)
+	if migration == nil {
+		return nil, status.Error(codes.NotFound, "migration not found")
 	}
+	if (migration.Spec.SendTo == nil && migration.Spec.Receive == nil) ||
+		(migration.Spec.SendTo != nil && migration.Spec.SendTo.MigrationID != authenticatedID) ||
+		(migration.Spec.Receive != nil && migration.Spec.Receive.MigrationID != authenticatedID) {
+		return nil, status.Error(codes.PermissionDenied, "TLS migration identity does not match the migration to cancel")
+	}
+	log.Log.V(2).Object(migration).Infof("found migration to cancel for migrationUID %s", migrationUID)
+	if err := s.client.VirtualMachineInstanceMigration(migration.Namespace).Delete(ctx, migration.Name, metav1.DeleteOptions{}); err != nil {
+		return &syncv1.MigrationCancelResponse{
+			Message: fmt.Sprintf("unable to cancel migration for migrationUID %s", migrationUID),
+		}, err
+	}
+	log.Log.V(2).Object(migration).Infof("successfully deleted migration %s/%s for migrationUID %s", migration.Namespace, migration.Name, migrationUID)
 	return &syncv1.MigrationCancelResponse{
 		Message: "migration canceled",
 	}, nil
+}
+
+func authenticatedMigrationID(ctx context.Context) (string, error) {
+	remote, ok := peer.FromContext(ctx)
+	if !ok || remote == nil {
+		return "", status.Error(codes.Unauthenticated, "TLS migration identity is required")
+	}
+	info, ok := remote.AuthInfo.(credentials.TLSInfo)
+	if !ok || info.State.ServerName == "" {
+		return "", status.Error(codes.Unauthenticated, "TLS migration identity is required")
+	}
+	return info.State.ServerName, nil
+}
+
+func authorizeMigration(ctx context.Context, migrationID string) error {
+	authenticatedID, err := authenticatedMigrationID(ctx)
+	if err != nil {
+		return err
+	}
+	if migrationID != authenticatedID {
+		return status.Error(codes.PermissionDenied, "TLS migration identity does not match the requested migration")
+	}
+	return nil
 }

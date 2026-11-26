@@ -22,7 +22,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,7 +31,6 @@ import (
 	"syscall"
 	"time"
 
-	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/util/certificate"
@@ -43,15 +41,20 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 
-	"kubevirt.io/kubevirt/pkg/healthz"
+	"github.com/deckhouse/kube-api-rewriter/pkg/proxy"
+	kubevirtrules "github.com/deckhouse/virtualization/src/kubevirt-rules"
+	flag "github.com/spf13/pflag"
+
 	"kubevirt.io/kubevirt/pkg/service"
 	kvtls "kubevirt.io/kubevirt/pkg/util/tls"
 	"kubevirt.io/kubevirt/pkg/virt-controller/leaderelectionconfig"
 
+	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
 	"kubevirt.io/client-go/kubevirt/scheme"
 	"kubevirt.io/client-go/log"
 	clientutil "kubevirt.io/client-go/util"
+	"kubevirt.io/client-go/version"
 
 	"kubevirt.io/kubevirt/pkg/certificates/bootstrap"
 	"kubevirt.io/kubevirt/pkg/controller"
@@ -64,6 +67,8 @@ import (
 const (
 	// Default port that virt-handler listens on.
 	defaultPort = 9185
+	// Default port of the health check.
+	defaultHealthPort = 8443
 	// Default address that virt-handler listens on.
 	defaultHost = "0.0.0.0"
 
@@ -81,10 +86,6 @@ const (
 	leaseName                      = "virt-synchronization-controller"
 )
 
-var (
-	apiHealthVersion = new(healthz.KubeApiHealthzVersion)
-)
-
 type synchronizationControllerApp struct {
 	service.ServiceListen
 
@@ -100,19 +101,15 @@ type synchronizationControllerApp struct {
 	externallyManaged  bool
 	ip                 string
 
-	serverTLSConfig       *tls.Config
-	clientTLSConfig       *tls.Config
-	clientcertmanager     certificate.Manager
+	healthPort            int
 	servercertmanager     certificate.Manager
 	clusterConfig         *virtconfig.ClusterConfig
 	reloadableRateLimiter *ratelimiter.ReloadableRateLimiter
-	caManager             kvtls.ClientCAManager
 
 	ctx context.Context
 }
 
 func (app *synchronizationControllerApp) prepareCertManager() (err error) {
-	app.clientcertmanager = bootstrap.NewFileCertificateManager(app.clientCertFilePath, app.clientKeyFilePath)
 	app.servercertmanager = bootstrap.NewFileCertificateManager(app.serverCertFilePath, app.serverKeyFilePath)
 	return
 }
@@ -141,22 +138,6 @@ func (app *synchronizationControllerApp) shouldChangeRateLimiter() {
 	log.Log.V(2).Infof("setting rate limiter to %v QPS and %v Burst", qps, burst)
 }
 
-func (app *synchronizationControllerApp) setupTLS(factory controller.KubeInformerFactory) error {
-	kubevirtCAConfigInformer := factory.KubeVirtCAConfigMap()
-	if err := kubevirtCAConfigInformer.SetWatchErrorHandler(func(r *cache.Reflector, err error) {
-		apiHealthVersion.Clear()
-		cache.DefaultWatchErrorHandler(context.TODO(), r, err)
-	}); err != nil {
-		return err
-	}
-
-	app.caManager = kvtls.NewCAManager(kubevirtCAConfigInformer.GetStore(), app.namespace, app.caConfigMapName)
-
-	app.serverTLSConfig = kvtls.SetupTLSForVirtSynchronizationControllerServer(app.caManager, app.servercertmanager, app.externallyManaged, app.clusterConfig)
-	app.clientTLSConfig = kvtls.SetupTLSForVirtSynchronizationControllerClients(app.caManager, app.clientcertmanager, app.externallyManaged)
-	return nil
-}
-
 func (app *synchronizationControllerApp) Run() {
 	var err error
 
@@ -165,8 +146,19 @@ func (app *synchronizationControllerApp) Run() {
 	app.ctx = ctx
 
 	envIP, _ := os.LookupEnv("MY_POD_IP")
-	ip, err := virthandler.FindMigrationIP(envIP)
+	ip, err := virthandler.FindMigrationIP(envIP, v1.MigrationInterfaceName)
+	if err != nil {
+		ip = envIP
+	}
 	app.ip = ip
+	// Listen on the address virt-operator publishes to other clusters, not on every address of the host
+	// (the pod runs in the host network when the clusters do not route pod addresses).
+	if app.BindAddress == "" {
+		app.BindAddress = ip
+		if app.BindAddress == "" {
+			app.BindAddress = defaultHost
+		}
+	}
 
 	app.LeaderElection = leaderelectionconfig.DefaultLeaderElectionConfiguration()
 
@@ -186,6 +178,10 @@ func (app *synchronizationControllerApp) Run() {
 	if retryCount >= maxRetryCount {
 		panic(fmt.Errorf("unable to get kubevirt client config after %d retries %v", maxRetryCount, err))
 	}
+
+	rewriteRules := kubevirtrules.KubevirtRewriteRules
+	rewriteRules.Init()
+	proxy.WrapRESTConfig(clientConfig, proxy.NewProxyRoundTripper("virt-synchronization-controller", proxy.ToRenamed, rewriteRules))
 
 	clientConfig.RateLimiter = app.reloadableRateLimiter
 	for retryCount = 0; retryCount < maxRetryCount; retryCount++ {
@@ -208,6 +204,7 @@ func (app *synchronizationControllerApp) Run() {
 		os.Exit(2)
 	}
 	log.Log.V(1).Infof("running in namespace %s", app.namespace)
+	log.Log.Infof("virt-synchronization-controller %s (%s)", version.Get().GitVersion, version.Get().GitCommit)
 	factory := controller.NewKubeInformerFactory(app.virtCli.RestClient(), app.virtCli, app.virtCli, nil, app.namespace)
 
 	vmiInformer := factory.VMI()
@@ -226,11 +223,6 @@ func (app *synchronizationControllerApp) Run() {
 	app.clusterConfig.SetConfigModifiedCallback(app.shouldChangeLogVerbosity)
 	// set rate limiter
 	app.clusterConfig.SetConfigModifiedCallback(app.shouldChangeRateLimiter)
-
-	if err := app.setupTLS(factory); err != nil {
-		log.Log.Criticalf("Error constructing migration tls config: %v", err)
-		os.Exit(2)
-	}
 
 	stop := app.ctx.Done()
 
@@ -251,8 +243,6 @@ func (app *synchronizationControllerApp) Run() {
 		app.virtCli,
 		vmiInformer,
 		migrationInformer,
-		app.clientTLSConfig,
-		app.serverTLSConfig,
 		app.BindAddress,
 		app.Port,
 		app.ip,
@@ -261,7 +251,6 @@ func (app *synchronizationControllerApp) Run() {
 		panic(err)
 	}
 
-	go app.clientcertmanager.Start()
 	go app.servercertmanager.Start()
 
 	factory.Start(stop)
@@ -271,10 +260,15 @@ func (app *synchronizationControllerApp) Run() {
 func (app *synchronizationControllerApp) runWithLeaderElection(synchronizationController *synchronization.SynchronizationController, stop <-chan struct{}) {
 	recorder := app.getNewRecorder(k8sv1.NamespaceAll, leaseName)
 
-	id, err := os.Hostname()
-	if err != nil {
-		log.Log.Criticalf("unable to get hostname: %v", err)
-		panic(err)
+	// The pod name, as virt-operator looks the leader pod up by the identity to publish its address; the
+	// hostname is the node name in the host network.
+	id := os.Getenv("POD_NAME")
+	if id == "" {
+		var err error
+		if id, err = os.Hostname(); err != nil {
+			log.Log.Criticalf("unable to get hostname: %v", err)
+			panic(err)
+		}
 	}
 
 	tlsConfig := kvtls.SetupPromTLS(app.servercertmanager, app.clusterConfig)
@@ -284,7 +278,7 @@ func (app *synchronizationControllerApp) runWithLeaderElection(synchronizationCo
 	log.Log.V(2).Infof("Listing on %s", app.Address())
 
 	server := &http.Server{
-		Addr:      "0.0.0.0:8443",
+		Addr:      fmt.Sprintf("0.0.0.0:%d", app.healthPort),
 		Handler:   mux,
 		TLSConfig: tlsConfig,
 		// Disable HTTP/2
@@ -355,8 +349,13 @@ func (app *synchronizationControllerApp) runWithLeaderElection(synchronizationCo
 					wg.Done()
 				},
 				OnStoppedLeading: func() {
-					log.Log.Error("leaderelection lost, shutting down controller")
+					// Stopping the controller is not enough: the goroutine waiting for a signal keeps
+					// the process alive and healthz keeps answering, so the pod would stay up with no
+					// leader election and no listener. Exit and let the kubelet restart it, as
+					// virt-controller does.
+					log.Log.Error("leaderelection lost, exiting")
 					controllerCancel()
+					os.Exit(1)
 				},
 			},
 		})
@@ -374,9 +373,8 @@ func (app *synchronizationControllerApp) getNewRecorder(namespace string, compon
 }
 
 func (app *synchronizationControllerApp) close() {
-	log.Log.V(1).Info("stopping client and server cert managers")
+	log.Log.V(1).Info("stopping the server cert manager")
 	// release resources associated with the application
-	app.clientcertmanager.Stop()
 	app.servercertmanager.Stop()
 }
 
@@ -388,12 +386,11 @@ func (app *synchronizationControllerApp) AddFlags() {
 	app.InitFlags()
 	app.AddCommonFlags()
 
-	if app.BindAddress == "" {
-		app.BindAddress = defaultHost
-	}
 	if app.Port == 0 {
 		app.Port = defaultPort
 	}
+	flag.IntVar(&app.healthPort, "health-port", defaultHealthPort,
+		"The port of the health check")
 	flag.StringVar(&app.caConfigMapName, "ca-configmap-name", defaultCAConfigMapName,
 		"The name of configmap containing CA certificates to authenticate requests presenting client certificates with matching CommonName")
 

@@ -135,7 +135,7 @@ var _ = Describe("MigrationProxy", func() {
 					tlsConfig,
 					mountRoot,
 					virtqemudRelativePath,
-					"123")
+					"123", func() {})
 
 				sourceProxy := NewSourceProxy(mountRoot, sourceRelativePath, "127.0.0.1:12345", tlsConfig, tlsConfig, "123")
 				defer targetProxy.Stop()
@@ -185,7 +185,7 @@ var _ = Describe("MigrationProxy", func() {
 				directListener, err := net.Listen("unix", directSock)
 				Expect(err).ShouldNot(HaveOccurred())
 
-				Expect(os.MkdirAll(filepath.Join(tmpDir, "run/kubevirt"), 0755)).To(Succeed())
+				Expect(os.MkdirAll(filepath.Join(tmpDir, "var/run/kubevirt"), 0755)).To(Succeed())
 
 				mountRoot, err := safepath.JoinAndResolveWithRelativeRoot(tmpDir)
 				Expect(err).ShouldNot(HaveOccurred())
@@ -194,11 +194,11 @@ var _ = Describe("MigrationProxy", func() {
 					MigrationConfiguration: migrationConfig,
 				})
 
-				manager := NewMigrationProxyManager(tlsConfig, tlsConfig, tlsConfig, config)
+				manager := NewMigrationProxyManager(nil, tlsConfig, tlsConfig, tlsConfig, config)
 				err = manager.StartTargetListener(
 					"mykey",
 					mountRoot,
-					[]string{virtqemudRelativePath, directRelativePath})
+					[]string{virtqemudRelativePath, directRelativePath}, "0.0.0.0")
 				Expect(err).ShouldNot(HaveOccurred())
 
 				destSrcPortMap := manager.GetTargetListenerPorts("mykey")
@@ -270,7 +270,7 @@ var _ = Describe("MigrationProxy", func() {
 				Expect(err).ShouldNot(HaveOccurred())
 				defer directListener.Close()
 
-				Expect(os.MkdirAll(filepath.Join(tmpDir, "run/kubevirt"), 0755)).To(Succeed())
+				Expect(os.MkdirAll(filepath.Join(tmpDir, "var/run/kubevirt"), 0755)).To(Succeed())
 
 				mountRoot, err := safepath.JoinAndResolveWithRelativeRoot(tmpDir)
 				Expect(err).ShouldNot(HaveOccurred())
@@ -279,11 +279,11 @@ var _ = Describe("MigrationProxy", func() {
 					MigrationConfiguration: migrationConfig,
 				})
 
-				manager := NewMigrationProxyManager(tlsConfig, tlsConfig, tlsConfig, config)
+				manager := NewMigrationProxyManager(nil, tlsConfig, tlsConfig, tlsConfig, config)
 				err = manager.StartTargetListener(
 					key1,
 					mountRoot,
-					[]string{virtqemudRelativePath, directRelativePath})
+					[]string{virtqemudRelativePath, directRelativePath}, "0.0.0.0")
 				Expect(err).ShouldNot(HaveOccurred())
 				destSrcPortMap := manager.GetTargetListenerPorts(key1)
 				err = manager.StartSourceListener(key1, "127.0.0.1", destSrcPortMap, mountRoot)
@@ -300,7 +300,7 @@ var _ = Describe("MigrationProxy", func() {
 				err = manager.StartTargetListener(
 					key2,
 					mountRoot,
-					[]string{virtqemudRelativePath, directRelativePath})
+					[]string{virtqemudRelativePath, directRelativePath}, "0.0.0.0")
 				Expect(err).Should(HaveOccurred())
 				Expect(err.Error()).To(Equal("unable to process new migration connections during virt-handler shutdown"))
 
@@ -502,9 +502,9 @@ var _ = Describe("MigrationProxy", func() {
 			})
 
 			It("creates a unix listener when the parent directory already exists", func() {
-				const sourceRelativePath = "/run/kubevirt/migrationproxy/source.sock"
+				const sourceRelativePath = "/var/run/kubevirt/migrationproxy/source.sock"
 
-				Expect(os.MkdirAll(filepath.Join(tmpDir, "run/kubevirt"), 0755)).To(Succeed())
+				Expect(os.MkdirAll(filepath.Join(tmpDir, "var/run/kubevirt"), 0755)).To(Succeed())
 
 				mountRoot, err := safepath.JoinAndResolveWithRelativeRoot(tmpDir)
 				Expect(err).ShouldNot(HaveOccurred())
@@ -520,7 +520,7 @@ var _ = Describe("MigrationProxy", func() {
 				Expect(err).ShouldNot(HaveOccurred())
 				Expect(conn.Close()).To(Succeed())
 
-				dirPath := filepath.Join(tmpDir, "run/kubevirt/migrationproxy")
+				dirPath := filepath.Join(tmpDir, "var/run/kubevirt/migrationproxy")
 				stat, err := os.Stat(dirPath)
 				Expect(err).ShouldNot(HaveOccurred())
 				Expect(stat.IsDir()).To(BeTrue())

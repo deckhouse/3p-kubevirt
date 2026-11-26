@@ -36,24 +36,32 @@ import (
 	diskutils "kubevirt.io/kubevirt/pkg/ephemeral-disk-utils"
 	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/util/net/ip"
+	kvtls "kubevirt.io/kubevirt/pkg/util/tls"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 )
 
 const (
 	LibvirtDirectMigrationPort = 49152
 	LibvirtBlockMigrationPort  = 49153
+	ConntrackSyncPort          = 49154
 )
 
-var migrationPortsRange = []int{LibvirtDirectMigrationPort, LibvirtBlockMigrationPort}
+var migrationPortsRange = []int{LibvirtDirectMigrationPort, LibvirtBlockMigrationPort, ConntrackSyncPort}
 
 type ProxyManager interface {
-	StartTargetListener(key string, mountRoot *safepath.Path, targetUnixFiles []string) error
+	StartTargetListener(key string, mountRoot *safepath.Path, targetUnixFiles []string, bindAddress string) error
 	GetTargetListenerPorts(key string) map[string]int
+	GetTargetBindAddress(key string) string
 	StopTargetListener(key string)
 
 	StartSourceListener(key string, targetAddress string, destSrcPortMap map[string]int, mountRoot *safepath.Path) error
 	GetSourceListenerFiles(key string) []string
 	StopSourceListener(key string)
+
+	// UsePinnedTLS switches the proxies of key to an ephemeral key pinned to the peer
+	// (a decentralized migration). It returns the pin of the own key to publish to the
+	// peer; peerPin is read at handshake time, as the peer publishes its pin later.
+	UsePinnedTLS(key string, peerPin func() string) (string, error)
 
 	OpenListenerCount() int
 
@@ -61,15 +69,23 @@ type ProxyManager interface {
 }
 
 type migrationProxyManager struct {
+	portRange          *PortRange
 	sourceProxies      map[string][]*migrationProxy
 	targetProxies      map[string][]*migrationProxy
 	managerLock        sync.Mutex
 	serverTLSConfig    *tls.Config
 	clientTLSConfig    *tls.Config
 	migrationTLSConfig *tls.Config
+	pinned             map[string]*pinnedTLS
 
 	isShuttingDown bool
 	config         *virtconfig.ClusterConfig
+}
+
+type pinnedTLS struct {
+	pin    string
+	server *tls.Config
+	client *tls.Config
 }
 
 type MigrationProxyListener interface {
@@ -93,7 +109,8 @@ type migrationProxy struct {
 	clientTLSConfig    *tls.Config
 	migrationTLSConfig *tls.Config
 
-	logger *log.FilteredLogger
+	logger   *log.FilteredLogger
+	freePort func()
 }
 
 func (m *migrationProxyManager) InitiateGracefulShutdown() {
@@ -118,22 +135,43 @@ func GetMigrationPortsList(isBlockMigration bool) (ports []int) {
 	return
 }
 
-func NewMigrationProxyManager(serverTLSConfig *tls.Config, clientTLSConfig, migrationTLSConfig *tls.Config, config *virtconfig.ClusterConfig) ProxyManager {
+func NewMigrationProxyManager(portRange *PortRange, serverTLSConfig *tls.Config, clientTLSConfig, migrationTLSConfig *tls.Config, config *virtconfig.ClusterConfig) ProxyManager {
 	return &migrationProxyManager{
+		portRange:          portRange,
 		sourceProxies:      make(map[string][]*migrationProxy),
 		targetProxies:      make(map[string][]*migrationProxy),
 		serverTLSConfig:    serverTLSConfig,
 		clientTLSConfig:    clientTLSConfig,
 		migrationTLSConfig: migrationTLSConfig,
+		pinned:             make(map[string]*pinnedTLS),
 		config:             config,
 	}
+}
+
+func (m *migrationProxyManager) UsePinnedTLS(key string, peerPin func() string) (string, error) {
+	m.managerLock.Lock()
+	defer m.managerLock.Unlock()
+
+	if p, ok := m.pinned[key]; ok {
+		return p.pin, nil
+	}
+	id, err := kvtls.NewEphemeralIdentity(key)
+	if err != nil {
+		return "", fmt.Errorf("generate the migration proxy key for %s: %w", key, err)
+	}
+	m.pinned[key] = &pinnedTLS{
+		pin:    id.Pin,
+		server: id.ServerConfig(peerPin),
+		client: id.ClientConfig(peerPin, key),
+	}
+	return id.Pin, nil
 }
 
 func SourceUnixFile(baseDir string, key string) string {
 	return filepath.Join(baseDir, "migrationproxy", key+"-source.sock")
 }
 
-func (m *migrationProxyManager) StartTargetListener(key string, mountRoot *safepath.Path, targetUnixFiles []string) error {
+func (m *migrationProxyManager) StartTargetListener(key string, mountRoot *safepath.Path, targetUnixFiles []string, bindAddress string) error {
 	m.managerLock.Lock()
 	defer m.managerLock.Unlock()
 
@@ -172,20 +210,42 @@ func (m *migrationProxyManager) StartTargetListener(key string, mountRoot *safep
 		}
 	}
 
-	zeroAddress := ip.GetIPZeroAddress()
-	proxiesList := []*migrationProxy{}
+	addr := bindAddress
+	if net.ParseIP(addr) == nil {
+		addr = ip.GetIPZeroAddress()
+	}
+
+	var proxiesList []*migrationProxy
 	serverTLSConfig := m.serverTLSConfig
 	if m.config.GetMigrationConfiguration().DisableTLS != nil && *m.config.GetMigrationConfiguration().DisableTLS {
 		serverTLSConfig = nil
 	}
+	if p, ok := m.pinned[key]; ok {
+		serverTLSConfig = p.server
+	}
+
+	if m.portRange != nil {
+		if len(targetUnixFiles) > m.portRange.AvailableCount() {
+			return fmt.Errorf("not enough ports available for starting %d migration proxies", len(targetUnixFiles))
+		}
+	}
+
 	for _, targetUnixFile := range targetUnixFiles {
-		proxy := NewTargetProxy(
-			zeroAddress,
-			0, // random port is used
-			serverTLSConfig,
-			mountRoot,
-			targetUnixFile,
-			key)
+		// 0 means random port is used
+		tcpBindPort := 0
+		if m.portRange != nil {
+			port, err := m.portRange.Alloc()
+			if err != nil {
+				return fmt.Errorf("failed to allocate port for migration proxy: %v", err)
+			}
+			tcpBindPort = port
+
+		}
+		proxy := NewTargetProxy(addr, tcpBindPort, serverTLSConfig, mountRoot, targetUnixFile, key, func() {
+			if m.portRange != nil {
+				m.portRange.Free(tcpBindPort)
+			}
+		})
 
 		err := proxy.Start()
 		if err != nil {
@@ -223,6 +283,15 @@ func ConstructProxyKey(id string, port int) string {
 		key += fmt.Sprintf("-%d", port)
 	}
 	return key
+}
+
+func (m *migrationProxyManager) GetTargetBindAddress(key string) string {
+	m.managerLock.Lock()
+	defer m.managerLock.Unlock()
+	if proxies, ok := m.targetProxies[key]; ok && len(proxies) > 0 {
+		return proxies[0].tcpBindAddress
+	}
+	return ""
 }
 
 func (m *migrationProxyManager) GetTargetListenerPorts(key string) map[string]int {
@@ -263,6 +332,7 @@ func (m *migrationProxyManager) StopTargetListener(key string) {
 			delete(m.targetProxies, key)
 		}
 	}
+	delete(m.pinned, key)
 }
 
 func (m *migrationProxyManager) StartSourceListener(key string, targetAddress string, destSrcPortMap map[string]int, mountRoot *safepath.Path) error {
@@ -310,11 +380,16 @@ func (m *migrationProxyManager) StartSourceListener(key string, targetAddress st
 		clientTLSConfig = nil
 		migrationTLSConfig = nil
 	}
+	// A decentralized migration authenticates with the key pinned for it, without a fallback.
+	if p, ok := m.pinned[key]; ok {
+		clientTLSConfig = p.client
+		migrationTLSConfig = p.client
+	}
 	proxiesList := []*migrationProxy{}
 	for destPort, srcPort := range destSrcPortMap {
 		proxyKey := ConstructProxyKey(key, srcPort)
 		targetFullAddr := net.JoinHostPort(targetAddress, destPort)
-		unixSocketPath := SourceUnixFile("/run/kubevirt", proxyKey)
+		unixSocketPath := SourceUnixFile("/var/run/kubevirt", proxyKey)
 
 		proxy := NewSourceProxy(mountRoot, unixSocketPath, targetFullAddr, clientTLSConfig, migrationTLSConfig, key)
 
@@ -354,6 +429,7 @@ func (m *migrationProxyManager) StopSourceListener(key string) {
 		}
 		delete(m.sourceProxies, key)
 	}
+	delete(m.pinned, key)
 }
 
 // SRC POD ENV(migration unix socket) <-> HOST ENV (tcp client) <-----> HOST ENV (tcp server) <-> TARGET POD ENV (virtqemud unix socket)
@@ -387,7 +463,7 @@ func NewTargetProxy(
 	serverTLSConfig *tls.Config,
 	mountRoot *safepath.Path,
 	targetAddress string,
-	vmiUID string) *migrationProxy {
+	vmiUID string, freePort func()) *migrationProxy {
 	return &migrationProxy{
 		tcpBindAddress:  tcpBindAddress,
 		tcpBindPort:     tcpBindPort,
@@ -399,8 +475,24 @@ func NewTargetProxy(
 		listenErrChan:   make(chan error, 1),
 		serverTLSConfig: serverTLSConfig,
 		logger:          log.Log.With("uid", vmiUID).With("outbound", filepath.Base(targetAddress)),
+		freePort:        freePort,
 	}
+}
 
+func NewVirtLauncherProxy() *migrationProxy {
+	const (
+		migrationProxySock = "/var/run/kubevirt/migrationproxy/wrap-virtqemud-sock"
+		virtQemudSock      = "/var/run/libvirt/virtqemud-sock"
+	)
+	return &migrationProxy{
+		unixSocketPath: migrationProxySock,
+		targetAddress:  virtQemudSock,
+		targetProtocol: "unix",
+		stopChan:       make(chan struct{}),
+		fdChan:         make(chan net.Conn, 1),
+		listenErrChan:  make(chan error, 1),
+		logger:         log.Log.With("migrationProxySock", migrationProxySock, "virtQemudSock", virtQemudSock, "proxy", "virt-launcher"),
+	}
 }
 
 func (m *migrationProxy) createTcpListener() error {
@@ -488,11 +580,13 @@ func (m *migrationProxy) createUnixListener() error {
 }
 
 func (m *migrationProxy) Stop() {
-
 	close(m.stopChan)
 	if m.listener != nil {
 		m.logger.Infof("proxy stopped listening")
 		m.listener.Close()
+	}
+	if m.freePort != nil {
+		m.freePort()
 	}
 }
 
