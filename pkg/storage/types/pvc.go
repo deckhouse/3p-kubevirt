@@ -29,9 +29,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+
 	virtv1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/log"
-	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	"kubevirt.io/kubevirt/pkg/controller"
 )
@@ -139,6 +140,9 @@ func GetPVCsFromVolumes(volumes []virtv1.Volume) map[string]string {
 func VirtVolumesToPVCMap(volumes []*virtv1.Volume, pvcStore cache.Store, namespace string) (map[string]*k8sv1.PersistentVolumeClaim, error) {
 	volumeNamesPVCMap := make(map[string]*k8sv1.PersistentVolumeClaim)
 	for _, volume := range volumes {
+		if volume.ContainerDisk != nil {
+			continue
+		}
 		claimName := PVCNameFromVirtVolume(volume)
 		if claimName == "" {
 			return nil, fmt.Errorf("volume %s is not a PVC or Datavolume", volume.Name)

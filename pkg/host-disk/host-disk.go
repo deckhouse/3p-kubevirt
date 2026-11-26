@@ -20,22 +20,22 @@
 package hostdisk
 
 import (
-	"errors"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"syscall"
 
-	"golang.org/x/sys/unix"
 	"kubevirt.io/client-go/log"
 
-	ephemeraldiskutils "kubevirt.io/kubevirt/pkg/ephemeral-disk-utils"
-	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/unsafepath"
 
 	k8sv1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/record"
+
+	"kubevirt.io/kubevirt/pkg/safepath"
 
 	v1 "kubevirt.io/api/core/v1"
 
@@ -50,6 +50,26 @@ const (
 	EventTypeToleratedSmallPV   = k8sv1.EventTypeNormal
 )
 
+// SourceVolumeSizesAnnotation gives a VMI that receives a migration from another cluster the sizes of the
+// source images by volume name, as JSON: the VMI here has not run, so its volume status has no sizes, and
+// the target image must have exactly the size of the source one.
+const SourceVolumeSizesAnnotation = "internal.virtualization.deckhouse.io/source-volume-sizes"
+
+// sourceVolumeSize is the size of the source image of the volume from SourceVolumeSizesAnnotation, 0 if
+// the VMI does not carry it.
+func sourceVolumeSize(vmi *v1.VirtualMachineInstance, volumeName string) int64 {
+	raw := vmi.Annotations[SourceVolumeSizesAnnotation]
+	if raw == "" {
+		return 0
+	}
+	var sizes map[string]int64
+	if err := json.Unmarshal([]byte(raw), &sizes); err != nil {
+		log.Log.Object(vmi).Reason(err).Warningf("ignoring the annotation %s", SourceVolumeSizesAnnotation)
+		return 0
+	}
+	return sizes[volumeName]
+}
+
 func ReplacePVCByHostDisk(vmi *v1.VirtualMachineInstance) error {
 	// If PVC is defined and it's not a BlockMode PVC, then it is replaced by HostDisk
 	// Filesystem PersistenVolumeClaim is mounted into pod as directory from node filesystem
@@ -61,6 +81,9 @@ func ReplacePVCByHostDisk(vmi *v1.VirtualMachineInstance) error {
 	pvcVolume := make(map[string]v1.VolumeStatus)
 	hotplugVolumes := make(map[string]bool)
 	for _, volumeStatus := range vmi.Status.VolumeStatus {
+		if volumeStatus.Size == 0 {
+			volumeStatus.Size = sourceVolumeSize(vmi, volumeStatus.Name)
+		}
 		if volumeStatus.HotplugVolume != nil {
 			hotplugVolumes[volumeStatus.Name] = true
 		}
@@ -124,6 +147,25 @@ func replaceForHostDisk(volumeSource *v1.VolumeSource, volumeName string, pvcVol
 	if size == 0 {
 		return fmt.Errorf("the size for volume %s is too low, must be at least 1MiB", volumeName)
 	}
+
+	// If it’s a PVC filesystem (we infer this indirectly by the presence of FilesystemOverhead), then prefer the actual
+	// virtual size of the existing source image when creating the target qcow2.
+	//
+	// QEMU requires source and target images used for block migration to have
+	// exactly the same virtual size. Creating a target image based solely on the
+	// requested volume size may result in a size mismatch and cause migration
+	// failures such as:
+	//
+	//   "Source and target image have different sizes"
+	//
+	// Align the source image size to 1 MiB and use it for target image creation
+	// to satisfy QEMU strict size checks.
+	if volumeStatus.PersistentVolumeClaimInfo != nil && volumeStatus.PersistentVolumeClaimInfo.FilesystemOverhead != nil {
+		if volumeStatus.Size > 0 && volumeStatus.Size < size {
+			size = util.AlignImageSizeTo1MiB(volumeStatus.Size, log.Log)
+		}
+	}
+
 	capacity.Set(size)
 	volumeSource.HostDisk = &v1.HostDisk{
 		Path:     file,
@@ -201,6 +243,15 @@ func createSparseRaw(diskdir *safepath.Path, diskName string, size int64) (err e
 	return nil
 }
 
+func createQcow2(fullPath string, size int64) (err error) {
+	log.Log.Infof("Create %s with qcow2 format", fullPath)
+	cmd := exec.Command("qemu-img", "create", "-f", "qcow2", "-o", "preallocation=falloc", fullPath, fmt.Sprintf("%db", size))
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("failed to create qcow2: %w", err)
+	}
+	return nil
+}
+
 func getPVCDiskImgPath(volumeName string, diskName string) string {
 	return path.Join(pvcBaseDir, volumeName, diskName)
 }
@@ -213,32 +264,31 @@ func GetMountedHostDiskDir(volumeName string) string {
 	return getPVCDiskImgPath(volumeName, "")
 }
 
-type DiskImgCreator struct {
-	dirBytesAvailableFunc  func(path string, reserve uint64) (uint64, error)
-	recorder               record.EventRecorder
-	lessPVCSpaceToleration int
-	minimumPVCReserveBytes uint64
-	mountRoot              *safepath.Path
+type HostDiskImgCreator struct {
+	mountRoot *safepath.Path
+
+	diskImgCreator diskImgCreator
 }
 
-func NewHostDiskCreator(recorder record.EventRecorder, lessPVCSpaceToleration int, minimumPVCReserveBytes uint64, mountRoot *safepath.Path) DiskImgCreator {
-	return DiskImgCreator{
-		dirBytesAvailableFunc:  dirBytesAvailable,
-		recorder:               recorder,
-		lessPVCSpaceToleration: lessPVCSpaceToleration,
-		minimumPVCReserveBytes: minimumPVCReserveBytes,
-		mountRoot:              mountRoot,
+func NewHostDiskImgCreator(recorder record.EventRecorder, lessPVCSpaceToleration int, minimumPVCReserveBytes uint64, mountRoot *safepath.Path) HostDiskImgCreator {
+	return HostDiskImgCreator{
+		mountRoot:      mountRoot,
+		diskImgCreator: newDiskImgCreator(recorder, lessPVCSpaceToleration, minimumPVCReserveBytes),
 	}
 }
 
-func (hdc *DiskImgCreator) setlessPVCSpaceToleration(toleration int) {
-	hdc.lessPVCSpaceToleration = toleration
+func (hdc *HostDiskImgCreator) setlessPVCSpaceToleration(toleration int) {
+	hdc.diskImgCreator.lessPVCSpaceToleration = toleration
 }
 
-func (hdc *DiskImgCreator) Create(vmi *v1.VirtualMachineInstance) error {
+func (hdc *HostDiskImgCreator) Create(vmi *v1.VirtualMachineInstance) error {
 	for _, volume := range vmi.Spec.Volumes {
 		if hostDisk := volume.VolumeSource.HostDisk; shouldMountHostDisk(hostDisk) {
-			if err := hdc.mountHostDiskAndSetOwnership(vmi, volume.Name, hostDisk); err != nil {
+			diskPath := hdc.diskPath(volume.Name, hostDisk.Path)
+			diskDir := hdc.diskDir(volume.Name)
+
+			requestedSize, _ := hostDisk.Capacity.AsInt64()
+			if err := hdc.diskImgCreator.CreateDiskAndSetOwnership(vmi, diskDir, diskPath, volume.Name, requestedSize); err != nil {
 				return err
 			}
 		}
@@ -246,75 +296,20 @@ func (hdc *DiskImgCreator) Create(vmi *v1.VirtualMachineInstance) error {
 	return nil
 }
 
+func (hdc *HostDiskImgCreator) diskPath(volumeName string, hostDiskPath string) string {
+	diskPath := GetMountedHostDiskPath(volumeName, hostDiskPath)
+	root := unsafepath.UnsafeRoot(hdc.mountRoot.Raw())
+
+	return filepath.Join(root, diskPath)
+}
+
+func (hdc *HostDiskImgCreator) diskDir(volumeName string) string {
+	diskDir := GetMountedHostDiskDir(volumeName)
+	root := unsafepath.UnsafeRoot(hdc.mountRoot.Raw())
+
+	return filepath.Join(root, diskDir)
+}
+
 func shouldMountHostDisk(hostDisk *v1.HostDisk) bool {
 	return hostDisk != nil && hostDisk.Type == v1.HostDiskExistsOrCreate && hostDisk.Path != ""
-}
-
-func (hdc *DiskImgCreator) mountHostDiskAndSetOwnership(vmi *v1.VirtualMachineInstance, volumeName string, hostDisk *v1.HostDisk) error {
-	diskDir, err := hdc.mountRoot.AppendAndResolveWithRelativeRoot(GetMountedHostDiskDir(volumeName))
-	if err != nil {
-		return fmt.Errorf("Resolve diskdir : %v", err)
-	}
-
-	diskPath, err := safepath.JoinNoFollow(diskDir, filepath.Base(hostDisk.Path))
-	fileNotExists := errors.Is(err, unix.ENOENT)
-	if err != nil && !fileNotExists {
-		return fmt.Errorf("Resolve diskPath :%v", err)
-	}
-
-	if fileNotExists {
-		if err := hdc.handleRequestedSizeAndCreateSparseRaw(vmi, diskDir, filepath.Base(hostDisk.Path), hostDisk); err != nil {
-			return err
-		}
-
-		diskPath, err = safepath.JoinNoFollow(diskDir, filepath.Base(hostDisk.Path))
-		if err != nil {
-			return fmt.Errorf("last %v", err)
-		}
-		// Change file ownership to the qemu user.
-		if err := ephemeraldiskutils.DefaultOwnershipManager.SetFileOwnership(diskPath); err != nil {
-			log.Log.Reason(err).Errorf("Couldn't set Ownership on %s: %v", diskPath, err)
-			return err
-		}
-	}
-	return nil
-}
-
-func (hdc *DiskImgCreator) handleRequestedSizeAndCreateSparseRaw(vmi *v1.VirtualMachineInstance, diskDir *safepath.Path, diskName string, hostDisk *v1.HostDisk) error {
-	size, err := hdc.dirBytesAvailableFunc(unsafepath.UnsafeAbsolute(diskDir.Raw()), hdc.minimumPVCReserveBytes)
-	availableSize := int64(size)
-	if err != nil {
-		return err
-	}
-	requestedSize, _ := hostDisk.Capacity.AsInt64()
-	if requestedSize > availableSize {
-		requestedSize, err = hdc.shrinkRequestedSize(vmi, requestedSize, availableSize, hostDisk)
-		if err != nil {
-			return err
-		}
-	}
-	err = createSparseRaw(diskDir, diskName, requestedSize)
-	if err != nil {
-		fullPath := filepath.Join(unsafepath.UnsafeAbsolute(diskDir.Raw()), diskName)
-		log.Log.Reason(err).Errorf("Couldn't create a sparse raw file for disk path: %s, error: %v", fullPath, err)
-		return err
-	}
-	return nil
-}
-
-func (hdc *DiskImgCreator) shrinkRequestedSize(vmi *v1.VirtualMachineInstance, requestedSize int64, availableSize int64, hostDisk *v1.HostDisk) (int64, error) {
-	// Some storage provisioners provide less space than requested, due to filesystem overhead etc.
-	// We tolerate some difference in requested and available capacity up to some degree.
-	// This can be configured with the "pvc-tolerate-less-space-up-to-percent" parameter in the kubevirt-config ConfigMap.
-	// It is provided as argument to virt-launcher.
-	toleratedSize := requestedSize * (100 - int64(hdc.lessPVCSpaceToleration)) / 100
-	if toleratedSize > availableSize {
-		return 0, fmt.Errorf("unable to create %s, not enough space, demanded size %d B is bigger than available space %d B, also after taking %v %% toleration into account",
-			hostDisk.Path, uint64(requestedSize), availableSize, hdc.lessPVCSpaceToleration)
-	}
-
-	msg := fmt.Sprintf("PV size too small: expected %v B, found %v B. Using it anyway, it is within %v %% toleration", requestedSize, availableSize, hdc.lessPVCSpaceToleration)
-	log.Log.Info(msg)
-	hdc.recorder.Event(vmi, EventTypeToleratedSmallPV, EventReasonToleratedSmallPV, msg)
-	return availableSize, nil
 }

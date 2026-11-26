@@ -20,9 +20,11 @@
 package hostdisk
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -37,19 +39,31 @@ import (
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
 
-	ephemeraldiskutils "kubevirt.io/kubevirt/pkg/ephemeral-disk-utils"
 	"kubevirt.io/kubevirt/pkg/libvmi"
 	libvmistatus "kubevirt.io/kubevirt/pkg/libvmi/status"
 	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/testutils"
 )
 
+// virtualSize returns the qcow2 virtual size of a disk image: the fork
+// creates host disks as qcow2, so the file size on disk exceeds the
+// requested capacity by the qcow2 metadata overhead.
+func virtualSize(imgPath string) int64 {
+	out, err := exec.Command("qemu-img", "info", "--output=json", imgPath).Output()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	var info struct {
+		VirtualSize int64 `json:"virtual-size"`
+	}
+	ExpectWithOffset(1, json.Unmarshal(out, &info)).To(Succeed())
+	return info.VirtualSize
+}
+
 var _ = Describe("HostDisk", func() {
 	var (
 		tempDir                    string
 		recorder                   *record.FakeRecorder
-		hostDiskCreator            DiskImgCreator
-		hostDiskCreatorWithReserve DiskImgCreator
+		hostDiskCreator            HostDiskImgCreator
+		hostDiskCreatorWithReserve HostDiskImgCreator
 	)
 
 	createTempDiskImg := func(volumeName string) os.FileInfo {
@@ -87,8 +101,8 @@ var _ = Describe("HostDisk", func() {
 		root, err := safepath.JoinAndResolveWithRelativeRoot("/")
 		Expect(err).NotTo(HaveOccurred())
 
-		hostDiskCreator = NewHostDiskCreator(recorder, 0, 0, root)
-		hostDiskCreatorWithReserve = NewHostDiskCreator(recorder, 10, 1048576, root)
+		hostDiskCreator = NewHostDiskImgCreator(recorder, 0, 0, root)
+		hostDiskCreatorWithReserve = NewHostDiskImgCreator(recorder, 10, 1048576, root)
 
 	})
 	createHostDisk := func(volumeName string) string {
@@ -149,17 +163,9 @@ var _ = Describe("HostDisk", func() {
 					Expect(err).NotTo(HaveOccurred())
 
 					// Check if images exist and the size is adequate to requirements
-					img1, err := os.Stat(vmi.Spec.Volumes[0].HostDisk.Path)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(img1.Size()).To(Equal(int64(67108864))) // 64Mi
-
-					img2, err := os.Stat(vmi.Spec.Volumes[1].HostDisk.Path)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(img2.Size()).To(Equal(int64(134217728))) // 128Mi
-
-					img3, err := os.Stat(vmi.Spec.Volumes[2].HostDisk.Path)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(img3.Size()).To(Equal(int64(83886080))) // 80Mi
+					Expect(virtualSize(vmi.Spec.Volumes[0].HostDisk.Path)).To(Equal(int64(67108864)))  // 64Mi
+					Expect(virtualSize(vmi.Spec.Volumes[1].HostDisk.Path)).To(Equal(int64(134217728))) // 128Mi
+					Expect(virtualSize(vmi.Spec.Volumes[2].HostDisk.Path)).To(Equal(int64(83886080)))  // 80Mi
 				})
 				It("Should stop creating disk images if there is not enough space and should return err", func() {
 					By("Creating a new VMI with HostDisk volumes")
@@ -176,9 +182,7 @@ var _ = Describe("HostDisk", func() {
 					// only first disk.img should be created
 					// when there is not enough space anymore
 					// function should return err and stop creating images
-					img1, err := os.Stat(vmi.Spec.Volumes[0].HostDisk.Path)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(img1.Size()).To(Equal(int64(67108864))) // 64Mi
+					Expect(virtualSize(vmi.Spec.Volumes[0].HostDisk.Path)).To(Equal(int64(67108864))) // 64Mi
 
 					_, err = os.Stat(vmi.Spec.Volumes[1].HostDisk.Path)
 					Expect(true).To(Equal(errors.Is(err, os.ErrNotExist)))
@@ -196,9 +200,7 @@ var _ = Describe("HostDisk", func() {
 					err := hostDiskCreatorWithReserve.Create(vmi)
 					Expect(err).NotTo(HaveOccurred())
 
-					img1, err := os.Stat(vmi.Spec.Volumes[0].HostDisk.Path)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(img1.Size()).To(Equal(int64(67108864))) // 64Mi
+					Expect(virtualSize(vmi.Spec.Volumes[0].HostDisk.Path)).To(Equal(int64(67108864))) // 64Mi
 				})
 				It("Should subtract reserve if there is NOT enough space on storage for requested size", func() {
 					By("Creating a new VMI with a HostDisk volume")
@@ -208,7 +210,7 @@ var _ = Describe("HostDisk", func() {
 
 					dirAvailable := uint64(64 << 20)
 
-					hostDiskCreatorWithReserve.dirBytesAvailableFunc = func(path string, reserve uint64) (uint64, error) {
+					hostDiskCreatorWithReserve.diskImgCreator.dirBytesAvailableFunc = func(path string, reserve uint64) (uint64, error) {
 						return dirAvailable - reserve, nil
 					}
 
@@ -216,9 +218,7 @@ var _ = Describe("HostDisk", func() {
 					err := hostDiskCreatorWithReserve.Create(vmi)
 					Expect(err).NotTo(HaveOccurred())
 
-					img1, err := os.Stat(vmi.Spec.Volumes[0].HostDisk.Path)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(img1.Size()).To(BeNumerically("==", dirAvailable-hostDiskCreatorWithReserve.minimumPVCReserveBytes)) // 64Mi minus reserve
+					Expect(virtualSize(vmi.Spec.Volumes[0].HostDisk.Path)).To(BeNumerically("==", dirAvailable-hostDiskCreatorWithReserve.diskImgCreator.minimumPVCReserveBytes)) // 64Mi minus reserve
 				})
 				It("Should refuse to create disk image if reserve causes image to exceed lessPVCSpaceToleration", func() {
 					By("Creating a new VMI with a HostDisk volume")
@@ -228,7 +228,7 @@ var _ = Describe("HostDisk", func() {
 
 					dirAvailable := uint64(64 << 20)
 
-					hostDiskCreatorWithReserve.dirBytesAvailableFunc = func(path string, reserve uint64) (uint64, error) {
+					hostDiskCreatorWithReserve.diskImgCreator.dirBytesAvailableFunc = func(path string, reserve uint64) (uint64, error) {
 						return dirAvailable - reserve, nil
 					}
 					hostDiskCreatorWithReserve.setlessPVCSpaceToleration(1) // 1% of 64Mi, tolerate up to 671088 bytes lost
@@ -256,6 +256,10 @@ var _ = Describe("HostDisk", func() {
 					calcToleratedSize := func(origSize uint64, diff int) uint64 {
 						return origSize * (100 - uint64(toleration) + uint64(diff)) / 100
 					}
+					// created images are aligned down to 1MiB
+					alignedDown := func(size uint64) uint64 {
+						return size / 1048576 * 1048576
+					}
 
 					fakeDirBytesAvailable := func(path string, reserve uint64) (uint64, error) {
 						if strings.Contains(path, "volume1") {
@@ -275,19 +279,15 @@ var _ = Describe("HostDisk", func() {
 					By("Setting the capacity for each HostDisk volume")
 
 					By("Executing CreateHostDisks func which should not create a disk.img")
-					hostDiskCreator.dirBytesAvailableFunc = fakeDirBytesAvailable
+					hostDiskCreator.diskImgCreator.dirBytesAvailableFunc = fakeDirBytesAvailable
 					err := hostDiskCreator.Create(vmi)
 					Expect(err).To(HaveOccurred())
 
 					// only first and second disk.img should be created, with the exact available size
 					// third disk is beyond toleration, function should return err and stop creating images
-					img1, err := os.Stat(vmi.Spec.Volumes[0].HostDisk.Path)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(uint64(img1.Size())).To(Equal(calcToleratedSize(size64Mi, 1))) // 64Mi - (toleration + 1%)
+					Expect(uint64(virtualSize(vmi.Spec.Volumes[0].HostDisk.Path))).To(Equal(alignedDown(calcToleratedSize(size64Mi, 1)))) // 64Mi - (toleration + 1%)
 
-					img2, err := os.Stat(vmi.Spec.Volumes[1].HostDisk.Path)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(uint64(img2.Size())).To(Equal(calcToleratedSize(size64Mi, 0))) // 64Mi
+					Expect(uint64(virtualSize(vmi.Spec.Volumes[1].HostDisk.Path))).To(Equal(alignedDown(calcToleratedSize(size64Mi, 0)))) // 64Mi
 
 					_, err = os.Stat(vmi.Spec.Volumes[2].HostDisk.Path)
 					Expect(true).To(Equal(errors.Is(err, os.ErrNotExist)))
@@ -298,14 +298,7 @@ var _ = Describe("HostDisk", func() {
 			})
 		})
 		Context("With existing disk.img", func() {
-			AfterEach(func() {
-				By("Switching back to the regular mock ownership manager")
-				ephemeraldiskutils.MockDefaultOwnershipManager()
-			})
-
-			It("Should not re-create or chown disk.img", func() {
-				By("Switching to an ownership manager that panics when called")
-				ephemeraldiskutils.MockDefaultOwnershipManagerWithFailure()
+			It("Should not re-create disk.img", func() {
 				By("Creating a disk.img before adding a HostDisk volume")
 				tmpDiskImg := createTempDiskImg("volume1")
 				By("Creating a new VMI with a HostDisk volumes")
@@ -462,6 +455,19 @@ var _ = Describe("HostDisk", func() {
 			),
 		)
 
+		It("in filemode sizes a received VMI by the source image", func() {
+			mode := k8sv1.PersistentVolumeFilesystem
+			overhead := v1.Percent("0.055")
+			info := vmi.Status.VolumeStatus[0].PersistentVolumeClaimInfo
+			info.VolumeMode, info.FilesystemOverhead = &mode, &overhead
+			info.Capacity = k8sv1.ResourceList{k8sv1.ResourceStorage: resource.MustParse("2Gi")}
+			info.Requests = k8sv1.ResourceList{k8sv1.ResourceStorage: resource.MustParse("2Gi")}
+			vmi.Annotations = map[string]string{SourceVolumeSizesAnnotation: `{"` + volumeName + `": 2028994560}`}
+
+			Expect(ReplacePVCByHostDisk(vmi)).To(Succeed())
+			assertHostDiskWithSize(resource.MustParse("1935Mi"))
+		})
+
 		It("in filemode without capacity or requested PVC size should fail", func() {
 			mode := k8sv1.PersistentVolumeFilesystem
 			vmi.Status.VolumeStatus[0].PersistentVolumeClaimInfo.VolumeMode = &mode
@@ -469,5 +475,28 @@ var _ = Describe("HostDisk", func() {
 			vmi.Status.VolumeStatus[0].PersistentVolumeClaimInfo.Requests = k8sv1.ResourceList{}
 			Expect(ReplacePVCByHostDisk(vmi)).ToNot(Succeed())
 		})
+	})
+})
+
+var _ = Describe("PVCDiskImgCreator", func() {
+	It("creates the image of a received hotplug volume with the size of the source image", func() {
+		mode := k8sv1.PersistentVolumeFilesystem
+		overhead := v1.Percent("0.055")
+		size := k8sv1.ResourceList{k8sv1.ResourceStorage: resource.MustParse("2Gi")}
+		vmi := libvmi.New()
+		vmi.Annotations = map[string]string{SourceVolumeSizesAnnotation: `{"vd-d1":2028994560}`}
+		vmi.Status.VolumeStatus = []v1.VolumeStatus{{
+			Name:          "vd-d1",
+			HotplugVolume: &v1.HotplugVolumeStatus{},
+			PersistentVolumeClaimInfo: &v1.PersistentVolumeClaimInfo{
+				ClaimName: "vd-d1", VolumeMode: &mode, FilesystemOverhead: &overhead, Capacity: size, Requests: size,
+			},
+		}}
+		c := NewPVCDiskImgCreator(record.NewFakeRecorder(10), 0, 0)
+		c.diskImgCreator.dirBytesAvailableFunc = func(string, uint64) (uint64, error) { return 4 << 30, nil }
+		img := filepath.Join(GinkgoT().TempDir(), "vd-d1.img")
+
+		Expect(c.Create(vmi, "vd-d1", img)).To(Succeed())
+		Expect(virtualSize(img)).To(Equal(int64(2028994560)))
 	})
 })

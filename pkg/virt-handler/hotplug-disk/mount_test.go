@@ -25,16 +25,19 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	mount "github.com/moby/sys/mountinfo"
 	"golang.org/x/sys/unix"
 
-	"kubevirt.io/kubevirt/pkg/checkpoint"
 	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/unsafepath"
+	virtcache "kubevirt.io/kubevirt/pkg/virt-handler/cache"
+	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -58,9 +61,29 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-handler/isolation"
 )
 
-const (
-	findmntByVolumeRes = "{\"filesystems\": [{\"target\":\"/%s\", \"source\":\"/dev/testvolume[%s]\", \"fstype\":\"xfs\", \"options\":\"rw,relatime,seclabel,attr2,inode64,logbufs=8,logbsize=32k,noquota\"}]}"
-)
+func findmntByVolume(volume string) []*mount.Info {
+	return []*mount.Info{
+		{
+			// LookupFindmntInfoByVolume matches mountpoints under the /path
+			// prefix used by the isolation detector.
+			Mountpoint: path.Join("/path", volume),
+			Source:     "/dev/testvolume",
+			FSType:     "xfs",
+			Options:    "rw,relatime,seclabel,attr2,inode64,logbufs=8,logbsize=32k,noquota",
+		},
+	}
+}
+
+func findmntByDevice(mountPoint string) []*mount.Info {
+	return []*mount.Info{
+		{
+			Mountpoint: mountPoint,
+			Source:     "/dev/testvolume",
+			FSType:     "xfs",
+			Options:    "rw,relatime,seclabel,attr2,inode64,logbufs=8,logbsize=32k,noquota",
+		},
+	}
+}
 
 var (
 	tempDir                string
@@ -72,12 +95,24 @@ var (
 	orgMknodCommand        = mknodCommand
 	orgMountCommand        = mountCommand
 	orgUnMountCommand      = unmountCommand
+	orgUnmountStale        = unmountStaleCommand
+	orgOpenMountTarget     = openMountTarget
 	orgIsMounted           = isMounted
 	orgIsBlockDevice       = isBlockDevice
-	orgFindMntByVolume     = findMntByVolume
-	orgFindMntByDevice     = findMntByDevice
+	orgFindMntByPID        = findMntByPID
+	orgFindMntByOne        = findMntByOne
 	orgNodeIsolationResult = nodeIsolationResult
 )
+
+// preparePodSocket creates the launcher command socket findVirtlauncherUID
+// checks to consider a pod alive.
+func preparePodSocket(tempDir, uid string) {
+	socketDir := filepath.Join(tempDir, uid, "volumes/kubernetes.io~empty-dir/sockets")
+	ExpectWithOffset(1, os.MkdirAll(socketDir, 0755)).To(Succeed())
+	f, err := os.Create(filepath.Join(socketDir, cmdclient.StandardLauncherSocketFileName))
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	ExpectWithOffset(1, f.Close()).To(Succeed())
+}
 
 var _ = Describe("HotplugVolume", func() {
 	var (
@@ -169,7 +204,7 @@ var _ = Describe("HotplugVolume", func() {
 
 			m = &volumeMounter{
 				mountRecords:       make(map[types.UID]*vmiMountTargetRecord),
-				checkpointManager:  checkpoint.NewSimpleCheckpointManager(tempDir),
+				checkpointManager:  virtcache.NewIterableCheckpointManager(tempDir),
 				hotplugDiskManager: hotplugdisk.NewHotplugDiskWithOptions(tempDir),
 			}
 			record = &vmiMountTargetRecord{
@@ -286,11 +321,14 @@ var _ = Describe("HotplugVolume", func() {
 			err = os.MkdirAll(targetPodPath, 0755)
 			Expect(err).ToNot(HaveOccurred())
 
+			cmdclient.SetPodsBaseDir(tempDir)
+			preparePodSocket(tempDir, "abcd")
+
 			record = &vmiMountTargetRecord{}
 
 			m = &volumeMounter{
 				mountRecords:       make(map[types.UID]*vmiMountTargetRecord),
-				checkpointManager:  checkpoint.NewSimpleCheckpointManager(tempDir),
+				checkpointManager:  virtcache.NewIterableCheckpointManager(tempDir),
 				skipSafetyCheck:    true,
 				hotplugDiskManager: hotplugdisk.NewHotplugDiskWithOptions(tempDir),
 				ownershipManager:   ownershipManager,
@@ -389,6 +427,8 @@ var _ = Describe("HotplugVolume", func() {
 			Expect(res).To(BeEquivalentTo("abcd"))
 			vmi.Status.ActivePods["abcdef"] = "host"
 			err = os.MkdirAll(filepath.Join(tempDir, "abcdef/volumes/kubernetes.io~empty-dir/hotplug-disks"), 0755)
+			Expect(err).ToNot(HaveOccurred())
+			preparePodSocket(tempDir, "abcdef")
 			res = m.findVirtlauncherUID(vmi)
 			Expect(res).To(BeEquivalentTo(""))
 		})
@@ -417,16 +457,19 @@ var _ = Describe("HotplugVolume", func() {
 				return true, nil
 			}
 
-			By("Mounting and validating expected rule is set")
-			setExpectedCgroupRuns(2)
-			expectCgroupRule(devices.BlockDevice, 482, 64, true)
-			err = m.mountBlockHotplugVolume(vmi, "testvolume", blockSourcePodUID, record, cgroupManagerMock)
+			By("Mounting and validating the expected allow rule is returned")
+			rule, err := m.mountBlockHotplugVolume(vmi, "testvolume", blockSourcePodUID, record, cgroupManagerMock)
 			Expect(err).ToNot(HaveOccurred())
+			Expect(rule).To(Equal(&devices.Rule{
+				Type: devices.BlockDevice, Major: 482, Minor: 64, Permissions: "rwm", Allow: true,
+			}))
 
-			By("Unmounting, we verify the reverse process happens")
-			expectCgroupRule(devices.BlockDevice, 482, 64, false)
-			err = m.unmountBlockHotplugVolumes(deviceFile, cgroupManagerMock)
+			By("Unmounting, we verify the reverse rule is returned")
+			rule, err = m.unmountBlockHotplugVolumes(deviceFile, cgroupManagerMock)
 			Expect(err).ToNot(HaveOccurred())
+			Expect(rule).To(Equal(&devices.Rule{
+				Type: devices.BlockDevice, Major: 482, Minor: 64, Permissions: "rwm", Allow: false,
+			}))
 		})
 
 		It("should not reuse a previous source UID for subsequent hotplug volumes", func() {
@@ -463,6 +506,11 @@ var _ = Describe("HotplugVolume", func() {
 				},
 			}
 
+			// mountFromPod only mounts volumes still present in the spec
+			for _, vs := range vmi.Status.VolumeStatus {
+				vmi.Spec.Volumes = append(vmi.Spec.Volumes, v1.Volume{Name: vs.Name})
+			}
+
 			for _, volume := range []struct {
 				sourceUID types.UID
 				name      string
@@ -487,8 +535,14 @@ var _ = Describe("HotplugVolume", func() {
 			isBlockDevice = func(fileName *safepath.Path) (bool, error) {
 				return true, nil
 			}
+			prevStatDevice := statDevice
+			DeferCleanup(func() { statDevice = prevStatDevice })
+			statDevice = func(fileName *safepath.Path) (os.FileInfo, error) {
+				return fakeStat(true, 0666, 123456), nil
+			}
 
-			setExpectedCgroupRuns(2)
+			// the fork applies the device rules of all volumes from one mount pass at once
+			setExpectedCgroupRuns(1)
 			expectCgroupRule(devices.BlockDevice, 482, 64, true)
 			ownershipManager.EXPECT().SetFileOwnership(gomock.Any()).Times(2)
 
@@ -569,11 +623,12 @@ var _ = Describe("HotplugVolume", func() {
 			deviceFileName, err := newFile(tempDir, "devicefile")
 			Expect(err).ToNot(HaveOccurred())
 
-			By("Mounting and validating expected rule is set")
-			setExpectedCgroupRuns(1)
-			expectCgroupRule(devices.BlockDevice, 482, 64, false)
-			err = m.unmountBlockHotplugVolumes(deviceFileName, cgroupManagerMock)
+			By("Unmounting and validating the expected deny rule is returned")
+			rule, err := m.unmountBlockHotplugVolumes(deviceFileName, cgroupManagerMock)
 			Expect(err).ToNot(HaveOccurred())
+			Expect(rule).To(Equal(&devices.Rule{
+				Type: devices.BlockDevice, Major: 482, Minor: 64, Permissions: "rwm", Allow: false,
+			}))
 		})
 
 		It("Should return error if deviceFile doesn' exist", func() {
@@ -583,7 +638,7 @@ var _ = Describe("HotplugVolume", func() {
 			deviceFileName, err := newFile(tempDir, "devicefile")
 			Expect(err).ToNot(HaveOccurred())
 			os.Remove(unsafepath.UnsafeAbsolute(deviceFileName.Raw()))
-			err = m.unmountBlockHotplugVolumes(deviceFileName, cgroupManagerMock)
+			_, err = m.unmountBlockHotplugVolumes(deviceFileName, cgroupManagerMock)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("no such file or directory"))
 		})
@@ -656,11 +711,14 @@ var _ = Describe("HotplugVolume", func() {
 			targetPodPath, err = newDir(tempDir, "abcd/volumes/kubernetes.io~empty-dir/hotplug-disks")
 			Expect(err).ToNot(HaveOccurred())
 
+			cmdclient.SetPodsBaseDir(tempDir)
+			preparePodSocket(tempDir, "abcd")
+
 			record = &vmiMountTargetRecord{}
 
 			m = &volumeMounter{
 				mountRecords:       make(map[types.UID]*vmiMountTargetRecord),
-				checkpointManager:  checkpoint.NewSimpleCheckpointManager(tempDir),
+				checkpointManager:  virtcache.NewIterableCheckpointManager(tempDir),
 				hotplugDiskManager: hotplugdisk.NewHotplugDiskWithOptions(tempDir),
 				ownershipManager:   ownershipManager,
 			}
@@ -676,7 +734,8 @@ var _ = Describe("HotplugVolume", func() {
 		})
 
 		AfterEach(func() {
-			findMntByVolume = orgFindMntByVolume
+			findMntByPID = orgFindMntByPID
+			findMntByOne = orgFindMntByOne
 			deviceBasePath = orgDeviceBasePath
 			mountCommand = orgMountCommand
 			unmountCommand = orgUnMountCommand
@@ -687,9 +746,13 @@ var _ = Describe("HotplugVolume", func() {
 		It("getSourcePodFile should find the disk.img file, if it exists", func() {
 			path, err := newDir(tempDir, "ghfjk", "volumes")
 			Expect(err).ToNot(HaveOccurred())
-			findMntByVolume = func(volumeName string, pid int) ([]byte, error) {
-				return []byte(fmt.Sprintf(findmntByVolumeRes, "pvc", unsafepath.UnsafeAbsolute(path.Raw()))), nil
+			findMntByPID = func(pid int) ([]*mount.Info, error) {
+				return findmntByVolume("pvc"), nil
 			}
+			findMntByOne = func() ([]*mount.Info, error) {
+				return findmntByDevice(unsafepath.UnsafeAbsolute(path.Raw())), nil
+			}
+
 			_, err = newFile(unsafepath.UnsafeAbsolute(path.Raw()), "disk.img")
 			Expect(err).ToNot(HaveOccurred())
 			file, err := m.getSourcePodFilePath("ghfjk", vmi, "pvc")
@@ -725,8 +788,8 @@ var _ = Describe("HotplugVolume", func() {
 		It("getSourcePodFile should return error if find mounts returns error", func() {
 			_, err := newDir(tempDir, "ghfjk", "volumes")
 			Expect(err).ToNot(HaveOccurred())
-			findMntByVolume = func(volumeName string, pid int) ([]byte, error) {
-				return []byte(""), fmt.Errorf("findmnt error")
+			findMntByPID = func(pid int) ([]*mount.Info, error) {
+				return nil, fmt.Errorf("findmnt error")
 			}
 			_, err = m.getSourcePodFilePath("ghfjk", vmi, "")
 			Expect(err).To(HaveOccurred())
@@ -736,8 +799,11 @@ var _ = Describe("HotplugVolume", func() {
 		It("getSourcePodFile should return the findmnt value", func() {
 			expectedPath, err := newDir(tempDir, "ghfjk", "volumes")
 			Expect(err).ToNot(HaveOccurred())
-			findMntByVolume = func(volumeName string, pid int) ([]byte, error) {
-				return []byte(fmt.Sprintf(findmntByVolumeRes, "pvc", unsafepath.UnsafeAbsolute(expectedPath.Raw()))), nil
+			findMntByPID = func(pid int) ([]*mount.Info, error) {
+				return findmntByVolume("pvc"), nil
+			}
+			findMntByOne = func() ([]*mount.Info, error) {
+				return findmntByDevice(unsafepath.UnsafeAbsolute(expectedPath.Raw())), nil
 			}
 			res, err := m.getSourcePodFilePath("ghfjk", vmi, "pvc")
 			Expect(err).ToNot(HaveOccurred())
@@ -750,8 +816,11 @@ var _ = Describe("HotplugVolume", func() {
 			Expect(err).ToNot(HaveOccurred())
 			diskFile, err := newFile(unsafepath.UnsafeAbsolute(path.Raw()), "disk.img")
 			Expect(err).ToNot(HaveOccurred())
-			findMntByVolume = func(volumeName string, pid int) ([]byte, error) {
-				return []byte(fmt.Sprintf(findmntByVolumeRes, "testvolume", unsafepath.UnsafeAbsolute(path.Raw()))), nil
+			findMntByPID = func(pid int) ([]*mount.Info, error) {
+				return findmntByVolume("testvolume"), nil
+			}
+			findMntByOne = func() ([]*mount.Info, error) {
+				return findmntByDevice(unsafepath.UnsafeAbsolute(path.Raw())), nil
 			}
 			targetFilePath, err := newFile(unsafepath.UnsafeAbsolute(targetPodPath.Raw()), "testvolume.img")
 			Expect(err).ToNot(HaveOccurred())
@@ -782,8 +851,11 @@ var _ = Describe("HotplugVolume", func() {
 		})
 
 		It("mountFileSystemHotplugVolume should return os.ErrNotExist if disk.img is missing", func() {
-			findMntByVolume = func(volumeName string, pid int) ([]byte, error) {
-				return []byte(fmt.Sprintf(findmntByVolumeRes, "testvolume", tempDir)), nil
+			findMntByPID = func(pid int) ([]*mount.Info, error) {
+				return findmntByVolume("testvolume"), nil
+			}
+			findMntByOne = func() ([]*mount.Info, error) {
+				return findmntByDevice(tempDir), nil
 			}
 
 			err = m.mountFileSystemHotplugVolume(vmi, "testvolume", types.UID("ghfjk"), record, false)
@@ -809,8 +881,11 @@ var _ = Describe("HotplugVolume", func() {
 			Expect(err).ToNot(HaveOccurred())
 			_, err = newFile(unsafepath.UnsafeAbsolute(path.Raw()), "disk.img")
 			Expect(err).ToNot(HaveOccurred())
-			findMntByVolume = func(volumeName string, pid int) ([]byte, error) {
-				return []byte(fmt.Sprintf(findmntByVolumeRes, "testvolume", unsafepath.UnsafeAbsolute(path.Raw()))), nil
+			findMntByPID = func(pid int) ([]*mount.Info, error) {
+				return findmntByVolume("testvolume"), nil
+			}
+			findMntByOne = func() ([]*mount.Info, error) {
+				return findmntByDevice(unsafepath.UnsafeAbsolute(path.Raw())), nil
 			}
 			targetFilePath, err := newFile(unsafepath.UnsafeAbsolute(targetPodPath.Raw()), "testvolume.img")
 			Expect(err).ToNot(HaveOccurred())
@@ -907,9 +982,12 @@ var _ = Describe("HotplugVolume", func() {
 			err = os.MkdirAll(targetPodPath, 0755)
 			Expect(err).ToNot(HaveOccurred())
 
+			cmdclient.SetPodsBaseDir(tempDir)
+			preparePodSocket(tempDir, "abcd")
+
 			m = &volumeMounter{
 				mountRecords:       make(map[types.UID]*vmiMountTargetRecord),
-				checkpointManager:  checkpoint.NewSimpleCheckpointManager(tempDir),
+				checkpointManager:  virtcache.NewIterableCheckpointManager(tempDir),
 				skipSafetyCheck:    true,
 				hotplugDiskManager: hotplugdisk.NewHotplugDiskWithOptions(tempDir),
 				ownershipManager:   ownershipManager,
@@ -935,12 +1013,15 @@ var _ = Describe("HotplugVolume", func() {
 			deviceBasePath = orgDeviceBasePath
 			mountCommand = orgMountCommand
 			unmountCommand = orgUnMountCommand
+			unmountStaleCommand = orgUnmountStale
+			openMountTarget = orgOpenMountTarget
 			isMounted = orgIsMounted
 			statSourceDevice = orgStatSourceCommand
 			statDevice = orgStatCommand
 			mknodCommand = orgMknodCommand
 			isBlockDevice = orgIsBlockDevice
-			findMntByVolume = orgFindMntByVolume
+			findMntByPID = orgFindMntByPID
+			findMntByOne = orgFindMntByOne
 		})
 
 		verifyMountRecords := func(isMount bool, expectedPaths ...string) {
@@ -1014,6 +1095,33 @@ var _ = Describe("HotplugVolume", func() {
 				},
 			})
 			vmi.Status.VolumeStatus = volumeStatuses
+			vmi.Spec.Volumes = []v1.Volume{
+				{
+					Name: "permanent",
+				},
+				{
+					Name: "filesystemvolume",
+					VolumeSource: v1.VolumeSource{
+						PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+							PersistentVolumeClaimVolumeSource: k8sv1.PersistentVolumeClaimVolumeSource{
+								ClaimName: "filesystemvolume",
+							},
+							Hotpluggable: true,
+						},
+					},
+				},
+				{
+					Name: "blockvolume",
+					VolumeSource: v1.VolumeSource{
+						PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+							PersistentVolumeClaimVolumeSource: k8sv1.PersistentVolumeClaimVolumeSource{
+								ClaimName: "blockvolume",
+							},
+							Hotpluggable: true,
+						},
+					},
+				},
+			}
 			deviceBasePath = func(podUID types.UID, kubeletPodDir string) (*safepath.Path, error) {
 				return newDir(tempDir, string(podUID), "volumeDevices")
 			}
@@ -1027,8 +1135,11 @@ var _ = Describe("HotplugVolume", func() {
 			err = os.WriteFile(unsafepath.UnsafeAbsolute(deviceFile.Raw()), []byte("test"), 0644)
 			Expect(err).ToNot(HaveOccurred())
 
-			findMntByVolume = func(volumeName string, pid int) ([]byte, error) {
-				return []byte(fmt.Sprintf(findmntByVolumeRes, "filesystemvolume", unsafepath.UnsafeAbsolute(fileSystemPath.Raw()))), nil
+			findMntByPID = func(pid int) ([]*mount.Info, error) {
+				return findmntByVolume("filesystemvolume"), nil
+			}
+			findMntByOne = func() ([]*mount.Info, error) {
+				return findmntByDevice(unsafepath.UnsafeAbsolute(fileSystemPath.Raw())), nil
 			}
 
 			diskFile, err := newFile(unsafepath.UnsafeAbsolute(fileSystemPath.Raw()), "disk.img")
@@ -1134,6 +1245,198 @@ var _ = Describe("HotplugVolume", func() {
 			Expect(updated.MountTargetEntries[0].TargetFile).To(Equal(badPathAbs))
 		})
 
+		It("UnmountAll should unmount a mount with a stale file handle", func() {
+			// The export backing the mount is destroyed while the mount is
+			// still in place: every stat through the mount fails with ESTALE,
+			// but the mount still blocks the kubelet from tearing down the
+			// pod directory, so it must be unmounted anyway.
+			stalePath, err := newFile(targetPodPath, "stalevolume.img")
+			Expect(err).ToNot(HaveOccurred())
+			stalePathAbs := unsafepath.UnsafeAbsolute(stalePath.Raw())
+
+			Expect(m.setMountTargetRecord(vmi, &vmiMountTargetRecord{
+				UsesSafePaths:      true,
+				MountTargetEntries: []vmiMountTargetEntry{{TargetFile: stalePathAbs}},
+			})).To(Succeed())
+
+			isBlockDevice = func(path *safepath.Path) (bool, error) {
+				return false, fmt.Errorf("error checking for block device: %w", syscall.ESTALE)
+			}
+			unmountCalled := false
+			unmountStaleCommand = func(dir *safepath.Path, name string) ([]byte, error) {
+				Expect(filepath.Join(unsafepath.UnsafeAbsolute(dir.Raw()), name)).To(Equal(stalePathAbs))
+				unmountCalled = true
+				return []byte("Success"), nil
+			}
+
+			Expect(m.UnmountAll(vmi, cgroupManagerMock)).To(Succeed())
+			Expect(unmountCalled).To(BeTrue())
+
+			_, err = os.Stat(stalePathAbs)
+			Expect(err).To(HaveOccurred(), "stale volume file still exists %s", stalePathAbs)
+			_, err = os.Stat(filepath.Join(tempDir, string(vmi.UID)))
+			Expect(err).To(HaveOccurred(), "the record should have been deleted")
+		})
+
+		It("Unmount should unmount an unplugged volume whose NFS export is gone", func() {
+			stalePath, err := newFile(targetPodPath, "stalevolume.img")
+			Expect(err).ToNot(HaveOccurred())
+			stalePathAbs := unsafepath.UnsafeAbsolute(stalePath.Raw())
+
+			Expect(m.setMountTargetRecord(vmi, &vmiMountTargetRecord{
+				UsesSafePaths:      true,
+				MountTargetEntries: []vmiMountTargetEntry{{TargetFile: stalePathAbs}},
+			})).To(Succeed())
+
+			openMountTarget = func(path string) (*safepath.File, error) {
+				if path == stalePathAbs {
+					return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ESTALE}
+				}
+				return safepath.NewFileNoFollow(path)
+			}
+			unmountCalled := false
+			unmountStaleCommand = func(dir *safepath.Path, name string) ([]byte, error) {
+				Expect(filepath.Join(unsafepath.UnsafeAbsolute(dir.Raw()), name)).To(Equal(stalePathAbs))
+				unmountCalled = true
+				return nil, nil
+			}
+
+			Expect(m.Unmount(vmi, cgroupManagerMock)).To(Succeed())
+			Expect(unmountCalled).To(BeTrue())
+
+			_, err = os.Stat(stalePathAbs)
+			Expect(err).To(MatchError(os.ErrNotExist), "stale volume file still exists %s", stalePathAbs)
+		})
+
+		Context("when the mount target itself cannot be opened because its NFS export is gone", func() {
+			var stalePathAbs string
+
+			BeforeEach(func() {
+				stalePath, err := newFile(targetPodPath, "stalevolume.img")
+				Expect(err).ToNot(HaveOccurred())
+				stalePathAbs = unsafepath.UnsafeAbsolute(stalePath.Raw())
+
+				Expect(m.setMountTargetRecord(vmi, &vmiMountTargetRecord{
+					UsesSafePaths:      true,
+					MountTargetEntries: []vmiMountTargetEntry{{TargetFile: stalePathAbs}},
+				})).To(Succeed())
+
+				openMountTarget = func(path string) (*safepath.File, error) {
+					if path == stalePathAbs {
+						return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ESTALE}
+					}
+					return safepath.NewFileNoFollow(path)
+				}
+				unmountCommand = func(diskPath *safepath.Path) ([]byte, error) {
+					Fail("the stale mount target must not be unmounted through an opened path")
+					return nil, nil
+				}
+			})
+
+			It("UnmountAll should unmount it by name in its directory and remove the file", func() {
+				var unmountedDir, unmountedName string
+				unmountStaleCommand = func(dir *safepath.Path, name string) ([]byte, error) {
+					unmountedDir, unmountedName = unsafepath.UnsafeAbsolute(dir.Raw()), name
+					return nil, nil
+				}
+
+				Expect(m.UnmountAll(vmi, cgroupManagerMock)).To(Succeed())
+				Expect(unmountedDir).To(Equal(filepath.Dir(stalePathAbs)))
+				Expect(unmountedName).To(Equal("stalevolume.img"))
+
+				_, err := os.Stat(stalePathAbs)
+				Expect(err).To(MatchError(os.ErrNotExist), "stale volume file still exists %s", stalePathAbs)
+				_, err = os.Stat(filepath.Join(tempDir, string(vmi.UID)))
+				Expect(err).To(HaveOccurred(), "the record should have been deleted")
+			})
+
+			It("UnmountAll should keep the record and fail when the unmount fails", func() {
+				unmountStaleCommand = func(dir *safepath.Path, name string) ([]byte, error) {
+					return []byte("busy"), fmt.Errorf("exit status 1")
+				}
+
+				Expect(m.UnmountAll(vmi, cgroupManagerMock)).To(MatchError(ContainSubstring("failed to unmount stale hotplug disk")))
+
+				_, err := os.Stat(stalePathAbs)
+				Expect(err).ToNot(HaveOccurred(), "stale volume file must stay until it is unmounted")
+				_, err = os.Stat(filepath.Join(tempDir, string(vmi.UID)))
+				Expect(err).ToNot(HaveOccurred(), "the record must be kept for the next attempt")
+			})
+		})
+
+		It("UnmountAll should unmount a mount missing from the mount target record", func() {
+			// The record can lose entries: a cleanup pass deletes it while a
+			// volume migration re-mounts volumes into the pod. A mount that is
+			// not in the record must still be found through the pod directory
+			// and unmounted, otherwise the kubelet can never tear the pod down.
+			leakedPath, err := newFile(targetPodPath, "leakedvolume.img")
+			Expect(err).ToNot(HaveOccurred())
+			leakedAbs := unsafepath.UnsafeAbsolute(leakedPath.Raw())
+
+			// No mount target record exists at all.
+			isBlockDevice = func(path *safepath.Path) (bool, error) {
+				return false, nil
+			}
+			isMounted = func(path *safepath.Path) (bool, error) {
+				Expect(unsafepath.UnsafeAbsolute(path.Raw())).To(Equal(leakedAbs))
+				return true, nil
+			}
+			unmountCalled := false
+			unmountCommand = func(diskPath *safepath.Path) ([]byte, error) {
+				Expect(unsafepath.UnsafeAbsolute(diskPath.Raw())).To(Equal(leakedAbs))
+				unmountCalled = true
+				return []byte("Success"), nil
+			}
+
+			Expect(m.UnmountAll(vmi, cgroupManagerMock)).To(Succeed())
+			Expect(unmountCalled).To(BeTrue())
+
+			_, err = os.Stat(leakedAbs)
+			Expect(err).To(HaveOccurred(), "leaked volume file still exists %s", leakedAbs)
+		})
+
+		It("Should skip hotplug volumes missing from spec", func() {
+			block := k8sv1.PersistentVolumeBlock
+			vmi.Status.VolumeStatus = []v1.VolumeStatus{
+				{
+					Name: "stalevolume",
+					PersistentVolumeClaimInfo: &v1.PersistentVolumeClaimInfo{
+						VolumeMode: &block,
+					},
+					HotplugVolume: &v1.HotplugVolumeStatus{
+						AttachPodName: "pod",
+						AttachPodUID:  types.UID("missing-source-pod"),
+					},
+				},
+			}
+			vmi.Spec.Volumes = []v1.Volume{
+				{
+					Name: "permanent",
+				},
+			}
+			deviceBasePath = func(podUID types.UID, kubeletPodDir string) (*safepath.Path, error) {
+				return nil, os.ErrNotExist
+			}
+
+			Expect(m.Mount(vmi, cgroupManagerMock)).To(Succeed())
+		})
+
+		It("Should drop mount record entries whose pod directory is gone", func() {
+			// A record outlives the pod that owned the mount: a VMI that migrates away from a
+			// node and back again finds entries pointing at a pod directory that no longer
+			// exists. Unmount has to drop them, otherwise every later synchronization fails.
+			stalePath := filepath.Join(tempDir, "gone-pod-uid/volumes/kubernetes.io~empty-dir/hotplug-disks/vd-disk.img")
+			Expect(m.setMountTargetRecord(vmi, &vmiMountTargetRecord{
+				UsesSafePaths:      true,
+				MountTargetEntries: []vmiMountTargetEntry{{TargetFile: stalePath}},
+			})).To(Succeed())
+
+			Expect(m.Unmount(vmi, cgroupManagerMock)).To(Succeed())
+
+			_, err = os.Stat(filepath.Join(tempDir, string(vmi.UID)))
+			Expect(err).To(HaveOccurred(), "the stale record should have been deleted")
+		})
+
 		It("Should not do anything if vmi has no hotplug volumes", func() {
 			volumeStatuses := make([]v1.VolumeStatus, 0)
 			volumeStatuses = append(volumeStatuses, v1.VolumeStatus{
@@ -1174,6 +1477,10 @@ var _ = Describe("HotplugVolume", func() {
 				},
 			})
 			vmi.Status.VolumeStatus = volumeStatuses
+			// mountFromPod only mounts volumes still present in the spec
+			for _, vs := range volumeStatuses {
+				vmi.Spec.Volumes = append(vmi.Spec.Volumes, v1.Volume{Name: vs.Name})
+			}
 			deviceBasePath = func(podUID types.UID, kubeletPodDir string) (*safepath.Path, error) {
 				return newDir(tempDir, string(podUID), "volumeDevices")
 			}
@@ -1187,8 +1494,11 @@ var _ = Describe("HotplugVolume", func() {
 			err = os.WriteFile(unsafepath.UnsafeAbsolute(deviceFile.Raw()), []byte("test"), 0644)
 			Expect(err).ToNot(HaveOccurred())
 
-			findMntByVolume = func(volumeName string, pid int) ([]byte, error) {
-				return []byte(fmt.Sprintf(findmntByVolumeRes, "filesystemvolume", unsafepath.UnsafeAbsolute(fileSystemPath.Raw()))), nil
+			findMntByPID = func(pid int) ([]*mount.Info, error) {
+				return findmntByVolume("filesystemvolume"), nil
+			}
+			findMntByOne = func() ([]*mount.Info, error) {
+				return findmntByDevice(unsafepath.UnsafeAbsolute(fileSystemPath.Raw())), nil
 			}
 
 			diskFile, err := newFile(unsafepath.UnsafeAbsolute(fileSystemPath.Raw()), "disk.img")
