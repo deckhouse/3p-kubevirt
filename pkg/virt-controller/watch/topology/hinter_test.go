@@ -20,14 +20,15 @@ import (
 
 var _ = Describe("Hinter", func() {
 
-	It("should return the lowes TSC frequency in the cluster", func() {
+	It("should return the lowes TSC frequency of the given nodes", func() {
 		hinter := hinterWithNodes(
 			NodeWithInvalidTSC("node0"),
 			NodeWithTSC("node0", 1234, true),
 			NodeWithTSC("node1", 123, true),
 			NodeWithTSC("node2", 12345, false),
 		)
-		g.Expect(hinter.LowestTSCFrequencyOnCluster()).To(g.BeNumerically("==", 123))
+		nodes := FilterNodesFromCache(hinter.nodeStore.List(), HasInvTSCFrequency)
+		g.Expect(hinter.lowestTSCFrequency(nodes)).To(g.BeNumerically("==", 123))
 	})
 
 	It("should pick up when a minimum TSC frequency is set in the config", func() {
@@ -37,11 +38,12 @@ var _ = Describe("Hinter", func() {
 			NodeWithTSC("node1", 123, true),
 			NodeWithTSC("node2", 12345, false),
 		)
-		g.Expect(hinter.LowestTSCFrequencyOnCluster()).To(g.BeNumerically("==", 123))
+		nodes := FilterNodesFromCache(hinter.nodeStore.List(), HasInvTSCFrequency)
+		g.Expect(hinter.lowestTSCFrequency(nodes)).To(g.BeNumerically("==", 123))
 		hinter.clusterConfig = clusterConfigWithTSCFrequency(200)
-		g.Expect(hinter.LowestTSCFrequencyOnCluster()).To(g.BeNumerically("==", 200))
+		g.Expect(hinter.lowestTSCFrequency(nodes)).To(g.BeNumerically("==", 200))
 		hinter.clusterConfig = clusterConfigWithoutTSCFrequency()
-		g.Expect(hinter.LowestTSCFrequencyOnCluster()).To(g.BeNumerically("==", 123))
+		g.Expect(hinter.lowestTSCFrequency(nodes)).To(g.BeNumerically("==", 123))
 	})
 
 	It("should propose a TSC frequency for the VMI", func() {
@@ -61,6 +63,116 @@ var _ = Describe("Hinter", func() {
 		))
 	})
 
+	It("should prefer a compatible frequency already in use over a drifted cluster minimum", func() {
+		hinter := hinterWithNodes(
+			NodeWithTSC("node1", 3599973000, false),
+			NodeWithTSC("node2", 3599996000, false),
+		)
+		hinter.vmiStore = &cache.FakeCustomStore{ListFunc: func() []interface{} {
+			return VMIsToObjects(
+				vmiWithTSCFrequencyOnNode("existing", 3599975000, "node2"),
+			)
+		}}
+		vmi := vmiWithTSCFrequencyOnNode("newvmi", 12, "oldnode")
+		g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+			&virtv1.TopologyHints{
+				TSCFrequency: pointer.P(int64(3599975000)),
+			},
+		))
+	})
+
+	It("should prefer the lowest compatible measured frequency that exists on at least two nodes when no frequencies are in use", func() {
+		hinter := hinterWithNodes(
+			NodeWithTSC("node1", 3599973000, false),
+			NodeWithTSC("node2", 3599975000, false),
+			NodeWithTSC("node3", 3599975000, false),
+			NodeWithTSC("node4", 3599996000, false),
+			NodeWithTSC("node5", 3599998000, false),
+			NodeWithTSC("node6", 3599998000, false),
+		)
+		vmi := vmiWithTSCFrequencyOnNode("newvmi", 12, "oldnode")
+		g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+			&virtv1.TopologyHints{
+				TSCFrequency: pointer.P(int64(3599975000)),
+			},
+		))
+	})
+
+	It("should fall back to the raw cluster minimum when two nodes have incompatible frequency", func() {
+		hinter := hinterWithNodes(
+			NodeWithTSC("node1", 3599973000, false),
+			NodeWithTSC("node2", 3599975000, false),
+			NodeWithTSC("node3", 3700006000, false),
+			NodeWithTSC("node4", 3700006000, false),
+		)
+		vmi := vmiWithTSCFrequencyOnNode("newvmi", 12, "oldnode")
+		g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+			&virtv1.TopologyHints{
+				TSCFrequency: pointer.P(int64(3599973000)),
+			},
+		))
+	})
+
+	It("should fall back to the raw cluster minimum when no compatible frequency is in use", func() {
+		hinter := hinterWithNodes(
+			NodeWithTSC("node1", 3599973000, false),
+			NodeWithTSC("node2", 3599996000, false),
+		)
+		hinter.vmiStore = &cache.FakeCustomStore{ListFunc: func() []interface{} {
+			return VMIsToObjects(
+				vmiWithTSCFrequencyOnNode("existing", 3500000000, "node2"),
+			)
+		}}
+		vmi := vmiWithTSCFrequencyOnNode("newvmi", 12, "oldnode")
+		g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+			&virtv1.TopologyHints{
+				TSCFrequency: pointer.P(int64(3599973000)),
+			},
+		))
+	})
+
+	It("should use frequency from VMIs ignoring lower raw cluster minimum and a frequency from two nodes", func() {
+		hinter := hinterWithNodes(
+			NodeWithTSC("node1", 3599973000, false),
+			NodeWithTSC("node2", 3599996000, false),
+			NodeWithTSC("node3", 3599996000, false),
+		)
+		hinter.vmiStore = &cache.FakeCustomStore{ListFunc: func() []interface{} {
+			return VMIsToObjects(
+				vmiWithTSCFrequencyOnNode("existing", 3600000000, "node2"),
+			)
+		}}
+		vmi := vmiWithTSCFrequencyOnNode("newvmi", 12, "oldnode")
+		g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+			&virtv1.TopologyHints{
+				TSCFrequency: pointer.P(int64(3600000000)),
+			},
+		))
+	})
+
+	It("should use minimal frequency from VMIs", func() {
+		hinter := hinterWithNodes(
+			NodeWithTSC("node1", 3599973000, false),
+			NodeWithTSC("node2", 3599996000, false),
+			NodeWithTSC("node3", 3599996000, false),
+		)
+		hinter.vmiStore = &cache.FakeCustomStore{ListFunc: func() []interface{} {
+			return VMIsToObjects(
+				vmiWithTSCFrequencyOnNode("existing", 3600000000, "node2"),
+				vmiWithTSCFrequencyOnNode("existing", 3600005000, "node3"),
+				vmiWithTSCFrequencyOnNode("existing", 3600019000, "node1"),
+			)
+		}}
+		vmi := vmiWithTSCFrequencyOnNode("newvmi", 12, "oldnode")
+		g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+			&virtv1.TopologyHints{
+				TSCFrequency: pointer.P(int64(3600000000)),
+			},
+		))
+	})
+
+	// если есть несколько compatible frequencies в frequenciesInUse, выбирается именно минимальная;
+
 	It("should frequencies in use on VMIs", func() {
 		hinter := hinterWithVMIs(
 			vmiWithTSCFrequencyOnNode("myvm", 100, "node1"),
@@ -70,6 +182,92 @@ var _ = Describe("Hinter", func() {
 			vmiWithTSCFrequencyOnNode("myvm3", 80, ""),
 		)
 		g.Expect(hinter.TSCFrequenciesInUse()).To(g.ConsistOf(int64(100), int64(90), int64(123), int64(80)))
+	})
+
+	Context("with node placement constraints", func() {
+		It("should pick the lowest frequency among the nodes matching the vmi node selector", func() {
+			hinter := hinterWithNodes(
+				nodeWithExtraLabels(NodeWithTSC("node1", 1000, false), map[string]string{"group": "a"}),
+				NodeWithTSC("node2", 500, false),
+			)
+			vmi := vmiWithTSCFrequencyOnNode("myvmi", 12, "oldnode")
+			vmi.Spec.NodeSelector = map[string]string{"group": "a"}
+			g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+				&virtv1.TopologyHints{
+					TSCFrequency: pointer.P(int64(1000)),
+				},
+			))
+		})
+
+		It("should pick the lowest frequency among the nodes matching the rendered pod node selectors", func() {
+			hinter := hinterWithNodes(
+				nodeWithExtraLabels(NodeWithTSC("node1", 2000, false), map[string]string{"cpu-feature.node.kubevirt.io/foo": "true"}),
+				NodeWithTSC("node2", 100, false),
+			)
+			hinter.podNodeSelectorsFunc = func(vmi *virtv1.VirtualMachineInstance) map[string]string {
+				return map[string]string{"cpu-feature.node.kubevirt.io/foo": "true"}
+			}
+			vmi := vmiWithTSCFrequencyOnNode("myvmi", 12, "oldnode")
+			g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+				&virtv1.TopologyHints{
+					TSCFrequency: pointer.P(int64(2000)),
+				},
+			))
+		})
+
+		It("should pick the lowest frequency among the nodes matching the required node affinity", func() {
+			hinter := hinterWithNodes(
+				nodeWithExtraLabels(NodeWithTSC("node1", 3000, false), map[string]string{"zone": "a"}),
+				nodeWithExtraLabels(NodeWithTSC("node2", 50, false), map[string]string{"zone": "b"}),
+			)
+			vmi := vmiWithTSCFrequencyOnNode("myvmi", 12, "oldnode")
+			vmi.Spec.Affinity = &v1.Affinity{
+				NodeAffinity: &v1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &v1.NodeSelector{
+						NodeSelectorTerms: []v1.NodeSelectorTerm{{
+							MatchExpressions: []v1.NodeSelectorRequirement{{
+								Key:      "zone",
+								Operator: v1.NodeSelectorOpIn,
+								Values:   []string{"a"},
+							}},
+						}},
+					},
+				},
+			}
+			g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+				&virtv1.TopologyHints{
+					TSCFrequency: pointer.P(int64(3000)),
+				},
+			))
+		})
+
+		It("should return an error when no node matches the vmi node placement", func() {
+			hinter := hinterWithNodes(
+				NodeWithTSC("node1", 1000, false),
+				NodeWithTSC("node2", 500, false),
+			)
+			vmi := vmiWithTSCFrequencyOnNode("myvmi", 12, "oldnode")
+			vmi.Spec.NodeSelector = map[string]string{"group": "missing"}
+			hints, requirement, err := hinter.TopologyHintsForVMI(vmi)
+			g.Expect(err).To(g.HaveOccurred())
+			g.Expect(hints).To(g.BeNil())
+			g.Expect(requirement).ToNot(g.Equal(NotRequired))
+		})
+
+		It("should prefer the configured minimum TSC frequency over the matching nodes", func() {
+			hinter := hinterWithNodes(
+				nodeWithExtraLabels(NodeWithTSC("node1", 1000, false), map[string]string{"group": "a"}),
+				NodeWithTSC("node2", 500, false),
+			)
+			hinter.clusterConfig = clusterConfigWithTSCFrequency(200)
+			vmi := vmiWithTSCFrequencyOnNode("myvmi", 12, "oldnode")
+			vmi.Spec.NodeSelector = map[string]string{"group": "a"}
+			g.Expect(hinter.TopologyHintsForVMI(vmi)).To(g.Equal(
+				&virtv1.TopologyHints{
+					TSCFrequency: pointer.P(int64(200)),
+				},
+			))
+		})
 	})
 
 	DescribeTable("should not propose a TSC frequency on architectures like", func(arch string) {
@@ -95,6 +293,11 @@ func hinterWithNodes(nodes ...*v1.Node) *topologyHinter {
 		nodeStore: &cache.FakeCustomStore{
 			ListFunc: func() []interface{} {
 				return NodesToObjects(nodes...)
+			},
+		},
+		vmiStore: &cache.FakeCustomStore{
+			ListFunc: func() []interface{} {
+				return []interface{}{}
 			},
 		},
 	}
@@ -141,6 +344,13 @@ func NodeWithTSC(name string, frequency int64, scalable bool, schedulable ...int
 			Labels: labels,
 		},
 	}
+}
+
+func nodeWithExtraLabels(node *v1.Node, labels map[string]string) *v1.Node {
+	for key, value := range labels {
+		node.Labels[key] = value
+	}
+	return node
 }
 
 func NodeWithInvalidTSC(name string) *v1.Node {
