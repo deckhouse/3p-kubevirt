@@ -5,7 +5,9 @@ go_library(
     srcs = [
         "cache.go",
         "dhcpconfig.go",
+        "launcherpid.go",
         "podinterface.go",
+        "tapprovision.go",
     ],
     importpath = "kubevirt.io/kubevirt/pkg/network/cache",
     visibility = ["//visibility:public"],

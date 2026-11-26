@@ -31,15 +31,20 @@ import (
 
 	"kubevirt.io/kubevirt/pkg/network/cache"
 	"kubevirt.io/kubevirt/pkg/network/driver/nmstate"
+	"kubevirt.io/kubevirt/pkg/network/vmispec"
 )
 
 // discover goes over the current pod network configuration and persists/caches
 // the relevant data (for recovery and data sharing).
 func (n NetPod) discover(currentStatus *nmstate.Status) error {
 	podIfaceStatusByName := ifaceStatusByName(currentStatus.Interfaces)
-	podIfaceNameByVMINetwork := createNetworkNameScheme(n.vmiSpecNets, n.vmiIfaceStatuses, currentStatus.Interfaces)
+	podIfaceNameByVMINetwork := n.createNetworkNameScheme(currentStatus.Interfaces)
 
 	for _, vmiSpecIface := range n.vmiSpecIfaces {
+		if skipPodInterfaceIsNotDefault(vmiSpecIface.Name, n.vmiSpecNets) && !vmispec.IsBPFBridgeBinding(vmiSpecIface) {
+			continue
+		}
+
 		podIfaceName := podIfaceNameByVMINetwork[vmiSpecIface.Name]
 
 		// The discovery is not relevant for interfaces marked for removal.
@@ -81,6 +86,17 @@ func (n NetPod) discover(currentStatus *nmstate.Status) error {
 			// The existence of the pod interface depends on the network binding plugin implementation
 			if podIfaceExists {
 				if err := n.storePodInterfaceData(vmiSpecIface, podIfaceStatus); err != nil {
+					return err
+				}
+			}
+			if vmispec.IsBPFBridgeBinding(vmiSpecIface) {
+				if podIfaceName == "" {
+					return fmt.Errorf("SDN pod interface for network %s is not present yet", vmiSpecIface.Name)
+				}
+				if !podIfaceExists {
+					return fmt.Errorf("pod link (%s) is missing", podIfaceName)
+				}
+				if err := n.storeBridgeBindingDHCPInterfaceData(currentStatus, podIfaceStatus, vmiSpecIface, podIfaceName); err != nil {
 					return err
 				}
 			}

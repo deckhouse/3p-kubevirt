@@ -159,11 +159,10 @@ func applyDynamicIfaceRequestOnVMI(
 
 		shouldHotplugIface := !existsInVMISpec &&
 			vmIface.State != v1.InterfaceStateAbsent &&
-			(vmIface.InterfaceBindingMethod.Bridge != nil || vmIface.InterfaceBindingMethod.SRIOV != nil)
+			isHotpluggableInterface(vmIface)
 
 		shouldUpdateExistingIfaceState := existsInVMISpec &&
-			vmIface.State != vmiIfaceCopy.State &&
-			vmiIfaceCopy.State != v1.InterfaceStateAbsent
+			vmIface.State != vmiIfaceCopy.State
 
 		switch {
 		case shouldHotplugIface:
@@ -178,6 +177,12 @@ func applyDynamicIfaceRequestOnVMI(
 		}
 	}
 	return vmiSpecCopy
+}
+
+func isHotpluggableInterface(iface v1.Interface) bool {
+	return iface.InterfaceBindingMethod.Bridge != nil ||
+		iface.InterfaceBindingMethod.SRIOV != nil ||
+		vmispec.IsBPFBridgeBinding(iface)
 }
 
 func syncNetworks(vmNets, vmiNets []v1.Network) []v1.Network {

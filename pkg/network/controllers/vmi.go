@@ -38,7 +38,7 @@ func UpdateVMIStatus(vmi *v1.VirtualMachineInstance, pod *k8scorev1.Pod) error {
 
 	networkStatuses := multus.NetworkStatusesFromPod(pod)
 
-	interfaceStatuses = append(interfaceStatuses, calculatePrimaryIfaceStatus(vmi, networkStatuses)...)
+	interfaceStatuses = append(interfaceStatuses, calculatePodIfaceStatuses(vmi, networkStatuses)...)
 
 	secondaryIfaceStatuses, err := calculateSecondaryIfaceStatuses(vmi, networkStatuses)
 	if err != nil {
@@ -78,30 +78,66 @@ func filterDRAIfaceStatuses(
 	return preservedIfaceStatuses
 }
 
-func calculatePrimaryIfaceStatus(
+// calculatePodIfaceStatuses returns interface statuses for all pod networks and multus default networks.
+// This supports multiple pod networks (not just one primary).
+func calculatePodIfaceStatuses(
 	vmi *v1.VirtualMachineInstance,
 	networkStatuses []networkv1.NetworkStatus,
 ) []v1.VirtualMachineInstanceNetworkInterface {
-	primaryNetworkSpec := vmispec.LookUpDefaultNetwork(vmi.Spec.Networks)
-	if primaryNetworkSpec == nil {
-		return nil
-	}
+	var interfaceStatuses []v1.VirtualMachineInstanceNetworkInterface
 
+	// Get primary pod interface name for the first pod/default network
 	primaryPodIfaceName := multus.LookupPodPrimaryIfaceName(networkStatuses)
 	if primaryPodIfaceName == "" {
 		primaryPodIfaceName = namescheme.PrimaryPodInterfaceName
 	}
 
-	primaryIfaceStatus := vmispec.LookupInterfaceStatusByName(vmi.Status.Interfaces, primaryNetworkSpec.Name)
-	if primaryIfaceStatus == nil {
-		return []v1.VirtualMachineInstanceNetworkInterface{
-			{Name: primaryNetworkSpec.Name, PodInterfaceName: primaryPodIfaceName},
+	isFirstDefaultNetwork := true
+	for _, network := range vmi.Spec.Networks {
+		// Process pod networks and multus default networks
+		isPodNetwork := network.Pod != nil
+		isMultusDefault := network.Multus != nil && network.Multus.Default
+		if !isPodNetwork && !isMultusDefault {
+			continue
+		}
+
+		iface := vmispec.LookupInterfaceByName(vmi.Spec.Domain.Devices.Interfaces, network.Name)
+		ifaceStatus := vmispec.LookupInterfaceStatusByName(vmi.Status.Interfaces, network.Name)
+		if iface != nil && iface.State == v1.InterfaceStateAbsent {
+			// An interface requested as absent keeps its already reported status until the
+			// virt-handler stops reporting it, which happens once the device is really gone
+			// from the domain. The VM and VMI interface clean-up treats a missing status as
+			// "detached", so dropping the status here would strip the interface from both
+			// specs before the virt-launcher had a chance to detach it, leaving the device
+			// attached to the running domain for good.
+			if ifaceStatus != nil {
+				interfaceStatuses = append(interfaceStatuses, *ifaceStatus)
+			}
+			continue
+		}
+
+		var podIfaceName string
+		if isFirstDefaultNetwork {
+			podIfaceName = primaryPodIfaceName
+			isFirstDefaultNetwork = false
+		} else {
+			// For secondary pod networks, use the network name as pod interface name
+			podIfaceName = network.Name
+		}
+
+		if ifaceStatus == nil {
+			interfaceStatuses = append(interfaceStatuses, v1.VirtualMachineInstanceNetworkInterface{
+				Name:             network.Name,
+				PodInterfaceName: podIfaceName,
+			})
+		} else {
+			ifaceStatusCopy := *ifaceStatus
+			ifaceStatusCopy.PodInterfaceName = podIfaceName
+			interfaceStatuses = append(interfaceStatuses, ifaceStatusCopy)
 		}
 	}
 
-	primaryIfaceStatusCopy := *primaryIfaceStatus
-	primaryIfaceStatusCopy.PodInterfaceName = primaryPodIfaceName
-	return []v1.VirtualMachineInstanceNetworkInterface{primaryIfaceStatusCopy}
+	return interfaceStatuses
 }
 
 func calculateSecondaryIfaceStatuses(
