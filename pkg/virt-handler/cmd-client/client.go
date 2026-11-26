@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/json"
@@ -78,6 +79,13 @@ type StallDetectorOptions struct {
 	CompletionTimeoutFactor   float64
 }
 
+// DomainWaitKeepaliveKey is a gRPC metadata key set by PingKeepalive and
+// recognized by the cmd server to distinguish an intentional "extend the
+// domain-wait deadline" keepalive from ordinary requests. Only calls carrying
+// this key extend the target virt-launcher's domain-wait; any other request
+// (health pings, GetDomain, etc.) must not.
+const DomainWaitKeepaliveKey = "virt-launcher-domain-wait-keepalive"
+
 type MigrationOptions struct {
 	Bandwidth                resource.Quantity
 	ProgressTimeout          int64
@@ -111,11 +119,14 @@ type LauncherClient interface {
 	DeleteDomain(vmi *v1.VirtualMachineInstance) error
 	GetDomain() (*api.Domain, bool, error)
 	GetDomainStats() (*stats.DomainStats, bool, error)
+	GetBlockJobsStatus() (api.QueryBlockJobsResult, error)
+	GetJobsStatus() (api.QueryJobsResult, error)
 	GetGuestInfo() (*v1.VirtualMachineInstanceGuestAgentInfo, error)
 	GetUsers() (v1.VirtualMachineInstanceGuestOSUserList, error)
 	GetFilesystems() (v1.VirtualMachineInstanceFileSystemList, error)
 	Exec(string, string, []string, int32) (int, string, error)
 	Ping() error
+	PingKeepalive() error
 	GuestPing(string, int32) error
 	Close()
 	VirtualMachineMemoryDump(vmi *v1.VirtualMachineInstance, dumpPath string) error
@@ -130,6 +141,8 @@ type LauncherClient interface {
 	VirtualMachineBackup(vmi *v1.VirtualMachineInstance, options *backupv1.BackupOptions) error
 	RedefineCheckpoint(vmi *v1.VirtualMachineInstance, checkpoint *backupv1.BackupCheckpoint) (checkpointInvalid bool, err error)
 	GetVMStats(request *cmdv1.VMStatsRequest) (*stats.VMStats, error)
+	GetAppliedVMIChecksum() (string, error)
+	MigrationProxy(action MigrationProxyAction) error
 }
 
 type VirtLauncherClient struct {
@@ -183,6 +196,31 @@ func MarkSocketUnresponsive(socket string) error {
 	}
 	err = safepath.TouchAtNoFollow(dir, StandardLauncherUnresponsiveFileName, 0666)
 	if errors.Is(err, unix.EEXIST) {
+		return nil
+	}
+	return err
+}
+
+// ClearSocketUnresponsive removes the mark left by MarkSocketUnresponsive.
+// The mark is a file, so without this a transient outage would condemn the
+// launcher for the rest of its pod's life.
+func ClearSocketUnresponsive(socket string) error {
+	dir, err := safepath.NewPathNoFollow(filepath.Dir(socket))
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return err
+	}
+	mark, err := safepath.JoinNoFollow(dir, StandardLauncherUnresponsiveFileName)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return err
+	}
+	err = safepath.UnlinkAtNoFollow(mark)
+	if errors.Is(err, unix.ENOENT) {
 		return nil
 	}
 	return err
@@ -246,7 +284,9 @@ func findSocketOnHost(vmi *v1.VirtualMachineInstance, host string) (string, erro
 		return "", fmt.Errorf("Found multiple sockets for vmi %s/%s. waiting for only one to exist", vmi.Namespace, vmi.Name)
 	}
 
-	return "", fmt.Errorf("No command socket found for vmi %s", vmi.UID)
+	// Wrap os.ErrNotExist so callers can classify the missing socket (the
+	// launcher pod is already gone) instead of treating it as an opaque error.
+	return "", fmt.Errorf("No command socket found for vmi %s: %w", vmi.UID, os.ErrNotExist)
 }
 
 // Finds exactly one socket on a host based on the NODE_NAME env. Returns error otherwise.
@@ -600,10 +640,76 @@ func (c *VirtLauncherClient) GetDomainStats() (*stats.DomainStats, bool, error) 
 	return stats, exists, nil
 }
 
+func (c *VirtLauncherClient) GetBlockJobsStatus() (api.QueryBlockJobsResult, error) {
+	request := &cmdv1.EmptyRequest{}
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	blockJobsResponse, err := c.v1client.GetBlockJobsStatus(ctx, request)
+	var response *cmdv1.Response
+	if blockJobsResponse != nil {
+		response = blockJobsResponse.Response
+	}
+
+	if err = handleError(err, "GetBlockJobsStatus", response); err != nil || blockJobsResponse == nil {
+		return api.QueryBlockJobsResult{}, err
+	}
+
+	status := api.QueryBlockJobsResult{}
+	if blockJobsResponse.BlockJobsStatus != "" {
+		if err := json.Unmarshal([]byte(blockJobsResponse.BlockJobsStatus), &status); err != nil {
+			log.Log.Reason(err).Error("error unmarshalling block jobs status")
+			return api.QueryBlockJobsResult{}, err
+		}
+	}
+
+	return status, nil
+}
+
+func (c *VirtLauncherClient) GetJobsStatus() (api.QueryJobsResult, error) {
+	request := &cmdv1.EmptyRequest{}
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	jobsResponse, err := c.v1client.GetJobsStatus(ctx, request)
+	var response *cmdv1.Response
+	if jobsResponse != nil {
+		response = jobsResponse.Response
+	}
+
+	if err = handleError(err, "GetJobsStatus", response); err != nil || jobsResponse == nil {
+		return api.QueryJobsResult{}, err
+	}
+
+	status := api.QueryJobsResult{}
+	if jobsResponse.JobsStatus != "" {
+		if err := json.Unmarshal([]byte(jobsResponse.JobsStatus), &status); err != nil {
+			log.Log.Reason(err).Error("error unmarshalling jobs status")
+			return api.QueryJobsResult{}, err
+		}
+	}
+
+	return status, nil
+}
+
 func (c *VirtLauncherClient) Ping() error {
 	request := &cmdv1.EmptyRequest{}
 	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 	defer cancel()
+	response, err := c.v1client.Ping(ctx, request)
+
+	err = handleError(err, "Ping", response)
+	return err
+}
+
+// PingKeepalive is a Ping tagged with DomainWaitKeepaliveKey so the cmd server
+// treats it as an intentional request to extend the target virt-launcher's
+// domain-wait deadline (see waitForDomainUUID). It carries no other semantics.
+func (c *VirtLauncherClient) PingKeepalive() error {
+	request := &cmdv1.EmptyRequest{}
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, DomainWaitKeepaliveKey, "1")
 	response, err := c.v1client.Ping(ctx, request)
 
 	err = handleError(err, "Ping", response)
@@ -900,4 +1006,45 @@ func (c *VirtLauncherClient) RedefineCheckpoint(vmi *v1.VirtualMachineInstance, 
 	}
 
 	return false, nil
+}
+
+func (c *VirtLauncherClient) GetAppliedVMIChecksum() (string, error) {
+	request := &cmdv1.EmptyRequest{}
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	checksumResponse, err := c.v1client.GetAppliedVMIChecksum(ctx, request)
+	var response *cmdv1.Response
+	if checksumResponse != nil {
+		response = checksumResponse.Response
+	}
+	if err = handleError(err, "GetAppliedVMIChecksum", response); err != nil {
+		return "", err
+	}
+
+	if checksumResponse != nil {
+		return checksumResponse.Checksum, nil
+	}
+
+	log.Log.Reason(err).Error("error getting the checksum")
+	return "", errors.New("error getting the checksum")
+}
+
+type MigrationProxyAction int32
+
+const (
+	MigrationProxyActionStart = iota
+	MigrationProxyActionStop
+)
+
+func (c *VirtLauncherClient) MigrationProxy(action MigrationProxyAction) error {
+	request := &cmdv1.MigrationProxyRequest{
+		Action: cmdv1.MigrationProxyAction(action),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	response, err := c.v1client.MigrationProxy(ctx, request)
+
+	return handleError(err, "MigrationProxy", response)
 }

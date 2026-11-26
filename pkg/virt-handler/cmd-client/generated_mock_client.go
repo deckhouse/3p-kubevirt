@@ -129,6 +129,36 @@ func (mr *MockLauncherClientMockRecorder) FreezeVirtualMachine(vmi, unfreezeTime
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FreezeVirtualMachine", reflect.TypeOf((*MockLauncherClient)(nil).FreezeVirtualMachine), vmi, unfreezeTimeoutSeconds)
 }
 
+// GetAppliedVMIChecksum mocks base method.
+func (m *MockLauncherClient) GetAppliedVMIChecksum() (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAppliedVMIChecksum")
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetAppliedVMIChecksum indicates an expected call of GetAppliedVMIChecksum.
+func (mr *MockLauncherClientMockRecorder) GetAppliedVMIChecksum() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAppliedVMIChecksum", reflect.TypeOf((*MockLauncherClient)(nil).GetAppliedVMIChecksum))
+}
+
+// GetBlockJobsStatus mocks base method.
+func (m *MockLauncherClient) GetBlockJobsStatus() (api.QueryBlockJobsResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetBlockJobsStatus")
+	ret0, _ := ret[0].(api.QueryBlockJobsResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetBlockJobsStatus indicates an expected call of GetBlockJobsStatus.
+func (mr *MockLauncherClientMockRecorder) GetBlockJobsStatus() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetBlockJobsStatus", reflect.TypeOf((*MockLauncherClient)(nil).GetBlockJobsStatus))
+}
+
 // GetDomain mocks base method.
 func (m *MockLauncherClient) GetDomain() (*api.Domain, bool, error) {
 	m.ctrl.T.Helper()
@@ -204,6 +234,21 @@ func (m *MockLauncherClient) GetGuestInfo() (*v1.VirtualMachineInstanceGuestAgen
 func (mr *MockLauncherClientMockRecorder) GetGuestInfo() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGuestInfo", reflect.TypeOf((*MockLauncherClient)(nil).GetGuestInfo))
+}
+
+// GetJobsStatus mocks base method.
+func (m *MockLauncherClient) GetJobsStatus() (api.QueryJobsResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetJobsStatus")
+	ret0, _ := ret[0].(api.QueryJobsResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetJobsStatus indicates an expected call of GetJobsStatus.
+func (mr *MockLauncherClientMockRecorder) GetJobsStatus() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetJobsStatus", reflect.TypeOf((*MockLauncherClient)(nil).GetJobsStatus))
 }
 
 // GetLaunchMeasurement mocks base method.
@@ -366,6 +411,20 @@ func (mr *MockLauncherClientMockRecorder) MigrateVirtualMachine(vmi, options any
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateVirtualMachine", reflect.TypeOf((*MockLauncherClient)(nil).MigrateVirtualMachine), vmi, options)
 }
 
+// MigrationProxy mocks base method.
+func (m *MockLauncherClient) MigrationProxy(action MigrationProxyAction) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MigrationProxy", action)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// MigrationProxy indicates an expected call of MigrationProxy.
+func (mr *MockLauncherClientMockRecorder) MigrationProxy(action any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrationProxy", reflect.TypeOf((*MockLauncherClient)(nil).MigrationProxy), action)
+}
+
 // PauseVirtualMachine mocks base method.
 func (m *MockLauncherClient) PauseVirtualMachine(vmi *v1.VirtualMachineInstance) error {
 	m.ctrl.T.Helper()
@@ -392,6 +451,20 @@ func (m *MockLauncherClient) Ping() error {
 func (mr *MockLauncherClientMockRecorder) Ping() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Ping", reflect.TypeOf((*MockLauncherClient)(nil).Ping))
+}
+
+// PingKeepalive mocks base method.
+func (m *MockLauncherClient) PingKeepalive() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PingKeepalive")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PingKeepalive indicates an expected call of PingKeepalive.
+func (mr *MockLauncherClientMockRecorder) PingKeepalive() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PingKeepalive", reflect.TypeOf((*MockLauncherClient)(nil).PingKeepalive))
 }
 
 // RedefineCheckpoint mocks base method.

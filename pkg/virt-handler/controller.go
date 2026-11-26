@@ -24,13 +24,18 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
+	k8sv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
+	"libvirt.org/go/libvirtxml"
 
 	v1 "kubevirt.io/api/core/v1"
 	pluginv1alpha1 "kubevirt.io/api/plugin/v1alpha1"
@@ -39,12 +44,16 @@ import (
 
 	"kubevirt.io/kubevirt/pkg/controller"
 	diskutils "kubevirt.io/kubevirt/pkg/ephemeral-disk-utils"
+	cmdv1 "kubevirt.io/kubevirt/pkg/handler-launcher-com/cmd/v1"
 	hostdisk "kubevirt.io/kubevirt/pkg/host-disk"
 	"kubevirt.io/kubevirt/pkg/hypervisor"
 	"kubevirt.io/kubevirt/pkg/libvmi"
 	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/util"
+	"kubevirt.io/kubevirt/pkg/util/hardware"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
+	checksum_controller "kubevirt.io/kubevirt/pkg/virt-handler/checksum-controller"
+	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
 	"kubevirt.io/kubevirt/pkg/virt-handler/isolation"
 	launcherclients "kubevirt.io/kubevirt/pkg/virt-handler/launcher-clients"
 	migrationproxy "kubevirt.io/kubevirt/pkg/virt-handler/migration-proxy"
@@ -96,6 +105,7 @@ const (
 
 type netconf interface {
 	Setup(vmi *v1.VirtualMachineInstance, networks []v1.Network, launcherPid int) error
+	HasOrphanedNetworks(vmi *v1.VirtualMachineInstance) bool
 	Teardown(vmi *v1.VirtualMachineInstance) error
 }
 
@@ -118,6 +128,7 @@ type BaseController struct {
 	hypervisorRuntime           hypervisor.VirtRuntime
 	pluginStore                 cache.Store
 	pluginCache                 pluginCache
+	checksumCtrl                *checksum_controller.Controller
 }
 
 func NewBaseController(
@@ -137,6 +148,7 @@ func NewBaseController(
 	hypervisorNodeInfo hypervisor.HypervisorNodeInformation,
 	hypervisorRuntime hypervisor.VirtRuntime,
 	pluginStore cache.Store,
+	checksumCtrl *checksum_controller.Controller,
 ) (*BaseController, error) {
 
 	c := &BaseController{
@@ -157,6 +169,7 @@ func NewBaseController(
 		hypervisorNodeInfo:          hypervisorNodeInfo,
 		hypervisorRuntime:           hypervisorRuntime,
 		pluginStore:                 pluginStore,
+		checksumCtrl:                checksumCtrl,
 	}
 
 	return c, nil
@@ -257,7 +270,7 @@ func (c *BaseController) getDomainFromCache(key string) (domain *api.Domain, exi
 }
 
 func (c *BaseController) isMigrationSource(vmi *v1.VirtualMachineInstance) bool {
-	return vmi.Status.MigrationState != nil &&
+	return !vmi.IsMigrationTarget() && vmi.Status.MigrationState != nil &&
 		vmi.Status.MigrationState.SourceNode == c.host &&
 		(!vmi.IsDecentralizedMigration() || vmi.IsMigrationSource()) &&
 		vmi.Status.MigrationState.TargetNodeAddress != "" &&
@@ -284,7 +297,7 @@ func (c *BaseController) configureHostDisks(
 	lessPVCSpaceToleration := c.clusterConfig.GetLessPVCSpaceToleration()
 	minimumPVCReserveBytes := c.clusterConfig.GetMinimumReservePVCBytes()
 
-	hostDiskCreator := hostdisk.NewHostDiskCreator(recorder, lessPVCSpaceToleration, minimumPVCReserveBytes, virtLauncherRootMount)
+	hostDiskCreator := hostdisk.NewHostDiskImgCreator(recorder, lessPVCSpaceToleration, minimumPVCReserveBytes, virtLauncherRootMount)
 	if err := hostDiskCreator.Create(vmi); err != nil {
 		return fmt.Errorf("preparing host-disks failed: %v", err)
 	}
@@ -361,7 +374,9 @@ func (c *BaseController) setupDevicesOwnerships(vmi *v1.VirtualMachineInstance, 
 }
 
 func (c *BaseController) setupNetwork(vmi *v1.VirtualMachineInstance, networks []v1.Network, netConf netconf) error {
-	if len(networks) == 0 {
+	// Even with nothing to configure, Setup must run when leftovers of networks
+	// removed from the spec are still around (see NetConf.HasOrphanedNetworks).
+	if len(networks) == 0 && !netConf.HasOrphanedNetworks(vmi) {
 		return nil
 	}
 
@@ -394,7 +409,8 @@ func isMigrationInProgress(vmi *v1.VirtualMachineInstance, domain *api.Domain) b
 		if domain.Status.Status == api.Paused &&
 			(domain.Status.Reason == api.ReasonPausedMigration ||
 				domain.Status.Reason == api.ReasonPausedStartingUp ||
-				domain.Status.Reason == api.ReasonPausedPostcopy) {
+				domain.Status.Reason == api.ReasonPausedPostcopy) &&
+			!isDomainPausedByFailedMigration(vmi, domain) {
 			return true
 		}
 	}
@@ -427,4 +443,167 @@ func (c *BaseController) checkLauncherClient(vmi *v1.VirtualMachineInstance) (bo
 	}
 
 	return false, nil
+}
+
+// isDomainPausedByFailedMigration reports a source domain that libvirt left
+// paused after the outgoing migration had failed, e.g. with the migration
+// connection cut at the switchover. The migration is over and the guest has not
+// been reported running on the target, so the domain has to be synchronized,
+// and thus resumed, as any other one.
+func isDomainPausedByFailedMigration(vmi *v1.VirtualMachineInstance, domain *api.Domain) bool {
+	if domain.Status.Status != api.Paused || domain.Status.Reason != api.ReasonPausedMigration {
+		return false
+	}
+
+	domainMigrationMetadata := domain.Spec.Metadata.KubeVirt.Migration
+	if domainMigrationMetadata == nil ||
+		domainMigrationMetadata.EndTimestamp == nil ||
+		!domainMigrationMetadata.Failed {
+		return false
+	}
+
+	if vmi == nil || vmi.Status.MigrationState == nil {
+		return false
+	}
+	migrationState := vmi.Status.MigrationState
+	return migrationState.EndTimestamp != nil &&
+		migrationState.Failed &&
+		!migrationState.Completed &&
+		migrationState.Mode != v1.MigrationPostCopy &&
+		migrationState.TargetNodeDomainReadyTimestamp == nil
+}
+
+func (c *BaseController) hotplugCPU(vmi *v1.VirtualMachineInstance, client cmdclient.LauncherClient, capabilities *libvirtxml.Caps) error {
+	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
+
+	removeVMIVCPUChangeConditionAndLabel := func() {
+		delete(vmi.Labels, v1.VirtualMachinePodCPULimitsLabel)
+		vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceVCPUChange)
+	}
+	defer removeVMIVCPUChangeConditionAndLabel()
+
+	if !vmiConditions.HasCondition(vmi, v1.VirtualMachineInstanceVCPUChange) {
+		return nil
+	}
+
+	if vmi.IsCPUDedicated() {
+		cpuLimitStr, ok := vmi.Labels[v1.VirtualMachinePodCPULimitsLabel]
+		if !ok || len(cpuLimitStr) == 0 {
+			return fmt.Errorf("cannot read CPU limit from VMI annotation")
+		}
+
+		cpuLimit, err := strconv.Atoi(cpuLimitStr)
+		if err != nil {
+			return fmt.Errorf("cannot parse CPU limit from VMI annotation: %v", err)
+		}
+
+		vcpus := hardware.GetNumberOfVCPUs(vmi.Spec.Domain.CPU)
+		if vcpus > int64(cpuLimit) {
+			return fmt.Errorf("number of requested VCPUS (%d) exceeds the limit (%d)", vcpus, cpuLimit)
+		}
+	}
+
+	options := virtualMachineOptions(
+		vmi,
+		nil,
+		0,
+		nil,
+		capabilities,
+		c.clusterConfig)
+
+	if err := c.SyncVirtualMachineCPUs(client, vmi, options); err != nil {
+		return err
+	}
+
+	if vmi.Status.CurrentCPUTopology == nil {
+		vmi.Status.CurrentCPUTopology = &v1.CPUTopology{}
+	}
+
+	vmi.Status.CurrentCPUTopology.Sockets = vmi.Spec.Domain.CPU.Sockets
+	vmi.Status.CurrentCPUTopology.Cores = vmi.Spec.Domain.CPU.Cores
+	vmi.Status.CurrentCPUTopology.Threads = vmi.Spec.Domain.CPU.Threads
+
+	return nil
+}
+
+func (c *BaseController) SyncVirtualMachineCPUs(client cmdclient.LauncherClient, vmi *v1.VirtualMachineInstance, options *cmdv1.VirtualMachineOptions) error {
+	control, err := checksum_controller.NewVMIControl(vmi, client)
+	if err != nil {
+		return err
+	}
+	if err = client.SyncVirtualMachineCPUs(vmi, options); err != nil {
+		return err
+	}
+	c.checksumCtrl.Set(control)
+	return nil
+}
+
+func (c *BaseController) hotplugMemory(vmi *v1.VirtualMachineInstance, client cmdclient.LauncherClient, netBindingPluginMemoryCalculator netBindingPluginMemoryCalculator, capabilities *libvirtxml.Caps) error {
+	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
+
+	removeVMIMemoryChangeLabel := func() {
+		delete(vmi.Labels, v1.VirtualMachinePodMemoryRequestsLabel)
+		delete(vmi.Labels, v1.MemoryHotplugOverheadRatioLabel)
+	}
+	defer removeVMIMemoryChangeLabel()
+
+	if !vmiConditions.HasCondition(vmi, v1.VirtualMachineInstanceMemoryChange) {
+		return nil
+	}
+
+	podMemReqStr := vmi.Labels[v1.VirtualMachinePodMemoryRequestsLabel]
+	podMemReq, err := resource.ParseQuantity(podMemReqStr)
+	if err != nil {
+		vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceMemoryChange)
+		return fmt.Errorf("cannot parse Memory requests from VMI label: %v", err)
+	}
+
+	var requiredMemory resource.Quantity
+	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.TargetMemoryOverhead != nil {
+		requiredMemory = *vmi.Status.MigrationState.TargetMemoryOverhead
+	} else {
+		// TODO: Remove this fallback once VmiMemoryOverheadReport feature gate is GA
+		// and we are sure that all VMIs include the MemoryOverhead status field
+		overheadRatio := vmi.Labels[v1.MemoryHotplugOverheadRatioLabel]
+		requiredMemory = hypervisor.NewLauncherHypervisorResources(c.clusterConfig.GetHypervisor().Name).GetMemoryOverhead(vmi, runtime.GOARCH, &overheadRatio)
+		requiredMemory.Add(
+			netBindingPluginMemoryCalculator.Calculate(vmi, c.clusterConfig.GetNetworkBindings()),
+		)
+	}
+
+	requiredMemory.Add(*vmi.Spec.Domain.Resources.Requests.Memory())
+
+	if podMemReq.Cmp(requiredMemory) < 0 {
+		vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceMemoryChange)
+		return fmt.Errorf("amount of requested guest memory (%s) exceeds the launcher memory request (%s)", vmi.Spec.Domain.Memory.Guest.String(), podMemReqStr)
+	}
+
+	options := virtualMachineOptions(vmi, nil, 0, nil, capabilities, c.clusterConfig)
+
+	if err := c.SyncVirtualMachineMemory(client, vmi, options); err != nil {
+		// mark hotplug as failed
+		vmiConditions.UpdateCondition(vmi, &v1.VirtualMachineInstanceCondition{
+			Type:    v1.VirtualMachineInstanceMemoryChange,
+			Status:  k8sv1.ConditionFalse,
+			Reason:  memoryHotplugFailedReason,
+			Message: "memory hotplug failed, the VM configuration is not supported",
+		})
+		return err
+	}
+
+	vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceMemoryChange)
+	vmi.Status.Memory.GuestRequested = vmi.Spec.Domain.Memory.Guest
+	return nil
+}
+
+func (c *BaseController) SyncVirtualMachineMemory(client cmdclient.LauncherClient, vmi *v1.VirtualMachineInstance, options *cmdv1.VirtualMachineOptions) error {
+	control, err := checksum_controller.NewVMIControl(vmi, client)
+	if err != nil {
+		return err
+	}
+	if err = client.SyncVirtualMachineMemory(vmi, options); err != nil {
+		return err
+	}
+	c.checksumCtrl.Set(control)
+	return nil
 }

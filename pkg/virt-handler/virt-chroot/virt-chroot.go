@@ -20,9 +20,11 @@
 package virt_chroot
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"kubevirt.io/kubevirt/pkg/safepath"
@@ -76,6 +78,49 @@ func MountChroot(sourcePath, targetPath *safepath.Path, ro bool) *exec.Cmd {
 	return UnsafeMountChroot(trimProcPrefix(sourcePath), trimProcPrefix(targetPath), ro)
 }
 
+func MountChrootWithOptions(sourcePath, targetPath *safepath.Path, mountOptions ...string) error {
+	args := append(getBaseArgs(), "mount")
+	remountArgs := slices.Clone(args)
+
+	mountOptions = slices.DeleteFunc(mountOptions, func(s string) bool {
+		return s == "remount"
+	})
+	if len(mountOptions) > 0 {
+		opts := strings.Join(mountOptions, ",")
+		remountOpts := "remount," + opts
+		args = append(args, "-o", opts)
+		remountArgs = append(remountArgs, "-o", remountOpts)
+	}
+
+	sp := trimProcPrefix(sourcePath)
+	tp := trimProcPrefix(targetPath)
+	args = append(args, sp, tp)
+	remountArgs = append(remountArgs, sp, tp)
+
+	stdout := new(bytes.Buffer)
+	stderr := new(bytes.Buffer)
+
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	if err != nil {
+		return fmt.Errorf("mount failed: %w, stdout: %s, stderr: %s", err, stdout.String(), stderr.String())
+	}
+
+	stdout = new(bytes.Buffer)
+	stderr = new(bytes.Buffer)
+
+	remountCmd := exec.Command(binaryPath, remountArgs...)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err = remountCmd.Run()
+	if err != nil {
+		return fmt.Errorf("mount failed: %w, stdout: %s, stderr: %s", err, stdout.String(), stderr.String())
+	}
+	return nil
+}
+
 // Deprecated: UnsafeMountChroot is used to connect to code which needs to be refactored
 // to handle mounts securely.
 func UnsafeMountChroot(sourcePath, targetPath string, ro bool) *exec.Cmd {
@@ -92,6 +137,13 @@ func UnsafeMountChroot(sourcePath, targetPath string, ro bool) *exec.Cmd {
 
 func UmountChroot(path *safepath.Path) *exec.Cmd {
 	return UnsafeUmountChroot(trimProcPrefix(path))
+}
+
+// UmountStaleChroot unmounts the mount target name inside dir without opening the
+// target itself, for a mount whose NFS export is gone.
+func UmountStaleChroot(dir *safepath.Path, name string) *exec.Cmd {
+	args := append(getBaseArgs(), "umount", "--stale", trimProcPrefix(dir)+"/"+name)
+	return exec.Command(binaryPath, args...)
 }
 
 // Deprecated: UnsafeUmountChroot is used to connect to code which needs to be refactored

@@ -24,6 +24,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	k8sv1 "k8s.io/api/core/v1"
@@ -46,12 +48,15 @@ import (
 	"kubevirt.io/kubevirt/pkg/pointer"
 	migrationsutil "kubevirt.io/kubevirt/pkg/util/migrations"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
+	checksum_controller "kubevirt.io/kubevirt/pkg/virt-handler/checksum-controller"
 	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
+	"kubevirt.io/kubevirt/pkg/virt-handler/conntrack"
 	"kubevirt.io/kubevirt/pkg/virt-handler/isolation"
 	launcherclients "kubevirt.io/kubevirt/pkg/virt-handler/launcher-clients"
 	migrationproxy "kubevirt.io/kubevirt/pkg/virt-handler/migration-proxy"
 	"kubevirt.io/kubevirt/pkg/virt-handler/plugins"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
+	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/stats"
 )
 
 var errWaitingForTargetPorts = errors.New("waiting for target to publish migration ports")
@@ -65,6 +70,7 @@ type MigrationSourceController struct {
 	pluginExecutor     plugins.NodeHookExecutor
 	vmiExpectations    *controller.UIDTrackingControllerExpectations
 	passtRepairHandler passtRepairSourceHandler
+	conntrackSync      *conntrack.SourceHandler
 }
 
 func NewMigrationSourceController(
@@ -82,6 +88,8 @@ func NewMigrationSourceController(
 	passtRepairHandler passtRepairSourceHandler,
 	pluginStore cache.Store,
 	pluginExecutor plugins.NodeHookExecutor,
+	conntrackSync *conntrack.SourceHandler,
+	checksumCtrl *checksum_controller.Controller,
 ) (*MigrationSourceController, error) {
 
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
@@ -109,6 +117,7 @@ func NewMigrationSourceController(
 		hypervisor.NewHypervisorNodeInformation(hypervisorName),
 		hypervisor.GetVirtRuntime(podIsolationDetector, hypervisorName),
 		pluginStore,
+		checksumCtrl,
 	)
 	if err != nil {
 		return nil, err
@@ -119,6 +128,7 @@ func NewMigrationSourceController(
 		pluginExecutor:     pluginExecutor,
 		vmiExpectations:    controller.NewUIDTrackingControllerExpectations(controller.NewControllerExpectations()),
 		passtRepairHandler: passtRepairHandler,
+		conntrackSync:      conntrackSync,
 	}
 
 	_, err = vmiInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -161,6 +171,10 @@ func (c *MigrationSourceController) hasTargetDetectedReadyDomain(vmi *v1.Virtual
 		return true, 0
 	}
 
+	if vmi.Status.MigrationState == nil {
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{}
+	}
+
 	nowUnix := time.Now().UTC().Unix()
 	migrationEndUnix := vmi.Status.MigrationState.EndTimestamp.Time.UTC().Unix()
 
@@ -187,6 +201,49 @@ func domainMigrated(domain *api.Domain) bool {
 	return domain != nil && domain.Status.Status == api.Shutoff && domain.Status.Reason == api.ReasonMigrated
 }
 
+func setMigrationTransferCounters(state *v1.VirtualMachineInstanceMigrationState, jobInfo *stats.DomainJobInfo) {
+	if state == nil || jobInfo == nil {
+		return
+	}
+
+	if state.TransferStatus == nil {
+		state.TransferStatus = &v1.VirtualMachineInstanceMigrationTransferStatus{}
+	}
+
+	if jobInfo.DataTotalSet {
+		state.TransferStatus.DataTotalBytes = pointer.P(jobInfo.DataTotal)
+	}
+	if jobInfo.DataProcessedSet {
+		state.TransferStatus.DataProcessedBytes = pointer.P(jobInfo.DataProcessed)
+	}
+	if jobInfo.DataRemainingSet {
+		state.TransferStatus.DataRemainingBytes = pointer.P(jobInfo.DataRemaining)
+	}
+	if jobInfo.IterationSet {
+		state.TransferStatus.Iteration = pointer.P(jobInfo.Iteration)
+	}
+	if jobInfo.AutoConvergeThrottleSet {
+		state.TransferStatus.AutoConvergeThrottle = pointer.P(jobInfo.AutoConvergeThrottle)
+	}
+}
+
+func (c *MigrationSourceController) setMigrationTransferStatus(vmi *v1.VirtualMachineInstance, client cmdclient.LauncherClient) {
+	if vmi.Status.MigrationState == nil || client == nil || !c.isMigrationSource(vmi) || isMigrationDone(vmi.Status.MigrationState) {
+		return
+	}
+
+	domainStats, exists, err := client.GetDomainStats()
+	if err != nil {
+		log.Log.Object(vmi).V(4).Reason(err).Info("Failed to get domain stats for migration progress")
+		return
+	}
+	if !exists || domainStats == nil || domainStats.MigrateDomainJobInfo == nil {
+		return
+	}
+
+	setMigrationTransferCounters(vmi.Status.MigrationState, domainStats.MigrateDomainJobInfo)
+}
+
 func (c *MigrationSourceController) setMigrationProgressStatus(vmi *v1.VirtualMachineInstance, domain *api.Domain) {
 	if domain == nil ||
 		domain.Spec.Metadata.KubeVirt.Migration == nil ||
@@ -202,86 +259,152 @@ func (c *MigrationSourceController) setMigrationProgressStatus(vmi *v1.VirtualMa
 	if migrationMetadata.StartTimestamp != nil {
 		vmi.Status.MigrationState.StartTimestamp = migrationMetadata.StartTimestamp
 	}
-
-	vmi.Status.MigrationState.Failed = migrationMetadata.Failed
+	// Peer failure is terminal for this migration; older local metadata cannot undo it.
+	vmi.Status.MigrationState.Failed = vmi.Status.MigrationState.Failed || migrationMetadata.Failed
 
 	if migrationMetadata.Failed {
-		vmi.Status.MigrationState.Completed = true
-		vmi.Status.MigrationState.EndTimestamp = migrationMetadata.EndTimestamp
-		vmi.Status.MigrationState.AbortStatus = v1.MigrationAbortStatus(migrationMetadata.AbortStatus)
-		vmi.Status.MigrationState.FailureReason = migrationMetadata.FailureReason
+		if migrationMetadata.EndTimestamp != nil {
+			vmi.Status.MigrationState.EndTimestamp = migrationMetadata.EndTimestamp
+		}
+		if migrationMetadata.FailureReason != "" {
+			vmi.Status.MigrationState.FailureReason = migrationMetadata.FailureReason
+		}
 		c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(), fmt.Sprintf("VirtualMachineInstance migration uid %s failed. reason:%s", string(migrationMetadata.UID), migrationMetadata.FailureReason))
+	}
+
+	vmi.Status.MigrationState.AbortStatus = v1.MigrationAbortStatus(migrationMetadata.AbortStatus)
+	if migrationMetadata.AbortStatus == string(v1.MigrationAbortSucceeded) && migrationMetadata.EndTimestamp != nil {
+		vmi.Status.MigrationState.EndTimestamp = migrationMetadata.EndTimestamp
 	}
 
 	vmi.Status.MigrationState.Mode = migrationMetadata.Mode
 }
 
+// failPostMigration marks the VMI as failed after a completed domain migration
+// when ownership cannot be transferred. MigrationState mutations are skipped
+// (with a warning) if MigrationState is unexpectedly nil.
+func (c *MigrationSourceController) failPostMigration(vmi *v1.VirtualMachineInstance) {
+	vmi.Status.Phase = v1.Failed
+	if vmi.Status.MigrationState == nil {
+		log.Log.Object(vmi).Warning("cannot update MigrationState on failed post-migration: MigrationState is nil")
+		return
+	}
+	vmi.Status.MigrationState.Completed = true
+	vmi.Status.MigrationState.Failed = true
+	if vmi.Status.MigrationState.EndTimestamp == nil {
+		vmi.Status.MigrationState.EndTimestamp = pointer.P(metav1.NewTime(time.Now()))
+	}
+}
+
 func (c *MigrationSourceController) updateStatus(vmi *v1.VirtualMachineInstance, domain *api.Domain) error {
 	c.setMigrationProgressStatus(vmi, domain)
-
-	// handle migrations differently than normal status updates.
-	//
-	// When a successful migration is detected, we must transfer ownership of the VMI
-	// from the source node (this node) to the target node (node the domain was migrated to).
-	//
-	// Transfer ownership by...
-	// 1. Marking vmi.Status.MigrationState as completed
-	// 2. Update the vmi.Status.NodeName to reflect the target node's name
-	// 3. Update the VMI's NodeNameLabel annotation to reflect the target node's name
-	// 4. Clear the LauncherContainerImageVersion which virt-controller will detect
-	//    and accurately based on the version used on the target pod
-	//
-	// After a migration, the VMI's phase is no longer owned by this node. Only the
-	// MigrationState status field is eligible to be mutated.
-	migrationHost := ""
-	if vmi.Status.MigrationState != nil {
-		migrationHost = vmi.Status.MigrationState.TargetNode
-	}
-
-	targetNodeDetectedDomain, timeLeft := c.hasTargetDetectedReadyDomain(vmi)
-	// If we can't detect where the migration went to, then we have no
-	// way of transferring ownership. The only option here is to move the
-	// vmi to failed.  The cluster vmi controller will then tear down the
-	// resulting pods.
-	if migrationHost == "" {
-		// migrated to unknown host.
-		vmi.Status.Phase = v1.Failed
-		vmi.Status.MigrationState.Completed = true
-		vmi.Status.MigrationState.Failed = true
-		if vmi.Status.MigrationState.EndTimestamp == nil {
-			vmi.Status.MigrationState.EndTimestamp = pointer.P(metav1.NewTime(time.Now()))
-		}
-
-		c.logger.Object(vmi).Warning("the vmi migrated to an unknown host")
-		c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(), fmt.Sprintf("The VirtualMachineInstance migrated to unknown host."))
-	} else if !targetNodeDetectedDomain {
-		if timeLeft <= 0 {
-			vmi.Status.Phase = v1.Failed
-			vmi.Status.MigrationState.Completed = true
-			vmi.Status.MigrationState.Failed = true
-			if vmi.Status.MigrationState.EndTimestamp == nil {
-				vmi.Status.MigrationState.EndTimestamp = pointer.P(metav1.NewTime(time.Now()))
+	if vmi.Status.MigrationState != nil && c.isMigrationSource(vmi) && !isMigrationDone(vmi.Status.MigrationState) {
+		if hasTargetSyncAddress(vmi) && domain == nil {
+			unresponsive, initialized, err := c.launcherClients.IsLauncherClientUnresponsive(vmi)
+			if err != nil {
+				return err
 			}
+			if initialized && unresponsive {
+				failMigrationOfGoneSource(vmi)
+				c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(), "The source virt-launcher is gone: the guest stopped during the migration.")
+				return nil
+			}
+		}
+		client, err := c.launcherClients.GetLauncherClient(vmi)
+		if err != nil && decentralizedSourceLauncherGone(vmi, domain, err) {
+			failMigrationOfGoneSource(vmi)
+			log.Log.Object(vmi).Warning("the source virt-launcher is gone during the migration to another cluster")
+			c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(), "The source virt-launcher is gone: the guest stopped during the migration.")
+			return nil
+		}
+		if err != nil {
+			log.Log.Object(vmi).V(4).Reason(err).Info("Failed to get launcher client for migration progress")
+		} else {
+			c.setMigrationTransferStatus(vmi, client)
+		}
+		log.Log.Object(vmi).V(4).Info("Re-enqueueing VMI to poll migration transfer counters again")
+		c.queue.AddAfter(controller.VirtualMachineInstanceKey(vmi), time.Second)
+	}
 
-			c.logger.Object(vmi).Warning("the domain was never observed on the taget after the migration completed within the timeout period")
-			c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(), fmt.Sprintf("The VirtualMachineInstance's domain was never observed on the target after the migration completed within the timeout period."))
+	// The target transfers NodeName through ackMigrationCompletion; the source publishes its own final phase.
+	if domainMigrated(domain) {
+		// The guest has left this node. A target failure must not leave a fictitious
+		// Running source VMI that its owner could mistake for a safe rollback.
+		if vmi.IsDecentralizedMigration() && vmi.Status.MigrationState.Failed {
+			c.failPostMigration(vmi)
+			return nil
+		}
+		migrationHost := ""
+		if vmi.Status.MigrationState != nil {
+			migrationHost = vmi.Status.MigrationState.TargetNode
+		}
+
+		targetNodeDetectedDomain, timeLeft := c.hasTargetDetectedReadyDomain(vmi)
+		if migrationHost == "" {
+			// No TargetNode → cannot hand off; fail so the cluster controller cleans up.
+			c.failPostMigration(vmi)
+			log.Log.Object(vmi).Warning("the vmi migrated to an unknown host")
+			c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(), "The VirtualMachineInstance migrated to unknown host.")
+		} else if !targetNodeDetectedDomain {
+			if timeLeft <= 0 {
+				// Target never ACK'd the domain within the grace window.
+				c.failPostMigration(vmi)
+				log.Log.Object(vmi).Warning("the domain was never observed on the target after the migration completed within the timeout period")
+				c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(),
+					"The VirtualMachineInstance's domain was never observed on the target after the migration completed within the timeout period.")
+			}
+			// else: still waiting for target ACK (requeued by hasTargetDetectedReadyDomain).
+		}
+
+		// Decentralized migrations have no shared VMI controller to advance phase;
+		// the source marks Succeeded once the target has the domain and migration completed.
+		if targetNodeDetectedDomain && vmi.IsDecentralizedMigration() && vmi.Status.MigrationState != nil &&
+			vmi.Status.MigrationState.Completed && !vmi.Status.MigrationState.Failed {
+			log.Log.Object(vmi).Infof("decentralized migration completed successfully, marking VMI as succeeded")
+			vmi.Status.Phase = v1.Succeeded
 		}
 	}
 
-	if vmi.Status.Phase == v1.Failed && vmi.IsDecentralizedMigration() {
+	// Publish a failed source to the peer once, including failures detected by the VMI controller.
+	if vmi.Status.Phase == v1.Failed && vmi.IsDecentralizedMigration() &&
+		(!vmi.Status.MigrationState.Completed || !vmi.Status.MigrationState.Failed) {
 		vmi.Status.MigrationState.Completed = true
 		vmi.Status.MigrationState.Failed = true
-		c.logger.Object(vmi).Warning("the decentralized migration failed due to the source VMI being failed")
-		c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(), fmt.Sprintf("The VirtualMachineInstance's decentralized migration failed due to the source VMI being failed."))
-	}
-
-	if targetNodeDetectedDomain && vmi.IsDecentralizedMigration() && vmi.Status.MigrationState != nil && vmi.Status.MigrationState.Completed {
-		c.logger.Object(vmi).V(2).Infof("decentralized migration completed successfully, marking VMI as succeeded")
-		// this is a decentralized migration, and the migration completed successfully, we need to mark the VMI as succeeded
-		vmi.Status.Phase = v1.Succeeded
+		log.Log.Object(vmi).Warning("the decentralized migration failed due to the source VMI being failed")
+		c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.Migrated.String(),
+			"The VirtualMachineInstance's decentralized migration failed due to the source VMI being failed.")
 	}
 
 	return nil
+}
+
+// The source launcher and its socket are gone, so nothing else can finish this decentralized migration.
+func decentralizedSourceLauncherGone(vmi *v1.VirtualMachineInstance, domain *api.Domain, err error) bool {
+	return hasTargetSyncAddress(vmi) && domain == nil && errors.Is(err, os.ErrNotExist)
+}
+
+// failMigrationOfGoneSource ends the migration and the VMI: the guest stopped with its launcher. The VMI
+// controller then removes the pods, and the owner of the VMI decides whether to start it again.
+func failMigrationOfGoneSource(vmi *v1.VirtualMachineInstance) {
+	now := pointer.P(metav1.NewTime(time.Now()))
+	state := vmi.Status.MigrationState
+	state.Completed = true
+	state.Failed = true
+	if state.StartTimestamp == nil {
+		state.StartTimestamp = now
+	}
+	if state.EndTimestamp == nil {
+		state.EndTimestamp = now
+	}
+	if state.FailureReason == "" {
+		state.FailureReason = "the source virt-launcher is gone"
+	}
+	vmi.Status.Phase = v1.Failed
+}
+
+func hasTargetSyncAddress(vmi *v1.VirtualMachineInstance) bool {
+	state := vmi.Status.MigrationState
+	return state != nil && state.TargetState != nil && state.TargetState.SyncAddress != nil
 }
 
 func (c *MigrationSourceController) Run(threadiness int, stopCh chan struct{}) {
@@ -402,13 +525,11 @@ func (c *MigrationSourceController) execute(key string) error {
 		return err
 	}
 
-	if !vmiExists || ((vmi.IsDecentralizedMigration() && vmi.Status.Phase == v1.Succeeded) ||
-		!vmi.IsDecentralizedMigration() && vmi.IsFinal()) ||
-		vmi.DeletionTimestamp != nil {
-		c.logger.V(4).Infof("vmi for key %v is terminating, succeeded or does not exists", key)
+	if !vmiExists || (vmi.IsFinal() && !(vmi.Status.Phase == v1.Failed && vmi.IsDecentralizedMigration())) || vmi.DeletionTimestamp != nil {
 		if !vmiExists {
 			metrics.ResetVMISync(key)
 		}
+		c.logger.V(4).Infof("vmi for key %v is terminating, final or does not exists", key)
 		return nil
 	}
 
@@ -434,7 +555,15 @@ func (c *MigrationSourceController) execute(key string) error {
 
 	// post migration clean up
 	if isMigrationDone(vmi.Status.MigrationState) {
+		if c.conntrackSync != nil {
+			c.conntrackSync.Cleanup(vmi.UID)
+		}
 		c.migrationProxy.StopSourceListener(string(vmi.UID))
+		// Completion can arrive before this node observes the migrated domain. The source
+		// still needs to publish Succeeded; other nodes must not take ownership of its phase.
+		if vmi.IsDecentralizedMigration() && vmi.Status.Phase != v1.Succeeded && vmi.Status.MigrationState.SourceNode == c.host {
+			return c.sync(vmi.DeepCopy(), domain)
+		}
 		return nil
 	}
 
@@ -447,6 +576,9 @@ func (c *MigrationSourceController) execute(key string) error {
 }
 
 func (c *MigrationSourceController) isMigrationSource(vmi *v1.VirtualMachineInstance) bool {
+	if vmi.IsMigrationTarget() {
+		return false
+	}
 	if vmi.IsDecentralizedMigration() {
 		return vmi.Status.MigrationState != nil &&
 			vmi.Status.MigrationState.SourceNode == c.host &&
@@ -467,7 +599,8 @@ func (c *MigrationSourceController) handleSourceMigrationProxy(vmi *v1.VirtualMa
 	if err != nil {
 		return err
 	}
-	if vmi.Status.MigrationState.TargetDirectMigrationNodePorts == nil {
+	if vmi.Status.MigrationState.TargetDirectMigrationNodePorts == nil ||
+		(vmi.IsDecentralizedMigration() && vmi.Status.MigrationState.TargetState.ProxyPin == "") {
 		return errWaitingForTargetPorts
 	}
 
@@ -506,6 +639,29 @@ func (c *MigrationSourceController) migrateVMI(vmi *v1.VirtualMachineInstance, d
 		return nil
 	}
 
+	// The volume migration this migration was prepared for has been canceled, which
+	// clears vmi.status.migratedVolumes. Starting now would copy no disk and hand the
+	// guest over to the destination PVCs, which hold no data. virt-controller unwinds
+	// the migration, we only have to not start it in the meantime.
+	if volumeMigrationCanceled(vmi) {
+		log.Log.Object(vmi).Warningf("volume migration was canceled, not starting migration %s", vmi.Status.MigrationState.MigrationUID)
+		return nil
+	}
+
+	// External migration configuration: interrupt reconcile and wait for the next VMI update with filled MigrationConfiguration.
+	if vmi.Status.MigrationState.VMIMConfigurationOptions == nil {
+		// Wait for migration options.
+		log.DefaultLogger().Infof("external migration configuration is enabled, wait until VMI receives migration configuration, vmi phase is %s", vmi.Status.Phase)
+		return nil
+	}
+
+	// Under the active migration limits, virt-controller permits the transfer once the
+	// migration fits them; the next VMI update with the permit resumes the reconcile.
+	if vmi.Status.MigrationState.TransferPermitRequired && !vmi.Status.MigrationState.TransferPermitted {
+		log.Log.Object(vmi).V(4).Infof("waiting for virt-controller to permit migration %s to transfer memory", vmi.Status.MigrationState.MigrationUID)
+		return nil
+	}
+
 	err = c.handleSourceMigrationProxy(vmi)
 	if errors.Is(err, errWaitingForTargetPorts) {
 		c.logger.Object(vmi).V(4).Info("waiting for target node to publish migration ports")
@@ -534,14 +690,14 @@ func (c *MigrationSourceController) migrateVMI(vmi *v1.VirtualMachineInstance, d
 	}
 
 	options := &cmdclient.MigrationOptions{
-		Bandwidth:               *migrationConfiguration.BandwidthPerMigration,
-		ProgressTimeout:         *migrationConfiguration.ProgressTimeout,
-		CompletionTimeoutPerGiB: *migrationConfiguration.CompletionTimeoutPerGiB,
-		MaxDowntimeMs:           *migrationConfiguration.MaxDowntimeMs,
-		UnsafeMigration:         *migrationConfiguration.UnsafeMigrationOverride,
-		AllowAutoConverge:       *migrationConfiguration.AllowAutoConverge,
-		AllowPostCopy:           *migrationConfiguration.AllowPostCopy,
-		AllowWorkloadDisruption: *migrationConfiguration.AllowWorkloadDisruption,
+		Bandwidth:               derefOrDefault(migrationConfiguration.BandwidthPerMigration),
+		ProgressTimeout:         derefOrDefault(migrationConfiguration.ProgressTimeout),
+		CompletionTimeoutPerGiB: derefOrDefault(migrationConfiguration.CompletionTimeoutPerGiB),
+		MaxDowntimeMs:           derefOrDefault(migrationConfiguration.MaxDowntimeMs),
+		UnsafeMigration:         derefOrDefault(migrationConfiguration.UnsafeMigrationOverride),
+		AllowAutoConverge:       derefOrDefault(migrationConfiguration.AllowAutoConverge),
+		AllowPostCopy:           derefOrDefault(migrationConfiguration.AllowPostCopy),
+		AllowWorkloadDisruption: derefOrDefault(migrationConfiguration.AllowWorkloadDisruption),
 	}
 
 	if c.clusterConfig.MigrationStallDetectionEnabled() {
@@ -614,11 +770,66 @@ func (c *MigrationSourceController) migrateVMI(vmi *v1.VirtualMachineInstance, d
 	return nil
 }
 
+func derefOrDefault[T any](v *T) T {
+	if v == nil {
+		var defaultT T
+		return defaultT
+	}
+	return *v
+}
+
+// volumeMigrationCanceled reports whether a volume migration was canceled for
+// this VMI. virt-controller clears the condition again once it has unwound the
+// migration, so this does not linger for later, unrelated migrations.
+func volumeMigrationCanceled(vmi *v1.VirtualMachineInstance) bool {
+	cond := controller.NewVirtualMachineInstanceConditionManager().GetCondition(vmi, v1.VirtualMachineInstanceVolumesChange)
+
+	return cond != nil && cond.Status == k8sv1.ConditionFalse &&
+		cond.Reason == v1.VirtualMachineInstanceReasonVolumesChangeCancellation
+}
+
 func isMigrationDone(state *v1.VirtualMachineInstanceMigrationState) bool {
 	return state == nil || (state.EndTimestamp != nil && (state.Completed || state.Failed))
 }
 
+// A decentralized source authenticates to the target proxy with a key of its own for
+// this migration and publishes the pin for the target to accept it.
+func (c *MigrationSourceController) pinSourceProxy(vmi *v1.VirtualMachineInstance) error {
+	// A done migration has its proxy stopped; a new key would only replace the published pin.
+	if !vmi.IsDecentralizedMigration() || isMigrationDone(vmi.Status.MigrationState) {
+		return nil
+	}
+	pin, err := c.migrationProxy.UsePinnedTLS(string(vmi.UID), c.targetProxyPin(controller.VirtualMachineInstanceKey(vmi)))
+	if err != nil {
+		return err
+	}
+	vmi.Status.MigrationState.SourceState.ProxyPin = pin
+	return nil
+}
+
+func (c *MigrationSourceController) targetProxyPin(key string) func() string {
+	return func() string {
+		obj, exists, _ := c.vmiStore.GetByKey(key)
+		if !exists {
+			return ""
+		}
+		if state := obj.(*v1.VirtualMachineInstance).Status.MigrationState; state != nil && state.TargetState != nil {
+			return state.TargetState.ProxyPin
+		}
+		return ""
+	}
+}
+
 func (c *MigrationSourceController) processVMI(vmi *v1.VirtualMachineInstance, domain *api.Domain) error {
+	// A completed source may still need a status update after the domain event arrives.
+	// That reconciliation must not reopen proxies, cancel or issue another migration.
+	if isMigrationDone(vmi.Status.MigrationState) {
+		return nil
+	}
+
+	if err := c.pinSourceProxy(vmi); err != nil {
+		return err
+	}
 	domainAlive := domain != nil &&
 		domain.Status.Status != api.Shutoff &&
 		domain.Status.Status != api.Crashed &&
@@ -627,6 +838,26 @@ func (c *MigrationSourceController) processVMI(vmi *v1.VirtualMachineInstance, d
 	if !domainAlive {
 		c.logger.V(4).Object(vmi).Info("domain is not alive")
 		return nil
+	}
+
+	if c.conntrackSync != nil &&
+		domain.Status.Status == api.Paused &&
+		domain.Status.Reason == api.ReasonPausedMigration &&
+		!c.conntrackSync.HasSentCT(vmi.UID) {
+		go func() {
+			res, err := c.podIsolationDetector.Detect(vmi)
+			if err != nil {
+				log.Log.Object(vmi).Warningf("Conntrack sync: failed to detect pod isolation: %v", err)
+				return
+			}
+			baseDir := fmt.Sprintf(filepath.Join(c.virtLauncherFSRunDirPattern, "kubevirt"), res.Pid())
+			ctSyncKey := migrationproxy.ConstructProxyKey(string(vmi.UID), migrationproxy.ConntrackSyncPort)
+			socketPath := migrationproxy.SourceUnixFile(baseDir, ctSyncKey)
+
+			if err := c.conntrackSync.ExportAndSend(vmi, socketPath); err != nil {
+				log.Log.Object(vmi).Warningf("Conntrack sync: failed to export and send CT: %v", err)
+			}
+		}()
 	}
 
 	return c.migrateVMI(vmi, domain)
@@ -729,6 +960,40 @@ func applyStallDetectorDefaults(sd *v1.StallDetectorOptions) *v1.StallDetectorOp
 		sd.CompletionTimeoutFactor = pointer.P(virtconfig.DefaultCompletionTimeoutFactor)
 	}
 	return sd
+}
+
+// AbortMigrations cancels every in-flight migration this node is the source of.
+// The migration proxy lives in the virt-handler process, so the proxied
+// connections die with it. Cut at the switchover, they leave the source domain
+// paused by libvirt. Aborting ahead of the shutdown lets these migrations fail
+// while the guest still runs; the ones already past the point where libvirt can
+// abort them complete before the proxy goes away.
+func (c *MigrationSourceController) AbortMigrations() {
+	for _, obj := range c.vmiStore.List() {
+		vmi := obj.(*v1.VirtualMachineInstance)
+		if vmi.IsFinal() || vmi.DeletionTimestamp != nil ||
+			isMigrationDone(vmi.Status.MigrationState) || !c.isMigrationSource(vmi) {
+			continue
+		}
+		// A post-copy migration cannot be aborted: the target already runs the guest.
+		// One the launcher has not started yet has nothing to abort.
+		if vmi.Status.MigrationState.Mode == v1.MigrationPostCopy ||
+			vmi.Status.MigrationState.StartTimestamp == nil {
+			continue
+		}
+
+		client, err := c.launcherClients.GetLauncherClient(vmi)
+		if err != nil {
+			log.Log.Object(vmi).Reason(err).Warning("failed to abort the migration on shutdown")
+			continue
+		}
+		if err := client.CancelVirtualMachineMigration(vmi); err != nil {
+			log.Log.Object(vmi).Reason(err).Warning("failed to abort the migration on shutdown")
+			continue
+		}
+		log.Log.Object(vmi).Info("aborting the migration, virt-handler is shutting down")
+		c.recorder.Event(vmi, k8sv1.EventTypeNormal, v1.Migrating.String(), VMIAbortingMigration)
+	}
 }
 
 func configureParallelMigrationThreads(options *cmdclient.MigrationOptions, vm *v1.VirtualMachineInstance) {

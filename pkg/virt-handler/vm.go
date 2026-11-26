@@ -35,12 +35,21 @@ import (
 	"time"
 
 	"github.com/opencontainers/cgroups"
+
+	"kubevirt.io/kubevirt/pkg/unsafepath"
+	hotplug_hostdevice "kubevirt.io/kubevirt/pkg/virt-handler/hotplug-hostdevice"
+	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/converter"
+
 	"libvirt.org/go/libvirtxml"
+
+	cmdv1 "kubevirt.io/kubevirt/pkg/handler-launcher-com/cmd/v1"
+	checksum_controller "kubevirt.io/kubevirt/pkg/virt-handler/checksum-controller"
 
 	k8sv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
@@ -54,6 +63,7 @@ import (
 
 	"kubevirt.io/kubevirt/pkg/config"
 	"kubevirt.io/kubevirt/pkg/controller"
+	drautil "kubevirt.io/kubevirt/pkg/dra"
 	"kubevirt.io/kubevirt/pkg/executor"
 	hostdisk "kubevirt.io/kubevirt/pkg/host-disk"
 	hotplugdisk "kubevirt.io/kubevirt/pkg/hotplug-disk"
@@ -122,6 +132,12 @@ type VirtualMachineController struct {
 	vmiGlobalStore           cache.Store
 	multipathSocketMonitor   *multipathmonitor.MultipathSocketMonitor
 	cbtHandler               *CBTHandler
+
+	hotplugContainerDiskMounter      containerdisk.HotplugMounter
+	nam                              *migrations.NetworkAccessibilityManager
+	checksumCtrl                     *checksum_controller.Controller
+	hostDeviceAttacher               hotplug_hostdevice.HostDeviceAttacher
+	netBindingPluginMemoryCalculator netBindingPluginMemoryCalculator
 }
 
 var getCgroupManager = func(vmi *v1.VirtualMachineInstance, host string, hypervisorNodeInfo hypervisor.HypervisorNodeInformation, allowEmulation bool) (cgroup.Manager, error) {
@@ -151,6 +167,8 @@ func NewVirtualMachineController(
 	cbtHandler *CBTHandler,
 	pluginStore cache.Store,
 	pluginExecutor plugins.NodeHookExecutor,
+	checksumCtrl *checksum_controller.Controller,
+	netBindingPluginMemoryCalculator netBindingPluginMemoryCalculator,
 ) (*VirtualMachineController, error) {
 
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
@@ -178,6 +196,7 @@ func NewVirtualMachineController(
 		hypervisor.NewHypervisorNodeInformation(hypervisorName),
 		hypervisor.GetVirtRuntime(podIsolationDetector, hypervisorName),
 		pluginStore,
+		checksumCtrl,
 	)
 	if err != nil {
 		return nil, err
@@ -188,8 +207,13 @@ func NewVirtualMachineController(
 		return nil, err
 	}
 
-	hotplugState := filepath.Join(virtPrivateDir, "hotplug-volume-mount-state")
-	if err := os.MkdirAll(hotplugState, 0700); err != nil {
+	volumeHotplugState := filepath.Join(virtPrivateDir, "hotplug-volume-mount-state")
+	if err := os.MkdirAll(volumeHotplugState, 0700); err != nil {
+		return nil, err
+	}
+
+	hostDeviceState := filepath.Join(virtPrivateDir, "hotplug-hostdevice-state")
+	if err := os.MkdirAll(hostDeviceState, 0700); err != nil {
 		return nil, err
 	}
 
@@ -199,7 +223,6 @@ func NewVirtualMachineController(
 		clientset:                clientset,
 		containerDiskMounter:     containerdisk.NewMounter(podIsolationDetector, containerDiskState, clusterConfig),
 		downwardMetricsManager:   downwardMetricsManager,
-		hotplugVolumeMounter:     hotplugvolume.NewVolumeMounter(hotplugState, kubeletPodsDir, host),
 		hostCpuModel:             hostCpuModel,
 		ioErrorRetryManager:      NewFailRetryManager("io-error-retry", 10*time.Second, 3*time.Minute, 30*time.Second),
 		heartBeatInterval:        1 * time.Minute,
@@ -210,7 +233,23 @@ func NewVirtualMachineController(
 		multipathSocketMonitor:   multipathmonitor.NewMultipathSocketMonitor(),
 		cbtHandler:               cbtHandler,
 		pluginExecutor:           pluginExecutor,
+
+		hotplugContainerDiskMounter: containerdisk.NewHotplugMounter(
+			podIsolationDetector,
+			filepath.Join(virtPrivateDir, "hotplug-container-disk-mount-state"),
+			clusterConfig,
+			hotplugdisk.NewHotplugDiskManager(kubeletPodsDir),
+		),
+		nam:                              migrations.NewNetworkAccessibilityManager(clientset),
+		hostDeviceAttacher:               hotplug_hostdevice.NewHostDeviceAttacher(hostDeviceState),
+		netBindingPluginMemoryCalculator: netBindingPluginMemoryCalculator,
+		checksumCtrl:                     checksumCtrl,
 	}
+
+	pvcDiskImgCreator := func() hostdisk.PVCDiskImgCreator {
+		return hostdisk.NewPVCDiskImgCreator(recorder, c.clusterConfig.GetLessPVCSpaceToleration(), c.clusterConfig.GetMinimumReservePVCBytes())
+	}
+	c.hotplugVolumeMounter = hotplugvolume.NewVolumeMounterWithCreator(volumeHotplugState, kubeletPodsDir, host, pvcDiskImgCreator)
 
 	_, err = vmiInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    c.addDeleteFunc,
@@ -225,6 +264,13 @@ func NewVirtualMachineController(
 		AddFunc:    c.addDomainFunc,
 		DeleteFunc: c.deleteDomainFunc,
 		UpdateFunc: c.updateDomainFunc,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = domainInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: c.updateNetworkPriorityFunc,
 	})
 	if err != nil {
 		return nil, err
@@ -285,6 +331,14 @@ func (c *VirtualMachineController) Run(threadiness int, stopCh chan struct{}) {
 	heartBeatDone := c.heartBeat.Run(c.heartBeatInterval, stopCh)
 
 	go c.ioErrorRetryManager.Run(stopCh)
+	// Hotplug volume mounts are tracked in on-disk checkpoints. If a VMI is
+	// deleted while its unmount fails (or virt-handler misses the deletion,
+	// e.g. it was down or the pod was force-deleted), no VMI object remains
+	// to trigger a retry through the work queue, so the mounts and the
+	// checkpoint would leak forever, keeping the PVC attached to the node.
+	// This loop periodically unmounts and removes checkpoints that no longer
+	// have a matching VMI.
+	go wait.Until(c.cleanupOrphanedHotplugVolumeCheckpoints, 10*time.Second, stopCh)
 
 	// Start the actual work
 	for i := 0; i < threadiness; i++ {
@@ -295,6 +349,30 @@ func (c *VirtualMachineController) Run(threadiness int, stopCh chan struct{}) {
 	<-stopCh
 	c.multipathSocketMonitor.Close()
 	c.logger.Info("Stopping virt-handler vms controller.")
+}
+
+type checkpointHotplugVolumeMounter interface {
+	CleanupOrphanedCheckpoints(activeVMIs map[types.UID]struct{}) error
+}
+
+func (c *VirtualMachineController) cleanupOrphanedHotplugVolumeCheckpoints() {
+	mounter, ok := c.hotplugVolumeMounter.(checkpointHotplugVolumeMounter)
+	if !ok {
+		return
+	}
+
+	activeVMIs := map[types.UID]struct{}{}
+	for _, obj := range c.vmiGlobalStore.List() {
+		vmi, ok := obj.(*v1.VirtualMachineInstance)
+		if !ok || vmi.UID == "" {
+			continue
+		}
+		activeVMIs[vmi.UID] = struct{}{}
+	}
+
+	if err := mounter.CleanupOrphanedCheckpoints(activeVMIs); err != nil {
+		log.Log.Reason(err).Warning("failed to clean up orphaned hotplug volume checkpoints")
+	}
 }
 
 func (c *VirtualMachineController) runWorker() {
@@ -395,6 +473,15 @@ func (c *VirtualMachineController) execute(key string) error {
 
 	if domainExists &&
 		(domainMigrated(domain) || domain.DeletionTimestamp != nil) {
+		// Do not clean up a migrated domain before the handoff is recorded on
+		// the VMI: deleting the launcher now would make the next reconcile
+		// treat the still-Running VMI as crashed. The target's ack re-enqueues
+		// the key, so the cleanup is deferred, not skipped.
+		if vmiExists && vmi.DeletionTimestamp == nil && !vmi.IsFinal() &&
+			!isMigrationDone(vmi.Status.MigrationState) {
+			c.logger.Object(vmi).V(3).Info("domain migrated away but the handoff is not recorded on the vmi yet; leaving it alone")
+			return nil
+		}
 		c.logger.Object(vmi).V(4).Info("detected orphan vmi")
 		return c.deleteVM(vmi)
 	}
@@ -413,11 +500,36 @@ func (c *VirtualMachineController) execute(key string) error {
 	}
 
 	if vmiExists && !c.isVMIOwnedByNode(vmi) {
+		// Post-migration source cleanup. Once the handoff is recorded the VMI
+		// is owned by the target node, but this node may still hold local
+		// residue of the source virt-launcher: hotplug volume mounts made in
+		// the host mount namespace, sockets, the ghost record. While the VMI
+		// object exists in the API this is the only reconcile path the former
+		// source ever takes (the migration source controller ignores final and
+		// terminating VMIs), so without cleaning up here the leaked hotplug
+		// mounts prevent the kubelet from tearing down the source pod, which
+		// in turn blocks the VMI finalization — the deletion deadlocks. This
+		// restores the orphaned-migration-source path that existed before the
+		// source/target controller split (see migrationOrphanedSourceNodeExecute
+		// in v1.5.x). Cleanup must not start before the handoff is recorded on
+		// the VMI, hence the isMigrationDone/final/deleting condition.
+		if !domainExists &&
+			virtcache.GhostRecordGlobalStore.Exists(vmi.Namespace, vmi.Name) &&
+			(vmi.IsFinal() || vmi.DeletionTimestamp != nil || isMigrationDone(vmi.Status.MigrationState)) {
+			c.logger.Object(vmi).Info("performing local cleanup for a vmi that migrated away from this node")
+			return c.processVmCleanup(vmi)
+		}
 		c.logger.Object(vmi).V(4).Info("ignoring vmi as it is not owned by this node")
 		return nil
 	}
 
-	if vmiExists && vmi.IsMigrationSource() {
+	// A cached UID without a domain means the domain was marked deleted.
+	// The migration source controller skips deleting VMIs, so let the local
+	// controller clean up once the domain of this VMI is gone.
+	deletingWithGoneDomain := vmi.DeletionTimestamp != nil && !domainExists &&
+		domainCachedUID != "" && domainCachedUID == vmi.UID
+	if vmiExists && !vmi.IsMigrationTarget() && vmi.IsMigrationSource() &&
+		!isMigratedHere(vmi, c.host) && !deletingWithGoneDomain {
 		c.logger.Object(vmi).V(4).Info("ignoring vmi as it is a migration source")
 		return nil
 	}
@@ -472,6 +584,14 @@ func canUpdateToUnmounted(currentPhase v1.VolumePhase) bool {
 	return currentPhase == v1.VolumeReady || currentPhase == v1.HotplugVolumeMounted || currentPhase == v1.HotplugVolumeAttachedToNode
 }
 
+func canUpdateToAttached(currentPhase v1.DevicePhase) bool {
+	return currentPhase == v1.DeviceAttachedToNode
+}
+
+func canUpdateToUnAttached(currentPhase v1.DevicePhase) bool {
+	return currentPhase == v1.DeviceReady || currentPhase == v1.DeviceAttachedToPod || currentPhase == v1.DeviceAttachedToNode
+}
+
 func (c *VirtualMachineController) generateEventsForVolumeStatusChange(vmi *v1.VirtualMachineInstance, newStatusMap map[string]v1.VolumeStatus) {
 	newStatusMapCopy := make(map[string]v1.VolumeStatus)
 	for k, v := range newStatusMap {
@@ -495,11 +615,46 @@ func (c *VirtualMachineController) generateEventsForVolumeStatusChange(vmi *v1.V
 	}
 }
 
+func (c *VirtualMachineController) generateEventsForHostDevicesStatusChange(vmi *v1.VirtualMachineInstance, newStatusMap map[string]v1.DeviceStatusInfo) {
+	newStatusMapCopy := make(map[string]v1.DeviceStatusInfo, len(newStatusMap))
+	for k, v := range newStatusMap {
+		newStatusMapCopy[k] = v
+	}
+
+	if vmi.Status.DeviceStatus != nil {
+		for _, oldStatus := range vmi.Status.DeviceStatus.HostDeviceStatuses {
+			newStatus, ok := newStatusMap[oldStatus.Name]
+			if !ok {
+				// status got removed
+				c.recorder.Event(vmi, k8sv1.EventTypeNormal, string(v1.HostDeviceUnpluggedReason), fmt.Sprintf("HostDevice %s has been unplugged", oldStatus.Name))
+				continue
+			}
+			if newStatus.Phase != oldStatus.Phase {
+				c.recorder.Event(vmi, k8sv1.EventTypeNormal, string(newStatus.Reason), newStatus.Message)
+			}
+			delete(newStatusMap, newStatus.Name)
+		}
+	}
+	// Send events for any new statuses.
+	for _, v := range newStatusMapCopy {
+		c.recorder.Event(vmi, k8sv1.EventTypeNormal, string(v.Reason), v.Message)
+	}
+}
+
 func (c *VirtualMachineController) updateHotplugVolumeStatus(vmi *v1.VirtualMachineInstance, volumeStatus v1.VolumeStatus, specVolumeMap map[string]struct{}) (v1.VolumeStatus, bool) {
 	needsRefresh := false
 	if volumeStatus.Target == "" {
 		needsRefresh = true
-		mounted, err := c.hotplugVolumeMounter.IsMounted(vmi, volumeStatus.Name, volumeStatus.HotplugVolume.AttachPodUID)
+
+		var (
+			mounted bool
+			err     error
+		)
+		if volumeStatus.ContainerDiskVolume != nil {
+			mounted, err = c.hotplugContainerDiskMounter.IsMounted(vmi, volumeStatus.Name)
+		} else {
+			mounted, err = c.hotplugVolumeMounter.IsMounted(vmi, volumeStatus.Name, volumeStatus.HotplugVolume.AttachPodUID)
+		}
 		if err != nil {
 			c.logger.Object(vmi).Errorf("error occurred while checking if volume is mounted: %v", err)
 		}
@@ -528,6 +683,43 @@ func (c *VirtualMachineController) updateHotplugVolumeStatus(vmi *v1.VirtualMach
 		volumeStatus.Reason = VolumeReadyReason
 	}
 	return volumeStatus, needsRefresh
+}
+
+func (c *VirtualMachineController) updateHotplugHostDeviceStatus(vmi *v1.VirtualMachineInstance, hostDeviceStatus v1.DeviceStatusInfo, specHostDeviceSet map[string]struct{}) (v1.DeviceStatusInfo, bool) {
+	needsRefresh := false
+	if hostDeviceStatus.Address == "" {
+		needsRefresh = true
+
+		attached, err := c.hostDeviceAttacher.IsAttached(vmi, hostDeviceStatus.Name, hostDeviceStatus.Hotplug.AttachPodUID)
+		if err != nil {
+			log.Log.Object(vmi).Errorf("error occurred while checking if hostDevice is attached: %v", err)
+		}
+
+		if attached {
+			if _, ok := specHostDeviceSet[hostDeviceStatus.Name]; ok && canUpdateToAttached(hostDeviceStatus.Phase) {
+				log.DefaultLogger().Infof("Marking hostDevice %s as attached in pod, it can now be attached", hostDeviceStatus.Name)
+				hostDeviceStatus.Phase = v1.DeviceAttachedToPod
+				hostDeviceStatus.Message = fmt.Sprintf("HostDevice %s has been attached in virt-launcher pod", hostDeviceStatus.Name)
+				hostDeviceStatus.Reason = v1.HostDeviceAttachedToPodReason
+			}
+		} else {
+			if _, ok := specHostDeviceSet[hostDeviceStatus.Name]; !ok && canUpdateToUnAttached(hostDeviceStatus.Phase) {
+				log.DefaultLogger().Infof("Marking HostDevice %s as unattached from pod, it can now be detached", hostDeviceStatus.Name)
+				// Not attached.
+				hostDeviceStatus.Phase = v1.DeviceDetachedFromPod
+				hostDeviceStatus.Message = fmt.Sprintf("HostDevice %s has been unattached from virt-launcher pod", hostDeviceStatus.Name)
+				hostDeviceStatus.Reason = v1.HostDeviceDetachedFromPodReason
+			}
+		}
+
+	} else {
+		// Successfully attached to VM.
+		hostDeviceStatus.Phase = v1.DeviceReady
+		hostDeviceStatus.Message = fmt.Sprintf("Successfully attach hotplugged hostDevise %s to VM", hostDeviceStatus.Name)
+		hostDeviceStatus.Reason = v1.HostDeviceReadyReason
+	}
+
+	return hostDeviceStatus, needsRefresh
 }
 
 func needToComputeChecksums(vmi *v1.VirtualMachineInstance) bool {
@@ -595,17 +787,28 @@ func (c *VirtualMachineController) updateChecksumInfo(vmi *v1.VirtualMachineInst
 	if err != nil {
 		return err
 	}
+	hotplugDiskChecksums, err := c.hotplugContainerDiskMounter.ComputeChecksums(vmi, "")
+	if goerror.Is(err, containerdisk.ErrDiskContainerGone) {
+		log.Log.Errorf("cannot compute checksums as hotplug containerdisk containers seem to have been terminated")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 
 	// containerdisks
 	for i := range vmi.Status.VolumeStatus {
 		checksum, exists := diskChecksums.ContainerDiskChecksums[vmi.Status.VolumeStatus[i].Name]
-		if !exists {
-			// not a containerdisk
-			continue
+		if exists {
+			vmi.Status.VolumeStatus[i].ContainerDiskVolume = &v1.ContainerDiskInfo{
+				Checksum: checksum,
+			}
 		}
-
-		vmi.Status.VolumeStatus[i].ContainerDiskVolume = &v1.ContainerDiskInfo{
-			Checksum: checksum,
+		hotplugChecksum, hotplugExists := hotplugDiskChecksums.ContainerDiskChecksums[vmi.Status.VolumeStatus[i].Name]
+		if hotplugExists {
+			vmi.Status.VolumeStatus[i].ContainerDiskVolume = &v1.ContainerDiskInfo{
+				Checksum: hotplugChecksum,
+			}
 		}
 	}
 
@@ -683,6 +886,56 @@ func (c *VirtualMachineController) updateVolumeStatusesFromDomain(vmi *v1.Virtua
 	vmi.Status.VolumeStatus = newStatuses
 
 	return hasHotplug
+}
+
+func (c *VirtualMachineController) updateDRAHostDeviceStatusesFromDomain(vmi *v1.VirtualMachineInstance, domain *api.Domain) {
+	draHostDeviceMap := make(map[string]string)
+	if domain != nil {
+		for _, hd := range domain.Spec.Devices.HostDevices {
+			if hd.Address != nil {
+				switch hd.Type {
+				case "usb":
+					name := hd.Alias.GetName()
+					name = strings.TrimPrefix(name, "dra-hotplug-hostdevice-")
+					draHostDeviceMap[name] = fmt.Sprintf("%s:%s", hd.Address.Bus, hd.Address.Port)
+				}
+			}
+		}
+	}
+
+	hostDeviceSet := make(map[string]struct{}, len(vmi.Spec.Domain.Devices.HostDevices))
+	for _, hd := range vmi.Spec.Domain.Devices.HostDevices {
+		hostDeviceSet[hd.Name] = struct{}{}
+	}
+
+	needsRefresh := false
+	newStatusMap := make(map[string]v1.DeviceStatusInfo)
+	var newStatuses []v1.DeviceStatusInfo
+
+	if vmi.Status.DeviceStatus != nil {
+		for _, hostDeviceStatus := range vmi.Status.DeviceStatus.HostDeviceStatuses {
+			tmpNeedsRefresh := false
+
+			hostDeviceStatus.Address = draHostDeviceMap[hostDeviceStatus.Name]
+			if hostDeviceStatus.Hotplug != nil {
+				hostDeviceStatus, tmpNeedsRefresh = c.updateHotplugHostDeviceStatus(vmi, hostDeviceStatus, hostDeviceSet)
+				needsRefresh = needsRefresh || tmpNeedsRefresh
+			}
+
+			newStatuses = append(newStatuses, hostDeviceStatus)
+			newStatusMap[hostDeviceStatus.Name] = hostDeviceStatus
+		}
+
+		sort.SliceStable(newStatuses, func(i, j int) bool {
+			return strings.Compare(newStatuses[i].Name, newStatuses[j].Name) == -1
+		})
+
+		if needsRefresh {
+			c.queue.AddAfter(controller.VirtualMachineInstanceKey(vmi), time.Second)
+		}
+		c.generateEventsForHostDevicesStatusChange(vmi, newStatusMap)
+		vmi.Status.DeviceStatus.HostDeviceStatuses = newStatuses
+	}
 }
 
 func (c *VirtualMachineController) updateGuestInfoFromDomain(vmi *v1.VirtualMachineInstance, domain *api.Domain) {
@@ -970,9 +1223,9 @@ func (c *VirtualMachineController) updateIsoSizeStatus(vmi *v1.VirtualMachineIns
 		return
 	}
 
-	for k, v := range vmi.Status.ActivePods {
-		if v == vmi.Status.NodeName {
-			podUID = string(k)
+	for uid, nodeName := range vmi.Status.ActivePods {
+		if nodeName == vmi.Status.NodeName {
+			podUID = string(uid)
 			break
 		}
 	}
@@ -1024,10 +1277,115 @@ func (c *VirtualMachineController) updateIsoSizeStatus(vmi *v1.VirtualMachineIns
 		for i := range vmi.Status.VolumeStatus {
 			if vmi.Status.VolumeStatus[i].Name == volume.Name {
 				vmi.Status.VolumeStatus[i].Size = fileInfo.Size()
-				continue
+				break
 			}
 		}
 	}
+}
+
+func (d *VirtualMachineController) updatePVCSizeStatus(vmi *v1.VirtualMachineInstance) {
+	var podUID string
+	if vmi.Status.Phase != v1.Running {
+		return
+	}
+
+	for k, v := range vmi.Status.ActivePods {
+		if v == vmi.Status.NodeName {
+			podUID = string(k)
+			break
+		}
+	}
+	if podUID == "" {
+		log.DefaultLogger().Warningf("failed to find pod UID for VMI %s", vmi.Name)
+		return
+	}
+
+	volumes := make(map[string]v1.Volume)
+	for _, volume := range vmi.Spec.Volumes {
+		volumes[volume.Name] = volume
+	}
+
+	volumeStatusIndexes := make(map[string]int, len(vmi.Status.VolumeStatus))
+	for i, volumeStatus := range vmi.Status.VolumeStatus {
+		volumeStatusIndexes[volumeStatus.Name] = i
+	}
+
+	for _, disk := range vmi.Spec.Domain.Devices.Disks {
+		volume, ok := volumes[disk.Name]
+		if !ok {
+			log.DefaultLogger().Warningf("No matching volume with name %s found", disk.Name)
+			continue
+		}
+
+		if volume.PersistentVolumeClaim == nil {
+			continue
+		}
+
+		volumeStatusIndex, found := volumeStatusIndexes[volume.Name]
+		if !found {
+			log.DefaultLogger().Warningf("No matching volume status with name %s found", volume.Name)
+			continue
+		}
+
+		volumeStatus := vmi.Status.VolumeStatus[volumeStatusIndex]
+		if volumeStatus.PersistentVolumeClaimInfo == nil {
+			log.DefaultLogger().Warningf("No PersistentVolumeClaimInfo found for volume %s", volume.Name)
+			continue
+		}
+
+		volumeMode := volumeStatus.PersistentVolumeClaimInfo.VolumeMode
+		hotplugged := volumeStatus.HotplugVolume != nil
+
+		volPath := ""
+		switch {
+		case volumeMode == nil:
+			log.DefaultLogger().Infof("Cannot detect volume mode for volume %s", volume.Name)
+			continue
+
+		case *volumeMode == k8sv1.PersistentVolumeBlock:
+			if hotplugged {
+				volPath = fmt.Sprintf("/var/run/kubevirt/hotplug-disks/%s", volume.Name)
+			} else {
+				volPath = fmt.Sprintf("/dev/%s", volume.Name)
+			}
+		case *volumeMode == k8sv1.PersistentVolumeFilesystem:
+			if hotplugged {
+				volPath = fmt.Sprintf("/var/run/kubevirt/hotplug-disks/%s.img", volume.Name)
+			} else {
+				volPath = fmt.Sprintf("/var/run/kubevirt-private/vmi-disks/%s/disk.img", volume.Name)
+			}
+		default:
+			log.DefaultLogger().Errorf("Unknown volume mode %s for volume %s", *volumeMode, volume.Name)
+			continue
+		}
+
+		res, err := d.podIsolationDetector.Detect(vmi)
+		if err != nil {
+			log.DefaultLogger().Reason(err).Warningf("failed to detect VMI %s", vmi.Name)
+			continue
+		}
+
+		rootPath, err := res.MountRoot()
+		if err != nil {
+			log.DefaultLogger().Reason(err).Warningf("failed to detect VMI %s", vmi.Name)
+			continue
+		}
+
+		safeVolPath, err := rootPath.AppendAndResolveWithRelativeRoot(volPath)
+		if err != nil {
+			log.DefaultLogger().Warningf("failed to determine file size for volume %s", volPath)
+			continue
+		}
+
+		diskInfo, err := converter.GetImageInfo(unsafepath.UnsafeAbsolute(safeVolPath.Raw()))
+		if err != nil {
+			log.DefaultLogger().Warningf("failed to determine file size for volume %s", volPath)
+			continue
+		}
+
+		vmi.Status.VolumeStatus[volumeStatusIndex].Size = diskInfo.VirtualSize
+	}
+
 }
 
 func (c *VirtualMachineController) updateSELinuxContext(vmi *v1.VirtualMachineInstance) error {
@@ -1068,6 +1426,7 @@ func (c *VirtualMachineController) updateVMIStatusFromDomain(vmi *v1.VirtualMach
 	}
 	c.updateGuestInfoFromDomain(vmi, domain)
 	c.updateVolumeStatusesFromDomain(vmi, domain)
+	c.updateDRAHostDeviceStatusesFromDomain(vmi, domain)
 	c.updateFSFreezeStatus(vmi, domain)
 	c.updateBackupStatus(vmi, domain)
 	c.updateMachineType(vmi, domain)
@@ -1078,6 +1437,7 @@ func (c *VirtualMachineController) updateVMIStatusFromDomain(vmi *v1.VirtualMach
 		return err
 	}
 	err = c.netStat.UpdateStatus(vmi, domain)
+	c.updatePVCSizeStatus(vmi)
 	return err
 }
 
@@ -1090,8 +1450,36 @@ func (c *VirtualMachineController) updateVMIConditions(vmi *v1.VirtualMachineIns
 	}
 	c.updatePausedConditions(vmi, domain, condManager)
 	c.updateSoftwareEmulationCondition(vmi, domain, condManager)
+	c.updateBootFailedCondition(vmi, domain, condManager)
 
 	return nil
+}
+
+func (c *VirtualMachineController) updateBootFailedCondition(vmi *v1.VirtualMachineInstance, domain *api.Domain, condManager *controller.VirtualMachineInstanceConditionManager) {
+	if domain == nil {
+		return
+	}
+
+	// Reset the condition when firmware no longer reports boot failure (i.e. on reboot).
+	if !domain.Spec.Metadata.KubeVirt.BootFailed {
+		condManager.RemoveCondition(vmi, v1.VirtualMachineInstanceBootFailed)
+		return
+	}
+
+	// Firmware reported "No bootable device." via the dedicated 0x403 debugcon.
+	if condManager.HasCondition(vmi, v1.VirtualMachineInstanceBootFailed) {
+		return
+	}
+
+	vmi.Status.Conditions = append(vmi.Status.Conditions, v1.VirtualMachineInstanceCondition{
+		Type:               v1.VirtualMachineInstanceBootFailed,
+		Status:             k8sv1.ConditionTrue,
+		LastProbeTime:      metav1.Now(),
+		LastTransitionTime: metav1.Now(),
+		Reason:             "NoBootableDevice",
+		Message:            "System firmware (BIOS/UEFI) found no bootable device to start guest OS.",
+	})
+	log.Log.Object(vmi).Infof("Boot failure detected: firmware reported 'No bootable device.' on domain %s", domain.ObjectMeta.Name)
 }
 
 func (c *VirtualMachineController) updateVMIStatus(oldStatus *v1.VirtualMachineInstanceStatus, vmi *v1.VirtualMachineInstance, domain *api.Domain, syncError error) (err error) {
@@ -1135,7 +1523,7 @@ func (c *VirtualMachineController) updateVMIStatus(oldStatus *v1.VirtualMachineI
 	// Only issue vmi update if status has changed
 	if !equality.Semantic.DeepEqual(*oldStatus, vmi.Status) {
 		key := controller.VirtualMachineInstanceKey(vmi)
-		c.vmiExpectations.SetExpectations(key, 1, 0)
+		c.vmiExpectations.RaiseExpectations(key, 1, 0)
 		_, err := c.clientset.VirtualMachineInstance(vmi.ObjectMeta.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
 		if err != nil {
 			c.vmiExpectations.SetExpectations(key, 0, 0)
@@ -1163,6 +1551,12 @@ type virtLauncherCriticalSecurebootError struct {
 }
 
 func (e *virtLauncherCriticalSecurebootError) Error() string { return e.msg }
+
+type diskExpansionError struct {
+	msg string
+}
+
+func (e *diskExpansionError) Error() string { return e.msg }
 
 func (c *VirtualMachineController) handleSyncError(vmi *v1.VirtualMachineInstance, condManager *controller.VirtualMachineInstanceConditionManager, syncError error) {
 	var criticalNetErr *neterrors.CriticalNetworkError
@@ -1256,7 +1650,11 @@ func (c *VirtualMachineController) calculateLiveMigrationCondition(vmi *v1.Virtu
 		return newNonMigratableCondition(err.Error(), v1.VirtualMachineInstanceReasonCPUModeNotMigratable), isBlockMigration
 	}
 
-	reason, ok := vmiContainsNonMigratablePCIHostDevices(vmi, c.clusterConfig)
+	if vmiContainsNonMigratableHostDevices(vmi) {
+		return newNonMigratableCondition("VMI uses non-migratable host devices", v1.VirtualMachineInstanceReasonHostDeviceNotMigratable), isBlockMigration
+	}
+
+	reason, ok := vmiContainsNonMigratableGPUs(vmi, c.clusterConfig)
 	if ok {
 		return newNonMigratableCondition(reason, v1.VirtualMachineInstanceReasonHostDeviceNotMigratable), isBlockMigration
 	}
@@ -1301,12 +1699,9 @@ func isMdevGPU(gpu v1.GPU, config *v1.KubeVirtConfiguration) bool {
 	return false
 }
 
-func vmiContainsNonMigratablePCIHostDevices(vmi *v1.VirtualMachineInstance, config *virtconfig.ClusterConfig) (string, bool) {
-
-	if len(vmi.Spec.Domain.Devices.HostDevices) > 0 {
-		return "VMI specifies non-migratable generic PCI host device", true
-	}
-
+// vmiContainsNonMigratableGPUs reports GPUs that cannot be live migrated.
+// Host devices are checked by vmiContainsNonMigratableHostDevices.
+func vmiContainsNonMigratableGPUs(vmi *v1.VirtualMachineInstance, config *virtconfig.ClusterConfig) (string, bool) {
 	if len(vmi.Spec.Domain.Devices.GPUs) > 1 {
 		return "VMI specifies too many GPUs", true
 	}
@@ -1320,6 +1715,52 @@ func vmiContainsNonMigratablePCIHostDevices(vmi *v1.VirtualMachineInstance, conf
 	}
 
 	return "", false
+}
+
+func vmiContainsNonMigratableHostDevices(vmi *v1.VirtualMachineInstance) bool {
+	if len(vmi.Spec.Domain.Devices.HostDevices) == 0 {
+		return false
+	}
+
+	// cannot migrate if host devices exist, but device status is not set
+	if vmi.Status.DeviceStatus == nil {
+		return true
+	}
+
+	hostDevicesSet := make(map[string]struct{}, len(vmi.Spec.Domain.Devices.HostDevices))
+	for _, hd := range vmi.Spec.Domain.Devices.HostDevices {
+		hostDevicesSet[hd.Name] = struct{}{}
+	}
+
+	strategy := v1.GetUSBMigrationStrategy(vmi)
+
+	for _, hd := range vmi.Status.DeviceStatus.HostDeviceStatuses {
+		if !deviceResourceClaimIsMigratable(hd, strategy) {
+			return true
+		}
+		delete(hostDevicesSet, hd.Name)
+	}
+
+	return len(hostDevicesSet) > 0
+}
+
+func deviceResourceClaimIsMigratable(hd v1.DeviceStatusInfo, strategy v1.USBMigrationStrategy) bool {
+	// only usb can be migrated
+	if hd.DeviceResourceClaimStatus == nil || hd.DeviceResourceClaimStatus.Attributes == nil || hd.DeviceResourceClaimStatus.Attributes.USBAddress == nil {
+		// hotfix. Deckhouse usb from virtualization-dra devices always migratable
+		return strings.HasPrefix(hd.Name, "usb")
+	}
+
+	switch strategy {
+	case v1.USBMigrationStrategyPrevent:
+	case v1.USBMigrationStrategyDetach, v1.USBMigrationStrategyIgnore:
+		if hd.Hotplug != nil {
+			return hd.DeviceResourceClaimStatus.AllowMultipleAllocations
+		}
+	}
+
+	return hd.DeviceResourceClaimStatus.AllowMultipleAllocations && !hd.DeviceResourceClaimStatus.BindsToNode
+
 }
 
 type multipleNonMigratableCondition struct {
@@ -1375,7 +1816,11 @@ func (c *VirtualMachineController) calculateLiveStorageMigrationCondition(vmi *v
 		multiCond.addNonMigratableCondition(v1.VirtualMachineInstanceReasonCPUModeNotMigratable, err.Error())
 	}
 
-	reason, ok := vmiContainsNonMigratablePCIHostDevices(vmi, c.clusterConfig)
+	if vmiContainsNonMigratableHostDevices(vmi) {
+		multiCond.addNonMigratableCondition(v1.VirtualMachineInstanceReasonHostDeviceNotMigratable, "VMI uses non-migratable host devices")
+	}
+
+	reason, ok := vmiContainsNonMigratableGPUs(vmi, c.clusterConfig)
 	if ok {
 		multiCond.addNonMigratableCondition(v1.VirtualMachineInstanceReasonHostDeviceNotMigratable, reason)
 	}
@@ -1481,6 +1926,14 @@ func (c *VirtualMachineController) sync(key string,
 		} else {
 			shouldDelete = true
 		}
+	}
+
+	// The informer can briefly miss a VMI whose domain is still migrating
+	// from this node. Shutting the domain down would kill the migration
+	// beyond recovery, so leave it alone until the cache catches up.
+	if !vmiExists && domainAlive && domainHasUnfinishedMigration(domain) {
+		log.Log.Object(vmi).V(3).Info("VirtualMachineInstance is absent from the cache while its domain is still migrating; leaving the domain alone")
+		return nil
 	}
 
 	// Determine removal of VirtualMachineInstance from cache should result in deletion.
@@ -1606,7 +2059,18 @@ func (c *VirtualMachineController) processVmCleanup(vmi *v1.VirtualMachineInstan
 	c.logger.Object(vmi).Infof("Performing final local cleanup for vmi with uid %s", vmiId)
 	c.lastSeenPanicCount.Delete(vmiId)
 
-	c.migrationProxy.StopTargetListener(vmiId)
+	if !c.isMigrationSource(vmi) {
+		client, err := c.launcherClients.GetLauncherClient(vmi)
+		if err == nil {
+			if err = c.StopMigrationProxyInVirtLauncher(client); err != nil {
+				log.Log.Object(vmi).Warningf("failed to stop migration proxy in virt launcher: %v", err)
+			}
+		} else {
+			log.Log.Object(vmi).Warningf("failed to get virt-launcher client: %v", err)
+		}
+	}
+
+	stopTargetListener(c.migrationProxy, vmi)
 	c.migrationProxy.StopSourceListener(vmiId)
 
 	c.downwardMetricsManager.StopServer(vmi)
@@ -1616,10 +2080,19 @@ func (c *VirtualMachineController) processVmCleanup(vmi *v1.VirtualMachineInstan
 		return err
 	}
 
+	err := c.hotplugContainerDiskMounter.UmountAll(vmi)
+	if err != nil {
+		return err
+	}
+
 	// UnmountAll does the cleanup on the "best effort" basis: it is
 	// safe to pass a nil cgroupManager.
 	cgroupManager, _ := getCgroupManager(vmi, c.host, c.hypervisorNodeInfo, c.clusterConfig.AllowEmulation())
 	if err := c.hotplugVolumeMounter.UnmountAll(vmi, cgroupManager); err != nil {
+		return err
+	}
+
+	if err := c.hostDeviceAttacher.DetachAll(vmi, cgroupManager); err != nil {
 		return err
 	}
 
@@ -1794,6 +2267,19 @@ func (c *VirtualMachineController) shutdownVMI(vmi *v1.VirtualMachineInstance, c
 	return nil
 }
 
+// domainHasUnfinishedMigration reports whether the domain carries migration
+// metadata with neither an end timestamp nor a failure recorded.
+func domainHasUnfinishedMigration(domain *api.Domain) bool {
+	if domain == nil {
+		return false
+	}
+	migration := domain.Spec.Metadata.KubeVirt.Migration
+	if migration == nil || migration.UID == "" {
+		return false
+	}
+	return migration.EndTimestamp == nil && !migration.Failed
+}
+
 func (c *VirtualMachineController) processVmDelete(vmi *v1.VirtualMachineInstance) error {
 
 	// Only attempt to shutdown/destroy if we still have a connection established with the pod.
@@ -1897,6 +2383,14 @@ func (c *VirtualMachineController) checkVolumesForMigration(vmi *v1.VirtualMachi
 			if !shared {
 				return true, fmt.Errorf("cannot migrate VMI with non-shared HostDisk")
 			}
+		} else if volSrc.ContainerDisk != nil {
+			// Container disks are always mounted read-only in this fork and the
+			// migration source never copies them (they are classified as shared),
+			// so they must not force block migration: the NON_SHARED_INC flag
+			// without a disk to copy makes libvirt demand an NBD URI and fail.
+			// A non-CD-ROM container disk is attached as a plain disk whose spec
+			// carries no read-only marker, so isReadOnlyDisk cannot filter it out.
+			continue
 		} else {
 			if _, ok := filesystems[volume.Name]; ok {
 				c.logger.Object(vmi).Infof("Volume %s is shared with virtiofs, allow live migration", volume.Name)
@@ -1966,7 +2460,11 @@ func (c *VirtualMachineController) vmUpdateHelperDefault(vmi *v1.VirtualMachineI
 
 	// Synchronize the VirtualMachineInstance state
 	err = c.syncVirtualMachine(client, vmi, preallocatedVolumes)
-	if err != nil {
+	var expansionErr *diskExpansionError
+	if goerror.As(err, &expansionErr) {
+		// The expansion is retried on requeue; it must not block hotplug mounts and unmounts.
+		errorTolerantFeaturesError = append(errorTolerantFeaturesError, err)
+	} else if err != nil {
 		return err
 	}
 
@@ -1982,6 +2480,9 @@ func (c *VirtualMachineController) vmUpdateHelperDefault(vmi *v1.VirtualMachineI
 
 	if vmi.IsRunning() {
 		// Umount any disks no longer mounted
+		if err := c.hotplugContainerDiskMounter.Umount(vmi); err != nil {
+			return err
+		}
 		if err := c.hotplugVolumeMounter.Unmount(vmi, cgroupManager); err != nil {
 			return err
 		}
@@ -2006,6 +2507,37 @@ func (c *VirtualMachineController) handleRunningVMI(vmi *v1.VirtualMachineInstan
 		c.logger.Object(vmi).Error(err.Error())
 	}
 
+	// TODO: separate hotplug sriov and host devices
+	if c.clusterConfig.HotplugHostDevicesWithDRAEnabled() {
+		if err := c.hostDeviceAttacher.Attach(vmi, cgroupManager); err != nil {
+			if !goerror.Is(err, os.ErrNotExist) {
+				return err
+			}
+			c.recorder.Event(vmi, k8sv1.EventTypeWarning, "AttachHostDeviceFailed", err.Error())
+		} else {
+			client, err := c.launcherClients.GetVerifiedLauncherClient(vmi)
+			if err != nil {
+				return err
+			}
+			if err := c.HotplugHostDevices(client, vmi); err != nil {
+				return err
+			}
+		}
+
+		// TODO: Detach unnecessary devices from vm
+		// HotplugHostDevices not only attach devices, but detach unnecessary devices from vm
+		// Detach them devices from pod
+		if err := c.hostDeviceAttacher.Detach(vmi, cgroupManager); err != nil {
+			c.recorder.Event(vmi, k8sv1.EventTypeWarning, "DetachHostDeviceFailed", "Failed to detach unnecessary host devices")
+			return err
+		}
+	}
+
+	_, err := c.hotplugContainerDiskMounter.MountAndVerify(vmi)
+	if err != nil {
+		return err
+	}
+
 	if err := c.hotplugVolumeMounter.Mount(vmi, cgroupManager); err != nil {
 		switch {
 		case goerror.Is(err, hotplugvolume.ErrWaitingForHotplugMount):
@@ -2015,6 +2547,35 @@ func (c *VirtualMachineController) handleRunningVMI(vmi *v1.VirtualMachineInstan
 			c.recorder.Event(vmi, k8sv1.EventTypeWarning, "HotplugFailed", err.Error())
 		default:
 			return err
+		}
+	}
+
+	// hotplug cpu and memory via in-place resize API
+	if c.clusterConfig.InPlaceResizeEnabledOnVMI(vmi) {
+		vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
+		cond := vmiConditions.GetCondition(vmi, v1.VirtualMachineInstancePodResourceResizeInProgress)
+		if cond != nil && cond.Reason == v1.VirtualMachineInstanceReasonPodResizeCompleted {
+			client, err := c.launcherClients.GetVerifiedLauncherClient(vmi)
+			if err != nil {
+				return err
+			}
+			if err := c.hotplugCPU(vmi, client, c.capabilities); err != nil {
+				log.Log.Object(vmi).Reason(err).Error("failed to change vCPUs")
+				c.recorder.Event(vmi, k8sv1.EventTypeWarning, err.Error(), "failed to change vCPUs")
+				return err
+			}
+
+			if err := c.hotplugMemory(vmi, client, c.netBindingPluginMemoryCalculator, c.capabilities); err != nil {
+				log.Log.Object(vmi).Reason(err).Error("failed to update guest memory")
+				c.recorder.Event(vmi, k8sv1.EventTypeWarning, err.Error(), "failed to update guest memory")
+				return err
+			}
+
+			log.Log.Object(vmi).Info("Hotplug CPU and memory completed")
+			vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstancePodResourceResizeInProgress)
+			delete(vmi.Annotations, v1.VirtualMachineInstanceInPlaceResizeInProgressAnn)
+		} else {
+			log.Log.Object(vmi).Info("Hotplug CPU and memory skipped, waiting for pod resize to complete")
 		}
 	}
 
@@ -2066,6 +2627,11 @@ func (c *VirtualMachineController) handleStartingVMI(
 		return false, err
 	}
 
+	_, err = c.hotplugContainerDiskMounter.MountAndVerify(vmi)
+	if err != nil {
+		return false, err
+	}
+
 	if err := c.hotplugVolumeMounter.Mount(vmi, cgroupManager); err != nil {
 		switch {
 		case goerror.Is(err, hotplugvolume.ErrWaitingForHotplugMount):
@@ -2081,6 +2647,14 @@ func (c *VirtualMachineController) handleStartingVMI(
 	if !c.hotplugVolumesReady(vmi) {
 		c.queue.AddAfter(controller.VirtualMachineInstanceKey(vmi), time.Second*1)
 		return false, nil
+	}
+
+	if c.clusterConfig.GPUsWithDRAGateEnabled() {
+		if !drautil.IsAllDRAGPUsReconciled(vmi, vmi.Status.DeviceStatus) {
+			c.recorder.Event(vmi, k8sv1.EventTypeWarning, "WaitingForDRAGPUAttributes",
+				"Waiting for Dynamic Resource Allocation GPU attributes to be reconciled")
+			return false, nil
+		}
 	}
 
 	if err := c.setupNetwork(vmi, netsetup.FilterNetsForVMStartup(vmi), c.netConf); err != nil {
@@ -2132,7 +2706,7 @@ func (c *VirtualMachineController) syncVirtualMachine(client cmdclient.LauncherC
 	}
 	options.PluginsJson = pluginsJSON
 
-	err = client.SyncVirtualMachine(vmi, options)
+	err = c.SyncVirtualMachine(client, vmi, options)
 	if err != nil {
 		if strings.Contains(err.Error(), "EFI OVMF rom missing") {
 			return &virtLauncherCriticalSecurebootError{fmt.Sprintf("mismatch of Secure Boot setting and bootloaders: %v", err)}
@@ -2191,8 +2765,8 @@ func (c *VirtualMachineController) hotplugSriovInterfacesCommand(vmi *v1.Virtual
 		return fmt.Errorf("%s: %v", errMsgPrefix, err)
 	}
 
-	c.logger.V(3).Object(vmi).Info("sending hot-plug host-devices command")
-	if err := client.HotplugHostDevices(vmi); err != nil {
+	log.Log.V(3).Object(vmi).Info("sending hot-plug host-devices command")
+	if err := c.HotplugHostDevices(client, vmi); err != nil {
 		return fmt.Errorf("%s: %v", errMsgPrefix, err)
 	}
 
@@ -2434,6 +3008,7 @@ func (c *VirtualMachineController) deleteDomainFunc(obj interface{}) {
 func (c *VirtualMachineController) updateDomainFunc(_, new interface{}) {
 	key, err := controller.KeyFunc(new)
 	if err == nil {
+		c.vmiExpectations.LowerExpectations(key, 1, 0)
 		c.queue.Add(key)
 	}
 }
@@ -2523,4 +3098,86 @@ func (c *VirtualMachineController) updateBackupStatus(vmi *v1.VirtualMachineInst
 	if backupMetadata.QuiesceStatus != "" {
 		vmi.Status.ChangedBlockTracking.BackupStatus.QuiesceStatus = backupMetadata.QuiesceStatus
 	}
+}
+
+func (d *VirtualMachineController) updateNetworkPriorityFunc(_, new interface{}) {
+	newDomain := new.(*api.Domain)
+
+	_, ok := newDomain.Annotations[v1.VirtualMachineSuspendedMigratedAnnotation]
+	if !ok {
+		return
+	}
+
+	key, err := controller.KeyFunc(new)
+	if err != nil {
+		log.Log.Object(newDomain).Reason(err).Error("Failed to call key func: cannot update network priority")
+		return
+	}
+
+	vmi, _, err := d.getVMIFromCache(key)
+	if err != nil {
+		log.Log.Object(newDomain).Reason(err).With("key", key).Errorf("Failed to get vmi from cache: cannot update network priority")
+		return
+	}
+
+	if vmi == nil {
+		log.Log.Object(newDomain).With("key", key).Error("Got nil vmi: cannot update network priority")
+		return
+	}
+
+	if vmi.Status.MigrationState == nil || vmi.Status.MigrationState.TargetPod == "" {
+		log.Log.Object(newDomain).With("key", key).Error("Cannot determine target pod name: cannot update network priority")
+		return
+	}
+
+	err = d.nam.SetTheHighestNetworkPriority(context.Background(), types.NamespacedName{
+		Namespace: vmi.Namespace,
+		Name:      vmi.Status.MigrationState.TargetPod,
+	})
+	if err != nil {
+		log.Log.Object(newDomain).Reason(err).With("key", key).Error("Failed to set network priority high for the target pod")
+		return
+	}
+}
+
+func (d *VirtualMachineController) SyncVirtualMachine(client cmdclient.LauncherClient, vmi *v1.VirtualMachineInstance, options *cmdv1.VirtualMachineOptions) error {
+	control, err := checksum_controller.NewVMIControl(vmi, client)
+	if err != nil {
+		return err
+	}
+	if err = client.SyncVirtualMachine(vmi, options); err != nil {
+		if !strings.Contains(err.Error(), api.DiskExpansionFailed) {
+			return err
+		}
+		// Only the disk expansion failed, the rest of the VMI spec is applied.
+		err = &diskExpansionError{err.Error()}
+	}
+	d.checksumCtrl.Set(control)
+	return err
+}
+
+func (d *VirtualMachineController) HotplugHostDevices(client cmdclient.LauncherClient, vmi *v1.VirtualMachineInstance) error {
+	control, err := checksum_controller.NewVMIControl(vmi, client)
+	if err != nil {
+		return err
+	}
+	if err = client.HotplugHostDevices(vmi); err != nil {
+		return err
+	}
+	d.checksumCtrl.Set(control)
+	return nil
+}
+
+func (d *VirtualMachineController) StopMigrationProxyInVirtLauncher(client cmdclient.LauncherClient) error {
+	return client.MigrationProxy(cmdclient.MigrationProxyActionStop)
+}
+
+// isMigratedHere tells a VMI whose migration completed onto this node. The target state of a decentralized
+// migration keeps the synchronization and node addresses, so the VMI still looks like a migration source;
+// when the synchronization controller restarts in the middle of the migration nothing clears them, and the
+// handler of the node that runs the VMI ignored it, leaving it Scheduled with the guest running.
+func isMigratedHere(vmi *v1.VirtualMachineInstance, host string) bool {
+	ms := vmi.Status.MigrationState
+	return ms != nil && ms.Completed && !ms.Failed && ms.TargetState != nil &&
+		ms.TargetState.Node == host && vmi.Status.NodeName == host
 }

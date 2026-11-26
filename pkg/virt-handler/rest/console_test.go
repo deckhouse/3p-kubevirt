@@ -75,6 +75,32 @@ var _ = Describe("Console handler", func() {
 			Expect(unsafepath.UnsafeAbsolute(p.Raw())).To(Equal(filepath.Join(tmpDir, "run", "kubevirt-private", string(vmi.UID), "virt-serial0")))
 		})
 
+		It("should resolve the socket path when /run links to /var/run", func() {
+			tmpDir := GinkgoT().TempDir()
+			vmi := api.NewMinimalVMI("testvmi")
+			vmi.UID = "test-uid-1234"
+
+			socketDir := filepath.Join(tmpDir, "var", "run", "kubevirt-private", string(vmi.UID))
+			Expect(os.MkdirAll(socketDir, 0755)).To(Succeed())
+			// The virt-launcher image of the virtualization platform keeps the private directory
+			// under /var/run and links /run to it.
+			Expect(os.Symlink(filepath.Join("var", "run"), filepath.Join(tmpDir, "run"))).To(Succeed())
+
+			socketFile := filepath.Join(socketDir, "virt-serial0")
+			l, err := net.Listen("unix", socketFile)
+			Expect(err).ToNot(HaveOccurred())
+			defer l.Close()
+
+			root, err := safepath.JoinAndResolveWithRelativeRoot(tmpDir)
+			Expect(err).ToNot(HaveOccurred())
+			mockIsolationDetector.EXPECT().Detect(vmi).Return(mockIsolationResult, nil)
+			mockIsolationResult.EXPECT().MountRoot().Return(root, nil)
+
+			p, err := handler.getUnixSocketPath(vmi, "virt-serial0")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(unsafepath.UnsafeAbsolute(p.Raw())).To(Equal(socketFile))
+		})
+
 		It("should fail when Detect returns an error", func() {
 			vmi := api.NewMinimalVMI("testvmi")
 			mockIsolationDetector.EXPECT().Detect(vmi).Return(nil, fmt.Errorf("detect failed"))

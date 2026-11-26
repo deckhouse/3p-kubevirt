@@ -33,6 +33,8 @@ import (
 	"go.uber.org/mock/gomock"
 	k8sv1 "k8s.io/api/core/v1"
 
+	cmdv1 "kubevirt.io/kubevirt/pkg/handler-launcher-com/cmd/v1"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	. "github.com/onsi/gomega/gstruct"
@@ -61,7 +63,9 @@ import (
 	"kubevirt.io/kubevirt/pkg/testutils"
 	"kubevirt.io/kubevirt/pkg/virt-config/featuregate"
 	virtcache "kubevirt.io/kubevirt/pkg/virt-handler/cache"
+	checksum_controller "kubevirt.io/kubevirt/pkg/virt-handler/checksum-controller"
 	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
+	container_disk "kubevirt.io/kubevirt/pkg/virt-handler/container-disk"
 	hotplugvolume "kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk"
 	"kubevirt.io/kubevirt/pkg/virt-handler/isolation"
 	launcherclients "kubevirt.io/kubevirt/pkg/virt-handler/launcher-clients"
@@ -116,6 +120,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 
 		networkBindingPluginMemoryCalculator *stubNetBindingPluginMemoryCalculator
 		migrationTargetPasstRepairHandler    *stubTargetPasstRepairHandler
+		mockHotplugCDMounter                 *container_disk.MockHotplugMounter
 	)
 
 	const host = "master"
@@ -215,7 +220,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 
 		mockHotplugVolumeMounter = hotplugvolume.NewMockVolumeMounter(ctrl)
 
-		migrationProxy := migrationproxy.NewMigrationProxyManager(tlsConfig, tlsConfig, tlsConfig, config)
+		migrationProxy := migrationproxy.NewMigrationProxyManager(nil, tlsConfig, tlsConfig, tlsConfig, config)
 		launcherClientManager := &launcherclients.MockLauncherClientManager{
 			Initialized: true,
 		}
@@ -227,7 +232,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			host,
 			privateDir,
 			podsDir,
-			"127.1.1.1", // migration ip address
+			"127.1.1.1",
 			launcherClientManager,
 			vmiInformer,
 			domainInformer,
@@ -242,9 +247,13 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			migrationTargetPasstRepairHandler,
 			nil,
 			nil,
+			nil, // conntrack sync
+			checksum_controller.NewController(vmiInformer, virtClient),
 		)
 
 		controller.hotplugVolumeMounter = mockHotplugVolumeMounter
+		mockHotplugCDMounter = container_disk.NewMockHotplugMounter(ctrl)
+		controller.hotplugContainerDiskMounter = mockHotplugCDMounter
 
 		vmiTestUUID = uuid.NewUUID()
 		podTestUUID = uuid.NewUUID()
@@ -265,6 +274,12 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			Expect(err).ToNot(HaveOccurred())
 		}()
 		client = cmdclient.NewMockLauncherClient(ctrl)
+		// Calls of the virtualization platform that the upstream specs do not assert on:
+		// the domain-wait keepalive while the migration waits for its configuration,
+		// the migration progress read on the source and the launcher migration proxy.
+		client.EXPECT().PingKeepalive().Return(nil).AnyTimes()
+		client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
+		client.EXPECT().MigrationProxy(gomock.Any()).Return(nil).AnyTimes()
 		clientInfo := &virtcache.LauncherClientInfo{
 			Client:             client,
 			SocketFile:         sockFile,
@@ -314,6 +329,9 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 	})
 
 	It("should abort target prep if VMI is deleted", func() {
+		// The target cleanup unmounts the hotplug container disks and volumes of the VMI.
+		mockHotplugCDMounter.EXPECT().UmountAll(gomock.Any()).Return(nil).AnyTimes()
+		mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		vmi := api2.NewMinimalVMI("testvmi")
 		vmi.UID = vmiTestUUID
 		vmi.ObjectMeta.ResourceVersion = "1"
@@ -344,12 +362,12 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 
 		// since a random port is generated, we have to create the proxy
 		// here in order to know what port will be in the update.
-		err = controller.handleTargetMigrationProxy(vmi)
+		err = controller.handleTargetMigrationProxy(vmi, client)
 		Expect(err).NotTo(HaveOccurred())
 
 		destSrcPorts := controller.migrationProxy.GetTargetListenerPorts(string(vmi.UID))
 		updatedVmi := vmi.DeepCopy()
-		updatedVmi.Status.MigrationState.TargetNodeAddress = controller.migrationIpAddress
+		updatedVmi.Status.MigrationState.TargetNodeAddress = "127.1.1.1"
 		updatedVmi.Status.MigrationState.TargetDirectMigrationNodePorts = destSrcPorts
 
 		sanityExecute()
@@ -386,7 +404,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 
 		client.EXPECT().SyncVirtualMachineMemory(vmi, gomock.Any())
 
-		Expect(controller.hotplugMemory(vmi, client)).To(Succeed())
+		Expect(controller.hotplugMemory(vmi, client, controller.netBindingPluginMemoryCalculator, controller.capabilities)).To(Succeed())
 
 		Expect(vmi).To(matcher.HaveConditionMissingOrFalse(v1.VirtualMachineInstanceMemoryChange))
 		Expect(v1.VirtualMachinePodMemoryRequestsLabel).ToNot(BeKeyOf(vmi.Labels))
@@ -421,7 +439,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		}
 		conditionManager.UpdateCondition(vmi, condition)
 
-		Expect(controller.hotplugMemory(vmi, client)).ToNot(Succeed())
+		Expect(controller.hotplugMemory(vmi, client, controller.netBindingPluginMemoryCalculator, controller.capabilities)).ToNot(Succeed())
 
 		Expect(vmi).To(matcher.HaveConditionMissingOrFalse(v1.VirtualMachineInstanceMemoryChange))
 		Expect(v1.VirtualMachinePodMemoryRequestsLabel).ToNot(BeKeyOf(vmi.Labels))
@@ -460,7 +478,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 
 		client.EXPECT().SyncVirtualMachineMemory(vmi, gomock.Any()).Return(fmt.Errorf("hotplug failure"))
 
-		Expect(controller.hotplugMemory(vmi, client)).ToNot(Succeed())
+		Expect(controller.hotplugMemory(vmi, client, controller.netBindingPluginMemoryCalculator, controller.capabilities)).ToNot(Succeed())
 
 		Expect(vmi).To(matcher.HaveConditionFalseWithReason(v1.VirtualMachineInstanceMemoryChange, "Memory Hotplug Failed"))
 		Expect(v1.VirtualMachinePodMemoryRequestsLabel).ToNot(BeKeyOf(vmi.Labels))
@@ -723,6 +741,9 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 	})
 
 	It("should signal target pod to early exit on failed migration", func() {
+		// The target cleanup unmounts the hotplug container disks and volumes of the VMI.
+		mockHotplugCDMounter.EXPECT().UmountAll(gomock.Any()).Return(nil).AnyTimes()
+		mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		vmi := api2.NewMinimalVMI("testvmi")
 		vmi.UID = vmiTestUUID
 		vmi.ObjectMeta.ResourceVersion = "1"
@@ -746,6 +767,9 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 	})
 
 	It("should wait for source abort completion before marking migration failed on target", func() {
+		// The target cleanup unmounts the hotplug container disks and volumes of the VMI.
+		mockHotplugCDMounter.EXPECT().UmountAll(gomock.Any()).Return(nil).AnyTimes()
+		mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		const targetMigrationUID = types.UID("target-migration-uid")
 
 		start := metav1.Now()
@@ -795,6 +819,9 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 	})
 
 	It("should mark migration failed from domain metadata when abort is requested on target", func() {
+		// The target cleanup unmounts the hotplug container disks and volumes of the VMI.
+		mockHotplugCDMounter.EXPECT().UmountAll(gomock.Any()).Return(nil).AnyTimes()
+		mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		const (
 			targetMigrationUID  = types.UID("target-migration-uid")
 			domainFailureReason = "target domain reported migration abort via libvirt"
@@ -939,7 +966,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			Expect(err).NotTo(HaveOccurred())
 			GinkgoT().Cleanup(func() { socket.Close() })
 
-			Expect(controller.handleTargetMigrationProxy(vmi)).To(Succeed())
+			Expect(controller.handleTargetMigrationProxy(vmi, client)).To(Succeed())
 			proxyKey := string(decentralizedSourceVMIUID)
 			Expect(controller.migrationProxy.GetTargetListenerPorts(proxyKey)).NotTo(BeEmpty())
 
@@ -949,6 +976,9 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		// Target VMIM deleted while source migration is still running. The target must
 		// not tear down the migration proxy until source abort completion is synced.
 		It("does not finalize target abort until source migration has completed", func() {
+			// The target cleanup unmounts the hotplug container disks and volumes of the VMI.
+			mockHotplugCDMounter.EXPECT().UmountAll(gomock.Any()).Return(nil).AnyTimes()
+			mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			proxyKey := setupDecentralizedTargetAbortWithProxy()
 
 			controller.Execute()
@@ -1005,7 +1035,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			Expect(err).NotTo(HaveOccurred())
 			GinkgoT().Cleanup(func() { socket.Close() })
 
-			Expect(controller.handleTargetMigrationProxy(vmi)).To(Succeed())
+			Expect(controller.handleTargetMigrationProxy(vmi, client)).To(Succeed())
 			proxyKey := migrationProxyKey(vmi)
 			Expect(controller.migrationProxy.GetTargetListenerPorts(proxyKey)).NotTo(BeEmpty())
 			return proxyKey
@@ -1060,6 +1090,9 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 	})
 
 	It("should not accidentally update VMI spec on cleanup", func() {
+		// The target cleanup unmounts the hotplug container disks and volumes of the VMI.
+		mockHotplugCDMounter.EXPECT().UmountAll(gomock.Any()).Return(nil).AnyTimes()
+		mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		vmi := api2.NewMinimalVMI("testvmi")
 		vmi.Spec.Volumes = []v1.Volume{
 			{
@@ -1115,6 +1148,9 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 	})
 
 	It("should preserve CreateMigrationTarget annotation on failed migration cleanup", func() {
+		// The target cleanup unmounts the hotplug container disks and volumes of the VMI.
+		mockHotplugCDMounter.EXPECT().UmountAll(gomock.Any()).Return(nil).AnyTimes()
+		mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		vmi := api2.NewMinimalVMI("testvmi")
 		vmi.UID = vmiTestUUID
 		vmi.ObjectMeta.ResourceVersion = "1"
@@ -1309,6 +1345,142 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			Expect(migrationProxyKey(vmi)).To(Equal("local-uid"))
 		})
 	})
+
+	Context("cleanup of a terminating VMI on the migration target", func() {
+		terminatingTargetVMI := func() *v1.VirtualMachineInstance {
+			vmi := api2.NewMinimalVMI("testvmi")
+			vmi.UID = vmiTestUUID
+			vmi.ObjectMeta.ResourceVersion = "1"
+			vmi.ObjectMeta.DeletionTimestamp = pointer.P(metav1.Now())
+			vmi.Status.Phase = v1.Running
+			vmi.Status.NodeName = "othernode"
+			vmi.Labels = map[string]string{v1.MigrationTargetNodeNameLabel: host}
+			return addActivePods(vmi, podTestUUID, host)
+		}
+
+		It("should unmount hotplug container disks", func() {
+			vmi := terminatingTargetVMI()
+			Expect(virtcache.GhostRecordGlobalStore.Add(vmi.Namespace, vmi.Name, sockFile, vmi.UID)).To(Succeed())
+			mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			// gomock fails the spec if this is never called: the target must release the
+			// hotplug container disks it mounted.
+			mockHotplugCDMounter.EXPECT().UmountAll(vmi).Return(nil)
+			createVMI(vmi)
+
+			sanityExecute()
+
+			// Cleanup succeeded, so tearing the launcher client (and ghost record) down is fine.
+			Expect(virtcache.GhostRecordGlobalStore.Exists(vmi.Namespace, vmi.Name)).To(BeFalse())
+		})
+
+		It("should keep the ghost record and retry when the hotplug container disk unmount fails", func() {
+			vmi := terminatingTargetVMI()
+			Expect(virtcache.GhostRecordGlobalStore.Add(vmi.Namespace, vmi.Name, sockFile, vmi.UID)).To(Succeed())
+			mockHotplugCDMounter.EXPECT().UmountAll(vmi).Return(fmt.Errorf("device or resource busy"))
+			mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			createVMI(vmi)
+
+			Expect(controller.execute(vmi.Namespace+"/"+vmi.Name)).To(MatchError(ContainSubstring("device or resource busy")),
+				"the error must propagate so the key is re-enqueued")
+			Expect(virtcache.GhostRecordGlobalStore.Exists(vmi.Namespace, vmi.Name)).To(BeTrue(),
+				"ghost record must survive so a later reconcile can still resolve the UID and unmount")
+		})
+	})
+
+	It("should unmount target volumes on failed migration even without a launcher client", func() {
+		vmi := api2.NewMinimalVMI("testvmi")
+		vmi.UID = vmiTestUUID
+		vmi.ObjectMeta.ResourceVersion = "1"
+		vmi.Status.Phase = v1.Running
+		vmi.Status.NodeName = "othernode"
+		vmi.Labels = map[string]string{v1.MigrationTargetNodeNameLabel: host}
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			TargetNode:   host,
+			SourceNode:   "othernode",
+			MigrationUID: "123",
+			Failed:       true,
+			EndTimestamp: pointer.P(metav1.Now()),
+		}
+		vmi = addActivePods(vmi, podTestUUID, host)
+
+		createVMI(vmi)
+
+		// Client == nil makes MockLauncherClientManager.GetLauncherClient return an error.
+		controller.launcherClients.(*launcherclients.MockLauncherClientManager).Client = nil
+		mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		// gomock fails the spec if this is never called: the unmount must still run without
+		// a launcher client.
+		mockHotplugCDMounter.EXPECT().UmountAll(vmi).Return(nil)
+
+		Expect(controller.finalCleanup(vmi, &vmi.Spec, &vmi.Status, vmi.Labels, nil)).To(Succeed())
+	})
+
+	It("should preserve ghost record on successful migration cleanup", func() {
+		vmi := api2.NewMinimalVMI("testvmi")
+		vmi.UID = vmiTestUUID
+		vmi.ObjectMeta.ResourceVersion = "1"
+		vmi.Status.Phase = v1.Running
+		vmi.Labels = make(map[string]string)
+		vmi.Status.NodeName = host
+		vmi.Labels[v1.MigrationTargetNodeNameLabel] = host
+		pastTime := metav1.NewTime(metav1.Now().Add(time.Duration(-10) * time.Second))
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			TargetNode:               host,
+			TargetNodeAddress:        "127.0.0.1:12345",
+			SourceNode:               "othernode",
+			MigrationUID:             "123",
+			TargetNodeDomainDetected: true,
+			StartTimestamp:           &pastTime,
+			EndTimestamp:             pointer.P(metav1.Now()),
+			Completed:                true,
+		}
+
+		domain := api.NewMinimalDomainWithUUID("testvmi", vmiTestUUID)
+		domain.Status.Status = api.Running
+		domain.Spec.Metadata.KubeVirt.Migration = &api.MigrationMetadata{
+			UID:            "123",
+			StartTimestamp: &pastTime,
+			EndTimestamp:   pointer.P(metav1.Now()),
+		}
+
+		Expect(virtcache.GhostRecordGlobalStore.Add(vmi.Namespace, vmi.Name, sockFile, vmi.UID)).To(Succeed())
+		addVMI(vmi, domain)
+
+		client.EXPECT().FinalizeVirtualMachineMigration(gomock.Any(), gomock.Any()).Return(nil)
+		sanityExecute()
+
+		Expect(virtcache.GhostRecordGlobalStore.Exists(vmi.Namespace, vmi.Name)).To(BeTrue())
+	})
+
+	It("should remove ghost record on failed migration cleanup", func() {
+		vmi := api2.NewMinimalVMI("testvmi")
+		vmi.UID = vmiTestUUID
+		vmi.ObjectMeta.ResourceVersion = "1"
+		vmi.Status.Phase = v1.Running
+		vmi.Labels = make(map[string]string)
+		vmi.Status.NodeName = "othernode"
+		vmi.Labels[v1.MigrationTargetNodeNameLabel] = host
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			TargetNode:   host,
+			SourceNode:   "othernode",
+			MigrationUID: "123",
+			Failed:       true,
+			Completed:    true,
+			EndTimestamp: pointer.P(metav1.Now()),
+		}
+		vmi = addActivePods(vmi, podTestUUID, host)
+
+		Expect(virtcache.GhostRecordGlobalStore.Add(vmi.Namespace, vmi.Name, sockFile, vmi.UID)).To(Succeed())
+		createVMI(vmi)
+
+		client.EXPECT().SignalTargetPodCleanup(vmi)
+		mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		mockHotplugCDMounter.EXPECT().UmountAll(gomock.Any()).Return(nil)
+		sanityExecute()
+
+		Expect(virtcache.GhostRecordGlobalStore.Exists(vmi.Namespace, vmi.Name)).To(BeFalse())
+	})
+
 })
 
 type stubTargetPasstRepairHandler struct {
@@ -1319,3 +1491,69 @@ func (s *stubTargetPasstRepairHandler) HandleMigrationTarget(*v1.VirtualMachineI
 	s.isHandleMigrationTargetCalled = true
 	return nil
 }
+
+var _ = Describe("refreshInterfacesAfterCrossClusterMigration", func() {
+	newVMI := func(syncAddress *string) *v1.VirtualMachineInstance {
+		vmi := api2.NewMinimalVMI("testvmi")
+		vmi.Spec.Domain.Devices.Interfaces = []v1.Interface{{Name: "default"}, {Name: "extra"}}
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+				VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{SyncAddress: syncAddress},
+			},
+		}
+		return vmi
+	}
+
+	It("reconnects every interface of a VM received from another cluster", func() {
+		options := &cmdv1.VirtualMachineOptions{}
+
+		refreshInterfacesAfterCrossClusterMigration(newVMI(pointer.P("10.0.0.1:9185")), options)
+
+		Expect(options.InterfaceMigration).To(HaveLen(2))
+		for _, name := range []string{"default", "extra"} {
+			Expect(options.InterfaceMigration[name].Method).To(Equal(string(v1.LinkRefresh)))
+		}
+	})
+
+	It("leaves a migration within the cluster to the binding", func() {
+		options := &cmdv1.VirtualMachineOptions{InterfaceMigration: map[string]*cmdv1.InterfaceBindingMigration{}}
+
+		refreshInterfacesAfterCrossClusterMigration(newVMI(nil), options)
+
+		Expect(options.InterfaceMigration).To(BeEmpty())
+	})
+})
+
+type stoppedTargetListeners struct {
+	migrationproxy.ProxyManager
+	keys []string
+}
+
+func (s *stoppedTargetListeners) StopTargetListener(key string) {
+	s.keys = append(s.keys, key)
+}
+
+var _ = Describe("stopTargetListener", func() {
+	It("stops the proxies of a VMI received from another cluster under the UID of the source", func() {
+		vmi := &v1.VirtualMachineInstance{}
+		vmi.UID = "local"
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+				VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+					VirtualMachineInstanceUID: pointer.P(types.UID("remote")),
+				},
+			},
+		}
+		proxy := &stoppedTargetListeners{}
+		stopTargetListener(proxy, vmi)
+		Expect(proxy.keys).To(ConsistOf("local", "remote"))
+	})
+
+	It("stops the proxies of a VMI that was never migrated under its own UID", func() {
+		vmi := &v1.VirtualMachineInstance{}
+		vmi.UID = "local"
+		proxy := &stoppedTargetListeners{}
+		stopTargetListener(proxy, vmi)
+		Expect(proxy.keys).To(ConsistOf("local"))
+	})
+})

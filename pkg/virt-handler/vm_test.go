@@ -71,6 +71,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-config/featuregate"
 	virtcache "kubevirt.io/kubevirt/pkg/virt-handler/cache"
 	"kubevirt.io/kubevirt/pkg/virt-handler/cgroup"
+	checksum_controller "kubevirt.io/kubevirt/pkg/virt-handler/checksum-controller"
 	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
 	containerdisk "kubevirt.io/kubevirt/pkg/virt-handler/container-disk"
 	hotplugvolume "kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk"
@@ -185,7 +186,9 @@ var _ = Describe("VirtualMachineInstance", func() {
 		mockHotplugVolumeMounter = hotplugvolume.NewMockVolumeMounter(ctrl)
 		mockCgroupManager = cgroup.NewMockManager(ctrl)
 
-		migrationProxy := migrationproxy.NewMigrationProxyManager(tlsConfig, tlsConfig, tlsConfig, config)
+		portRange, err := migrationproxy.NewPortRange(49152, 49215)
+		Expect(err).ToNot(HaveOccurred())
+		migrationProxy := migrationproxy.NewMigrationProxyManager(portRange, tlsConfig, tlsConfig, tlsConfig, config)
 		fakeDownwardMetricsManager := newFakeManager()
 
 		launcherClientManager := &launcherclients.MockLauncherClientManager{
@@ -218,6 +221,8 @@ var _ = Describe("VirtualMachineInstance", func() {
 			cbtHandler,
 			nil,
 			&noopNodeHookExecutor{},
+			checksum_controller.NewController(vmiInformer, virtClient),
+			&stubNetBindingPluginMemoryCalculator{},
 		)
 
 		controller.hotplugVolumeMounter = mockHotplugVolumeMounter
@@ -350,6 +355,8 @@ var _ = Describe("VirtualMachineInstance", func() {
 		})
 
 		It("should delete non-running Domains if no cluster wide equivalent and no grace period info exists", func() {
+			// The cleanup stops the migration proxy of the launcher.
+			client.EXPECT().MigrationProxy(cmdclient.MigrationProxyAction(cmdclient.MigrationProxyActionStop)).Return(nil).AnyTimes()
 			domain := api.NewMinimalDomainWithUUID("testvmi", vmiTestUUID)
 			addDomain(domain)
 
@@ -371,6 +378,8 @@ var _ = Describe("VirtualMachineInstance", func() {
 		})
 
 		It("should not attempt graceful shutdown of Domain if domain is already down.", func() {
+			// The cleanup stops the migration proxy of the launcher.
+			client.EXPECT().MigrationProxy(cmdclient.MigrationProxyAction(cmdclient.MigrationProxyActionStop)).Return(nil).AnyTimes()
 			vmi := api2.NewMinimalVMI("testvmi")
 			vmi.UID = vmiTestUUID
 			vmi.Status.Phase = v1.Running
@@ -523,6 +532,8 @@ var _ = Describe("VirtualMachineInstance", func() {
 		})
 
 		It("should cleanup if vmi is finalized and domain does not exist", func() {
+			// The cleanup stops the migration proxy of the launcher.
+			client.EXPECT().MigrationProxy(cmdclient.MigrationProxyAction(cmdclient.MigrationProxyActionStop)).Return(nil).AnyTimes()
 			vmi := api2.NewMinimalVMI("testvmi")
 			vmi.UID = vmiTestUUID
 			vmi.Status.Phase = v1.Succeeded
@@ -537,6 +548,8 @@ var _ = Describe("VirtualMachineInstance", func() {
 		})
 
 		It("should do final cleanup if vmi is being deleted and not finalized", func() {
+			// The cleanup stops the migration proxy of the launcher.
+			client.EXPECT().MigrationProxy(cmdclient.MigrationProxyAction(cmdclient.MigrationProxyActionStop)).Return(nil).AnyTimes()
 			vmi := api2.NewMinimalVMI("testvmi")
 			vmi.UID = vmiTestUUID
 			vmi.Status.Phase = v1.Scheduled
@@ -1547,6 +1560,8 @@ var _ = Describe("VirtualMachineInstance", func() {
 			})
 
 			It("should call unmountAll from processVmCleanup", func() {
+				// The cleanup stops the migration proxy of the launcher.
+				client.EXPECT().MigrationProxy(cmdclient.MigrationProxyAction(cmdclient.MigrationProxyActionStop)).Return(nil).AnyTimes()
 				vmi := api2.NewMinimalVMI("testvmi")
 				vmi.UID = vmiTestUUID
 				vmi.Status.Phase = v1.Running
@@ -1557,6 +1572,52 @@ var _ = Describe("VirtualMachineInstance", func() {
 
 				mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), mockCgroupManager).Return(nil)
 				Expect(controller.processVmCleanup(vmi)).To(Succeed())
+			})
+
+			It("should perform local cleanup for a vmi that migrated away from this node", func() {
+				// After the handoff the VMI is owned by the target node, but the
+				// source node may still hold hotplug volume mounts of the completed
+				// source virt-launcher pod. While the VMI object exists this is the
+				// only reconcile path the former source takes, so it must clean up,
+				// otherwise the leaked mounts block the pod teardown and the VMI
+				// deletion deadlocks.
+				now := metav1.Now()
+				vmi := api2.NewMinimalVMI("testvmi")
+				vmi.UID = vmiTestUUID
+				vmi.Status.Phase = v1.Succeeded
+				vmi.Status.NodeName = "target-node"
+				vmi.Labels = map[string]string{v1.NodeNameLabel: "target-node"}
+				vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+					Completed:    true,
+					EndTimestamp: &now,
+					SourceNode:   host,
+					TargetNode:   "target-node",
+				}
+				Expect(virtcache.GhostRecordGlobalStore.Add(vmi.Namespace, vmi.Name, "/some/socket", vmi.UID)).To(Succeed())
+
+				createVMI(vmi)
+
+				client.EXPECT().MigrationProxy(cmdclient.MigrationProxyAction(cmdclient.MigrationProxyActionStop)).Return(nil)
+				mockHotplugVolumeMounter.EXPECT().UnmountAll(gomock.Any(), mockCgroupManager).Return(nil)
+				sanityExecute()
+			})
+
+			It("should not clean up a migrated-away vmi before the handoff is recorded", func() {
+				vmi := api2.NewMinimalVMI("testvmi")
+				vmi.UID = vmiTestUUID
+				vmi.Status.Phase = v1.Running
+				vmi.Status.NodeName = "target-node"
+				vmi.Labels = map[string]string{v1.NodeNameLabel: "target-node"}
+				vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+					SourceNode: host,
+					TargetNode: "target-node",
+				}
+				Expect(virtcache.GhostRecordGlobalStore.Add(vmi.Namespace, vmi.Name, "/some/socket", vmi.UID)).To(Succeed())
+
+				createVMI(vmi)
+
+				// no UnmountAll expected: the handoff is not recorded on the VMI
+				sanityExecute()
 			})
 		})
 
@@ -2018,6 +2079,34 @@ var _ = Describe("VirtualMachineInstance", func() {
 
 			blockMigrate, err := controller.checkVolumesForMigration(vmi)
 			Expect(blockMigrate).To(BeTrue())
+			Expect(err).ToNot(HaveOccurred())
+		})
+		It("should not require block migration for a hotplugged container disk", func() {
+			vmi := api2.NewMinimalVMI("testvmi")
+			vmi.Spec.Domain.Devices.Disks = []v1.Disk{
+				{
+					Name: "hotplug-cd",
+					DiskDevice: v1.DiskDevice{
+						Disk: &v1.DiskTarget{
+							Bus: v1.DiskBusSCSI,
+						},
+					},
+				},
+			}
+			vmi.Spec.Volumes = []v1.Volume{
+				{
+					Name: "hotplug-cd",
+					VolumeSource: v1.VolumeSource{
+						ContainerDisk: &v1.ContainerDiskSource{
+							Image:        "registry.example.com/image:latest",
+							Hotpluggable: true,
+						},
+					},
+				},
+			}
+
+			blockMigrate, err := controller.checkVolumesForMigration(vmi)
+			Expect(blockMigrate).To(BeFalse())
 			Expect(err).ToNot(HaveOccurred())
 		})
 		It("should migrate shared disks without blockMigration flag", func() {
@@ -2550,7 +2639,7 @@ var _ = Describe("VirtualMachineInstance", func() {
 					Expect(condition.Type).To(Equal(v1.VirtualMachineInstanceIsMigratable))
 					Expect(condition.Status).To(Equal(k8sv1.ConditionFalse))
 					Expect(condition.Reason).To(Equal(v1.VirtualMachineInstanceReasonHostDeviceNotMigratable))
-					Expect(condition.Message).To(Equal("VMI specifies non-migratable generic PCI host device"))
+					Expect(condition.Message).To(Equal("VMI uses non-migratable host devices"))
 				})
 
 				It("should not be allowed to live-migrate if the VMI uses passthrough PCI GPU", func() {
@@ -2793,7 +2882,8 @@ var _ = Describe("VirtualMachineInstance", func() {
 			},
 				Entry("CDROM", getCDRomDisk(nil), getContainerDiskVolume(), v1.LiveMigration),
 				Entry("CDROM with read-only=true", getCDRomDisk(pointer.P(true)), getContainerDiskVolume(), v1.LiveMigration),
-				Entry("CDROM with read-only=false", getCDRomDisk(pointer.P(false)), getContainerDiskVolume(), v1.BlockMigration),
+				// The fork always mounts container disks read-only and never copies them.
+				Entry("CDROM with read-only=false", getCDRomDisk(pointer.P(false)), getContainerDiskVolume(), v1.LiveMigration),
 			)
 		})
 
@@ -3634,7 +3724,11 @@ type netConfStub struct {
 	SetupError error
 }
 
-func (nc *netConfStub) Setup(_ *v1.VirtualMachineInstance, _ []v1.Network, _ int) error {
+func (nc *netConfStub) HasOrphanedNetworks(_ *v1.VirtualMachineInstance) bool {
+	return false
+}
+
+func (nc *netConfStub) Setup(vmi *v1.VirtualMachineInstance, _ []v1.Network, launcherPid int) error {
 	if nc.SetupError != nil {
 		return nc.SetupError
 	}

@@ -26,9 +26,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"libvirt.org/go/libvirtxml"
@@ -47,6 +46,9 @@ import (
 	"kubevirt.io/client-go/kubecli"
 	"kubevirt.io/client-go/log"
 
+	hotplugdisk "kubevirt.io/kubevirt/pkg/hotplug-disk"
+	checksum_controller "kubevirt.io/kubevirt/pkg/virt-handler/checksum-controller"
+
 	pluginv1alpha1 "kubevirt.io/api/plugin/v1alpha1"
 
 	"kubevirt.io/kubevirt/pkg/controller"
@@ -62,6 +64,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/util/migrations"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
+	"kubevirt.io/kubevirt/pkg/virt-handler/conntrack"
 	containerdisk "kubevirt.io/kubevirt/pkg/virt-handler/container-disk"
 	hotplugvolume "kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk"
 	"kubevirt.io/kubevirt/pkg/virt-handler/isolation"
@@ -70,6 +73,17 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-handler/plugins"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
 )
+
+var (
+	ErrChecksumMissing  = goerror.New("missing checksum")
+	ErrChecksumMismatch = goerror.New("checksum mismatch")
+)
+
+// domainWaitKeepaliveInterval bounds how often a migration target held by the
+// inbound-migration gate is re-enqueued so it re-pings virt-launcher and keeps
+// the domain-wait deadline reset. It must stay well below the target's
+// --qemu-timeout so the deadline is refreshed before it fires.
+const domainWaitKeepaliveInterval = 30 * time.Second
 
 type netBindingPluginMemoryCalculator interface {
 	Calculate(vmi *v1.VirtualMachineInstance, registeredPlugins map[string]v1.InterfaceBindingPlugin) resource.Quantity
@@ -84,12 +98,14 @@ type MigrationTargetController struct {
 	capabilities                     *libvirtxml.Caps
 	containerDiskMounter             containerdisk.Mounter
 	hotplugVolumeMounter             hotplugvolume.VolumeMounter
-	migrationIpAddress               string
+	podIpAddress                     string
 	netBindingPluginMemoryCalculator netBindingPluginMemoryCalculator
 	netConf                          netconf
 	passtRepairHandler               passtRepairTargetHandler
 	pluginExecutor                   plugins.NodeHookExecutor
 	vmiExpectations                  *controller.UIDTrackingControllerExpectations
+	hotplugContainerDiskMounter      containerdisk.HotplugMounter
+	conntrackSync                    *conntrack.TargetHandler
 }
 
 func NewMigrationTargetController(
@@ -98,7 +114,7 @@ func NewMigrationTargetController(
 	host string,
 	virtPrivateDir string,
 	kubeletPodsDir string,
-	migrationIpAddress string,
+	podIpAddress string,
 	launcherClients launcherclients.LauncherClientsManager,
 	vmiInformer cache.SharedIndexInformer,
 	domainInformer cache.SharedInformer,
@@ -113,6 +129,8 @@ func NewMigrationTargetController(
 	passtRepairHandler passtRepairTargetHandler,
 	pluginStore cache.Store,
 	pluginExecutor plugins.NodeHookExecutor,
+	conntrackSync *conntrack.TargetHandler,
+	checksumCtrl *checksum_controller.Controller,
 ) (*MigrationTargetController, error) {
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
 		workqueue.DefaultTypedControllerRateLimiter[string](),
@@ -139,6 +157,7 @@ func NewMigrationTargetController(
 		hypervisor.NewHypervisorNodeInformation(hypervisorName),
 		hypervisor.GetVirtRuntime(podIsolationDetector, hypervisorName),
 		pluginStore,
+		checksumCtrl,
 	)
 	if err != nil {
 		return nil, err
@@ -158,14 +177,26 @@ func NewMigrationTargetController(
 		BaseController:                   baseCtrl,
 		capabilities:                     capabilities,
 		containerDiskMounter:             containerdisk.NewMounter(podIsolationDetector, containerDiskState, clusterConfig),
-		hotplugVolumeMounter:             hotplugvolume.NewVolumeMounter(hotplugState, kubeletPodsDir, host),
-		migrationIpAddress:               migrationIpAddress,
+		podIpAddress:                     podIpAddress,
 		netBindingPluginMemoryCalculator: netBindingPluginMemoryCalculator,
 		netConf:                          netConf,
 		passtRepairHandler:               passtRepairHandler,
 		pluginExecutor:                   pluginExecutor,
 		vmiExpectations:                  controller.NewUIDTrackingControllerExpectations(controller.NewControllerExpectations()),
+		conntrackSync:                    conntrackSync,
+
+		hotplugContainerDiskMounter: containerdisk.NewHotplugMounter(
+			podIsolationDetector,
+			filepath.Join(virtPrivateDir, "hotplug-container-disk-mount-state"),
+			clusterConfig,
+			hotplugdisk.NewHotplugDiskManager(kubeletPodsDir),
+		),
 	}
+
+	pvcDiskImgCreator := func() hostdisk.PVCDiskImgCreator {
+		return hostdisk.NewPVCDiskImgCreator(recorder, c.clusterConfig.GetLessPVCSpaceToleration(), c.clusterConfig.GetMinimumReservePVCBytes())
+	}
+	c.hotplugVolumeMounter = hotplugvolume.NewVolumeMounterWithCreator(hotplugState, kubeletPodsDir, host, pvcDiskImgCreator)
 
 	_, err = vmiInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    c.addFunc,
@@ -186,6 +217,26 @@ func NewMigrationTargetController(
 	}
 
 	return c, nil
+}
+
+func (c *MigrationTargetController) resolveMigrationIP(vmi *v1.VirtualMachineInstance) (string, error) {
+	// A migration from another cluster comes from nodes that have no route into the migration network
+	// of this cluster: the target of a decentralized migration listens on the address of the node.
+	if vmi.IsMigrationTarget() {
+		return c.podIpAddress, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	node, err := c.clientset.CoreV1().Nodes().Get(ctx, c.host, metav1.GetOptions{})
+	if err != nil {
+		log.Log.Reason(err).Warningf("failed to get node %q for migration interface annotation lookup", c.host)
+		return c.podIpAddress, nil
+	}
+	ifaceName := node.Annotations[MigrationInterfaceNodeAnnotation]
+	if ifaceName == "" {
+		return c.podIpAddress, nil
+	}
+	return FindMigrationIP(c.podIpAddress, ifaceName)
 }
 
 func domainIsActiveOnTarget(domain *api.Domain) bool {
@@ -287,11 +338,25 @@ func (c *MigrationTargetController) handleDecentralizedMigrationAbort(vmi *v1.Vi
 }
 
 func (c *MigrationTargetController) ackMigrationCompletion(vmi *v1.VirtualMachineInstance, domain *api.Domain) {
-	// as fallback set the target migration start timestamp
-	if vmi.Status.MigrationState.StartTimestamp == nil && domain.Spec.Metadata.KubeVirt.Migration.StartTimestamp != nil {
-		vmi.Status.MigrationState.StartTimestamp = domain.Spec.Metadata.KubeVirt.Migration.StartTimestamp
+	migrationMetadata := domain.Spec.Metadata.KubeVirt.Migration
+	vmi.Status.MigrationState.EndTimestamp = migrationMetadata.EndTimestamp
+	// What the migration cost the guest is known only here: a successful migration
+	// takes the source domain with it, and libvirt's record of the finished job
+	// goes along. Left unset when the hypervisor did not report it, so that a zero
+	// is never mistaken for "the guest was not paused".
+	vmi.Status.MigrationState.DowntimeMilliseconds = migrationMetadata.Downtime
+	vmi.Status.MigrationState.DowntimeWithoutNetworkMilliseconds = migrationMetadata.DowntimeNet
+	// The source samples StartTimestamp from the domain on resync, so a
+	// migration that finishes within one resync interval leaves it nil, while
+	// the TargetReady -> Running transition and migrationNeedsFinalization
+	// gate on it. Fall back to the target's view of the migration.
+	if vmi.Status.MigrationState.StartTimestamp == nil {
+		if migrationMetadata.StartTimestamp != nil {
+			vmi.Status.MigrationState.StartTimestamp = migrationMetadata.StartTimestamp
+		} else {
+			vmi.Status.MigrationState.StartTimestamp = migrationMetadata.EndTimestamp
+		}
 	}
-	vmi.Status.MigrationState.EndTimestamp = domain.Spec.Metadata.KubeVirt.Migration.EndTimestamp
 	vmi.Labels[v1.NodeNameLabel] = c.host
 	if _, exists := vmi.GetAnnotations()[v1.EvictionSourceAnnotation]; exists {
 		delete(vmi.Annotations, v1.EvictionSourceAnnotation)
@@ -373,12 +438,7 @@ func (c *MigrationTargetController) updateStatus(vmi *v1.VirtualMachineInstance,
 		if domainIsActiveOnTarget(domain) {
 			c.ackMigrationCompletion(vmi, domain)
 		} else {
-			// The domain has an EndTimestamp but is not active, meaning
-			// the QEMU migration was aborted. Set EndTimestamp and mark
-			// as failed here to avoid ackMigrationCompletion changing
-			// NodeName to the target, which would cause the main
-			// VirtualMachineController to process this VMI and
-			// incorrectly set its phase to Failed.
+			// An aborted domain must not transfer VMI ownership to this node.
 			vmi.Status.MigrationState.EndTimestamp = domain.Spec.Metadata.KubeVirt.Migration.EndTimestamp
 			if vmi.Status.MigrationState.StartTimestamp == nil && domain.Spec.Metadata.KubeVirt.Migration.StartTimestamp != nil {
 				vmi.Status.MigrationState.StartTimestamp = domain.Spec.Metadata.KubeVirt.Migration.StartTimestamp
@@ -407,20 +467,31 @@ func (c *MigrationTargetController) updateStatus(vmi *v1.VirtualMachineInstance,
 	if vmi.Status.MigrationState != nil {
 		hostAddress = vmi.Status.MigrationState.TargetNodeAddress
 	}
-	if hostAddress != c.migrationIpAddress {
+	boundAddress := c.migrationProxy.GetTargetBindAddress(vmiUID)
+	if boundAddress != "" && hostAddress != boundAddress {
 		portsList := make([]string, 0, len(destSrcPortsMap))
 
 		for k := range destSrcPortsMap {
 			portsList = append(portsList, k)
 		}
 		portsStrList := strings.Trim(strings.Join(strings.Fields(fmt.Sprint(portsList)), ","), "[]")
-		c.recorder.Event(vmi, k8sv1.EventTypeNormal, v1.PreparingTarget.String(), fmt.Sprintf("Migration Target is listening at %s, on ports: %s", c.migrationIpAddress, portsStrList))
-		vmi.Status.MigrationState.TargetNodeAddress = c.migrationIpAddress
+		c.recorder.Event(vmi, k8sv1.EventTypeNormal, v1.PreparingTarget.String(), fmt.Sprintf("Migration Target is listening at %s, on ports: %s", boundAddress, portsStrList))
+		vmi.Status.MigrationState.TargetNodeAddress = boundAddress
 		vmi.Status.MigrationState.TargetDirectMigrationNodePorts = destSrcPortsMap
 		if vmi.Status.MigrationState.TargetState != nil {
-			vmi.Status.MigrationState.TargetState.NodeAddress = pointer.P(c.migrationIpAddress)
+			vmi.Status.MigrationState.TargetState.NodeAddress = pointer.P(boundAddress)
 			vmi.Status.MigrationState.TargetState.DirectMigrationNodePorts = destSrcPortsMap
 		}
+	}
+	// The target publishes its pin only once it holds the pin of the source: a source
+	// that sees the target pin knows the target accepts its key and may connect.
+	if vmi.IsMigrationTarget() && vmi.Status.MigrationState.TargetState != nil &&
+		vmi.Status.MigrationState.SourceState != nil && vmi.Status.MigrationState.SourceState.ProxyPin != "" {
+		pin, err := c.migrationProxy.UsePinnedTLS(vmiUID, c.sourceProxyPin(controller.VirtualMachineInstanceKey(vmi)))
+		if err != nil {
+			return err, false
+		}
+		vmi.Status.MigrationState.TargetState.ProxyPin = pin
 	}
 
 	// If the migrated VMI requires dedicated CPUs, report the new pod CPU set to the source node
@@ -542,22 +613,27 @@ func (c *MigrationTargetController) finalCleanup(vmi *v1.VirtualMachineInstance,
 		}
 	}
 
-	defer c.migrationProxy.StopTargetListener(migrationProxyKey(vmi))
+	defer stopTargetListener(c.migrationProxy, vmi)
+	if c.conntrackSync != nil {
+		defer c.conntrackSync.Cleanup(vmi.UID)
+	}
 	client, err := c.launcherClients.GetLauncherClient(vmi)
-	if err != nil {
+	if err != nil && !vmi.Status.MigrationState.Failed {
 		return err
 	}
 
 	if vmi.Status.MigrationState.Failed {
-		err = client.SignalTargetPodCleanup(vmi)
 		if err != nil {
+			c.logger.Object(vmi).Warningf("No launcher client, skipping target pod cleanup signal: %v", err)
+		} else if err := client.SignalTargetPodCleanup(vmi); err != nil {
 			c.logger.Object(vmi).Warningf("Failed to signal target pod cleanup: %v, ignoring.", err)
+		} else {
+			c.logger.Object(vmi).Infof("Signaled target pod for failed migration to clean up")
 		}
-		err = c.unmountVolumes(vmi)
-		if err != nil {
+
+		if err = c.unmountVolumes(vmi); err != nil {
 			return err
 		}
-		c.logger.Object(vmi).Infof("Signaled target pod for failed migration to clean up")
 
 		// tear down network cache
 		if err = c.netConf.Teardown(vmi); err != nil {
@@ -581,6 +657,8 @@ func (c *MigrationTargetController) finalCleanup(vmi *v1.VirtualMachineInstance,
 	delete(vmi.Labels, v1.MigrationTargetNodeNameLabel)
 	if !vmi.Status.MigrationState.Failed {
 		delete(vmi.Annotations, v1.CreateMigrationTarget)
+		// The synchronization controller clears SourceState/TargetState after sending
+		// the final status. Clearing them here can lose the final update to the source.
 	}
 	return c.updateVMI(vmi, oldSpec, oldStatus, oldLabels, false)
 }
@@ -607,18 +685,21 @@ func (c *MigrationTargetController) sync(vmi *v1.VirtualMachineInstance, domain 
 		c.logger.Object(vmi).Infof("VMI is in phase: %v | Domain does not exist", vmi.Status.Phase)
 	}
 
-	// If the migration ended (EndTimestamp set by ackMigrationCompletion from
-	// QEMU metadata) but the domain is not active on the target, the QEMU
-	// migration was aborted. Mark it as failed now to prevent finalizeMigration
-	// from setting Completed=true without Failed=true, which would cause
-	// finalCleanup to take the success path and remove the
-	// CreateMigrationTarget annotation.
-	if migrationNeedsFinalization(vmi.Status.MigrationState) && !domainIsActiveOnTarget(domain) {
-		c.logger.Object(vmi).Info("migration ended but domain is not active on target, marking as failed")
-		vmi.Status.MigrationState.Failed = true
-		vmi.Status.MigrationState.Completed = true
+	// Persist a stopped target's outcome before attempting launcher commands. Its
+	// command socket can already be gone; the next reconcile performs final cleanup.
+	if !domainIsActiveOnTarget(domain) && targetMigrationEnded(vmi, domain) {
+		state := vmi.Status.MigrationState
+		if state.EndTimestamp == nil && domain != nil && domain.Spec.Metadata.KubeVirt.Migration != nil {
+			metadata := domain.Spec.Metadata.KubeVirt.Migration
+			state.EndTimestamp = metadata.EndTimestamp
+			if state.StartTimestamp == nil {
+				state.StartTimestamp = metadata.StartTimestamp
+			}
+		}
+		state.Failed = true
+		state.Completed = true
+		return c.updateVMI(vmi, &oldSpec, &oldStatus, oldLabels, false)
 	}
-
 	syncErr, skipSyncExpectations := c.processVMI(vmi)
 	if syncErr != nil {
 		c.recorder.Event(vmi, k8sv1.EventTypeWarning, v1.SyncFailed.String(), syncErr.Error())
@@ -672,10 +753,19 @@ func (c *MigrationTargetController) execute(key string) error {
 
 	if vmi.IsFinal() || vmi.DeletionTimestamp != nil {
 		c.logger.V(4).Infof("vmi for key %v is terminating or final, doing only a best-effort cleanup", key)
-		_ = c.unmountVolumes(vmi)
-		_ = c.netConf.Teardown(vmi)
+		if err := c.unmountVolumes(vmi); err != nil {
+			// Retry on failed unmount to prevent mount leaks
+			return fmt.Errorf("target pod cleanup: failed to unmount volumes: %w", err)
+		}
+		if err := c.netConf.Teardown(vmi); err != nil {
+			c.logger.Object(vmi).Reason(err).Error("target pod cleanup: teardown network failed")
+		}
 		c.netStat.Teardown(vmi)
 		c.launcherClients.CloseLauncherClient(vmi)
+		stopTargetListener(c.migrationProxy, vmi)
+		if c.conntrackSync != nil {
+			c.conntrackSync.Cleanup(vmi.UID)
+		}
 		return nil
 	}
 
@@ -702,7 +792,7 @@ func (c *MigrationTargetController) execute(key string) error {
 		domain.Status.Status != api.Crashed &&
 		domain.Status.Status != ""
 
-	if domainExists && !domainAlive {
+	if domainExists && !domainAlive && !targetMigrationEnded(vmi, domain) {
 		if !abortInProgress(vmi) && !(vmi.IsDecentralizedMigration() && needsCleanup(vmi)) {
 			c.logger.V(4).Object(vmi).Info("domain is not alive")
 			return nil
@@ -722,12 +812,46 @@ func (c *MigrationTargetController) execute(key string) error {
 	return c.sync(vmi, domain)
 }
 
+// targetMigrationEnded also recognizes terminal launcher metadata before its end
+// timestamp has reached the VMI status.
+func targetMigrationEnded(vmi *v1.VirtualMachineInstance, domain *api.Domain) bool {
+	state := vmi.Status.MigrationState
+	if state == nil {
+		return false
+	}
+	if state.EndTimestamp != nil {
+		return true
+	}
+	if domain == nil || domain.Spec.Metadata.KubeVirt.Migration == nil {
+		return false
+	}
+	metadata := domain.Spec.Metadata.KubeVirt.Migration
+	if metadata.EndTimestamp == nil || metadata.UID == "" {
+		return false
+	}
+	// A VMI can return to a node that still caches its previous migrated domain.
+	// Only the current migration (or its remote source) may finalize this receive.
+	return metadata.UID == state.MigrationUID ||
+		(state.SourceState != nil && metadata.UID == state.SourceState.MigrationUID) ||
+		(state.TargetState != nil && metadata.UID == state.TargetState.MigrationUID)
+}
+
 func migrationNeedsFinalization(migrationState *v1.VirtualMachineInstanceMigrationState) bool {
 	return migrationState != nil &&
 		migrationState.StartTimestamp != nil &&
 		migrationState.EndTimestamp != nil &&
 		!migrationState.Completed &&
 		!migrationState.Failed
+}
+
+// stopTargetListener stops the target proxies of the VMI. A VMI received from another cluster has
+// them under the UID of the source VMI, and once the migration is over migrationProxyKey no longer
+// resolves to it, so the proxies under both UIDs are stopped.
+func stopTargetListener(proxy migrationproxy.ProxyManager, vmi *v1.VirtualMachineInstance) {
+	proxy.StopTargetListener(string(vmi.UID))
+	if ms := vmi.Status.MigrationState; ms != nil && ms.SourceState != nil && ms.SourceState.VirtualMachineInstanceUID != nil {
+		proxy.StopTargetListener(string(*ms.SourceState.VirtualMachineInstanceUID))
+	}
 }
 
 // migrationProxyKey returns the UID to use as the migration proxy key.
@@ -749,7 +873,9 @@ func migrationProxyKey(vmi *v1.VirtualMachineInstance) string {
 	return string(vmi.UID)
 }
 
-func (c *MigrationTargetController) handleTargetMigrationProxy(vmi *v1.VirtualMachineInstance) error {
+func (c *MigrationTargetController) handleTargetMigrationProxy(vmi *v1.VirtualMachineInstance, client cmdclient.LauncherClient) error {
+	// handle starting/stopping target migration proxy
+	var migrationTargetSockets []string
 	res, err := c.podIsolationDetector.Detect(vmi)
 	if err != nil {
 		return err
@@ -760,20 +886,55 @@ func (c *MigrationTargetController) handleTargetMigrationProxy(vmi *v1.VirtualMa
 	}
 	vmiUID := migrationProxyKey(vmi)
 
-	migrationTargetSockets := []string{
-		"/run/libvirt/virtqemud-sock",
-	}
+	// The libvirt socket is restricted to qemu; connect through its launcher wrapper.
+	migrationTargetSockets = append(migrationTargetSockets, "/var/run/kubevirt/migrationproxy/wrap-virtqemud-sock")
 
 	migrationPortsRange := migrationproxy.GetMigrationPortsList(vmi.IsBlockMigration())
 	for _, port := range migrationPortsRange {
 		key := migrationproxy.ConstructProxyKey(vmiUID, port)
-		migrationTargetSockets = append(migrationTargetSockets, migrationproxy.SourceUnixFile("/run/kubevirt", key))
+		migrationTargetSockets = append(migrationTargetSockets, migrationproxy.SourceUnixFile("/var/run/kubevirt", key))
 	}
-	err = c.migrationProxy.StartTargetListener(vmiUID, mountRoot, migrationTargetSockets)
+
+	// Add CT sync socket to migration proxy
+	if c.conntrackSync != nil {
+		ctSyncKey := migrationproxy.ConstructProxyKey(vmiUID, migrationproxy.ConntrackSyncPort)
+		ctSyncSocketFile := migrationproxy.SourceUnixFile("/var/run/kubevirt", ctSyncKey)
+		migrationTargetSockets = append(migrationTargetSockets, ctSyncSocketFile)
+	}
+
+	err = c.StartMigrationProxyInVirtLauncher(client)
+	if err != nil {
+		return err
+	}
+	bindAddress, err := c.resolveMigrationIP(vmi)
+	if err != nil {
+		return fmt.Errorf("resolve migration IP for vmi %s: %w", vmiUID, err)
+	}
+	if vmi.IsMigrationTarget() {
+		if _, err := c.migrationProxy.UsePinnedTLS(vmiUID, c.sourceProxyPin(controller.VirtualMachineInstanceKey(vmi))); err != nil {
+			return err
+		}
+	}
+	err = c.migrationProxy.StartTargetListener(vmiUID, mountRoot, migrationTargetSockets, bindAddress)
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+// sourceProxyPin reads the pin of the source migration proxy from the VMI, where the
+// synchronization controller relays it; the source publishes it after the listener is up.
+func (c *MigrationTargetController) sourceProxyPin(key string) func() string {
+	return func() string {
+		obj, exists, _ := c.vmiStore.GetByKey(key)
+		if !exists {
+			return ""
+		}
+		if state := obj.(*v1.VirtualMachineInstance).Status.MigrationState; state != nil && state.SourceState != nil {
+			return state.SourceState.ProxyPin
+		}
+		return ""
+	}
 }
 
 func replaceMigratedVolumesStatus(vmi *v1.VirtualMachineInstance) {
@@ -814,14 +975,54 @@ func (c *MigrationTargetController) syncVolumes(vmi *v1.VirtualMachineInstance) 
 		return containerdisk.ErrWaitingForDisks
 	}
 
+	client, err := c.launcherClients.GetLauncherClient(vmi)
+	if err != nil {
+		return err
+	}
+
+	if uid, found := containerdisk.GetMigrationAttachmentPodUID(vmi); found {
+		if ready, err := c.hotplugContainerDiskMounter.ContainerDisksReady(vmi, info.NotInitializedSince, uid); !ready {
+			if err != nil {
+				return err
+			}
+			c.queue.AddAfter(controller.VirtualMachineInstanceKey(vmi), time.Second*1)
+			return nil
+		}
+		// Verify hotplug container disks checksum
+		err = containerdisk.VerifyHotplugChecksums(c.hotplugContainerDiskMounter, vmi, uid)
+		switch {
+		case goerror.Is(err, ErrChecksumMissing):
+			// wait for checksum to be computed by the source virt-handler
+			return err
+		case goerror.Is(err, ErrChecksumMismatch):
+			log.Log.Object(vmi).Infof("HotplugContainerdisk checksum mismatch, terminating target pod: %s", err)
+			c.recorder.Event(vmi, k8sv1.EventTypeNormal, "HotplugContainerDiskFailedChecksum", "Aborting migration as the source and target containerdisks do not match")
+			return client.SignalTargetPodCleanup(vmi)
+		case err != nil:
+			return err
+		}
+	}
+
 	// Mount container disks
 	err = c.containerDiskMounter.MountAndVerify(vmi)
 	if err != nil {
 		return err
 	}
 
+	if uid, found := containerdisk.GetMigrationAttachmentPodUID(vmi); found {
+		_, err := c.hotplugContainerDiskMounter.MoundAndVerifyFromPod(vmi, uid)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Mount hotplug disks
-	if attachmentPodUID := vmi.Status.MigrationState.TargetAttachmentPodUID; attachmentPodUID != "" {
+	if controller.VMIHasHotplugVolumes(vmi) {
+		attachmentPodUID := vmi.Status.MigrationState.TargetAttachmentPodUID
+		if attachmentPodUID == "" {
+			return errWaitingAttachmentPod
+		}
+
 		cgroupManager, err := getCgroupManager(vmi, c.host, c.hypervisorNodeInfo, c.clusterConfig.AllowEmulation())
 		if err != nil {
 			return err
@@ -833,6 +1034,8 @@ func (c *MigrationTargetController) syncVolumes(vmi *v1.VirtualMachineInstance) 
 
 	return nil
 }
+
+var errWaitingAttachmentPod = goerror.New("waiting for attachment pod")
 
 func (c *MigrationTargetController) unmountVolumes(originalVMI *v1.VirtualMachineInstance) error {
 	// The VolumeStatus is used to retrieve additional information for the volume handling.
@@ -850,15 +1053,22 @@ func (c *MigrationTargetController) unmountVolumes(originalVMI *v1.VirtualMachin
 		return err
 	}
 
-	// Unmount all hotplug volumes
-	if attachmentPodUID := vmiCopy.Status.MigrationState.TargetAttachmentPodUID; attachmentPodUID != "" {
-		cgroupManager, err := getCgroupManager(vmiCopy, c.host, c.hypervisorNodeInfo, c.clusterConfig.AllowEmulation())
-		if err != nil {
-			return err
+	if err = c.hotplugContainerDiskMounter.UmountAll(vmiCopy); err != nil {
+		return fmt.Errorf("failed to unmount hotplug container disks: %w", err)
+	}
+
+	// Unmount all hotplug volumes, even if the attachment pod is already gone.
+	cgroupManager, err := getCgroupManager(vmiCopy, c.host, c.hypervisorNodeInfo, c.clusterConfig.AllowEmulation())
+	if err != nil {
+		if !goerror.Is(err, os.ErrNotExist) && !goerror.Is(err, syscall.ECONNREFUSED) {
+			return fmt.Errorf("failed to get cgroup manager: %v", err)
 		}
-		if err = c.hotplugVolumeMounter.UnmountAll(vmiCopy, cgroupManager); err != nil {
-			return fmt.Errorf("failed to unmount all hotplug volumes: %v", err)
-		}
+		// The target pod may have already terminated, so the cgroup manager is no longer available.
+		// In that case, ignore the error and unmount volumes with a nil cgroupManager.
+		cgroupManager = nil
+	}
+	if err = c.hotplugVolumeMounter.UnmountAll(vmiCopy, cgroupManager); err != nil {
+		return fmt.Errorf("failed to unmount all hotplug volumes: %v", err)
 	}
 
 	return nil
@@ -936,6 +1146,23 @@ func (c *MigrationTargetController) processVMI(vmi *v1.VirtualMachineInstance) (
 		return nil, false
 	}
 
+	// Keep the target virt-launcher's domain-wait alive only while this migration
+	// is deliberately held by the external migration-configuration gate or waits for
+	// virt-controller to permit the transfer under the active migration limits: the
+	// virtualization platform fills MigrationState.VMIMConfigurationOptions and
+	// virt-controller sets TransferPermitted once the migration fits the active
+	// limits; the source does not start before both.
+	// In that window virt-launcher would otherwise panic on its --qemu-timeout.
+	// A quiescent waiting target is not reconciled on its own, so re-enqueue it
+	// on a fixed interval to ping the launcher and reset its deadline repeatedly.
+	// Once the slot is granted (configuration filled) the pings stop and the
+	// standard --qemu-timeout applies unchanged.
+	if vmi.Status.MigrationState != nil && (vmi.Status.MigrationState.VMIMConfigurationOptions == nil ||
+		(vmi.Status.MigrationState.TransferPermitRequired && !vmi.Status.MigrationState.TransferPermitted)) {
+		_ = client.PingKeepalive()
+		c.queue.AddAfter(controller.VirtualMachineInstanceKey(vmi), domainWaitKeepaliveInterval)
+	}
+
 	vmi = vmi.DeepCopy()
 
 	if c.pluginExecutor != nil {
@@ -952,6 +1179,11 @@ func (c *MigrationTargetController) processVMI(vmi *v1.VirtualMachineInstance) (
 	}
 	if goerror.Is(err, hotplugvolume.ErrWaitingForHotplugMount) {
 		c.logger.Object(vmi).V(4).Infof("waiting for hotplug volumes to be mounted: %v", err)
+		c.queue.AddAfter(controller.VirtualMachineInstanceKey(vmi), time.Second*1)
+		return nil, true
+	}
+	if goerror.Is(err, errWaitingAttachmentPod) {
+		c.logger.Object(vmi).V(4).Info("waiting for attachment pod to be present")
 		c.queue.AddAfter(controller.VirtualMachineInstanceKey(vmi), time.Second*1)
 		return nil, true
 	}
@@ -990,9 +1222,36 @@ func (c *MigrationTargetController) processVMI(vmi *v1.VirtualMachineInstance) (
 		return fmt.Errorf("failed to adjust resources on migration target: %w", err), false
 	}
 
-	err = c.handleTargetMigrationProxy(vmi)
+	err = c.handleTargetMigrationProxy(vmi, client)
 	if err != nil {
 		return fmt.Errorf("failed to handle post sync migration proxy: %v", err), false
+	}
+
+	// Start CT sync listeners for conntrack synchronization during migration
+	if c.conntrackSync != nil {
+		res, err := c.podIsolationDetector.Detect(vmi)
+		if err != nil {
+			log.Log.Object(vmi).Warningf("Conntrack sync: failed to detect pod isolation: %v", err)
+		} else {
+			vmiUID := migrationProxyKey(vmi)
+			baseDir := fmt.Sprintf(filepath.Join(c.virtLauncherFSRunDirPattern, "kubevirt"), res.Pid())
+			ctSyncKey := migrationproxy.ConstructProxyKey(vmiUID, migrationproxy.ConntrackSyncPort)
+			ctSyncSocketPath := migrationproxy.SourceUnixFile(baseDir, ctSyncKey)
+			if err := c.conntrackSync.StartProxyListener(vmi.UID, ctSyncSocketPath); err != nil {
+				log.Log.Object(vmi).Warningf("Conntrack sync: failed to start proxy listener: %v", err)
+			}
+		}
+
+		// Start hook listener for libvirt hook
+		podDir, err := cmdclient.FindPodDirOnHost(vmi, cmdclient.SocketDirectoryOnHost)
+		if err != nil {
+			log.Log.Object(vmi).Warningf("Conntrack sync: failed to find pod directory: %v", err)
+		} else {
+			hookSocketPath := filepath.Join(podDir, "conntrack-hook.sock")
+			if err := c.conntrackSync.StartHookListener(vmi.UID, hookSocketPath); err != nil {
+				log.Log.Object(vmi).Warningf("Conntrack sync: failed to start hook listener: %v", err)
+			}
+		}
 	}
 
 	c.recorder.Event(vmi, k8sv1.EventTypeNormal, v1.PreparingTarget.String(), VMIMigrationTargetPrepared)
@@ -1009,6 +1268,24 @@ func (c *MigrationTargetController) addFunc(obj interface{}) {
 }
 
 func (c *MigrationTargetController) deleteFunc(obj interface{}) {
+	// The informer is filtered by the migration target node label, so a delete event
+	// fires when the VMI is deleted or when the label is removed after the migration
+	// finishes or aborts. Either way the key may never be processed with the VMI
+	// still in the cache, so this is the last chance to release the migration
+	// proxies and return their ports to the node-local pool.
+	vmi, ok := obj.(*v1.VirtualMachineInstance)
+	if !ok {
+		if tombstone, isTombstone := obj.(cache.DeletedFinalStateUnknown); isTombstone {
+			vmi, _ = tombstone.Obj.(*v1.VirtualMachineInstance)
+		}
+	}
+	if vmi != nil {
+		stopTargetListener(c.migrationProxy, vmi)
+		if c.conntrackSync != nil {
+			c.conntrackSync.Cleanup(vmi.UID)
+		}
+	}
+
 	key, err := controller.KeyFunc(obj)
 	if err == nil {
 		c.vmiExpectations.SetExpectations(key, 0, 0)
@@ -1100,117 +1377,6 @@ func (c *MigrationTargetController) reportTargetTopologyForMigratingVMI(vmi *v1.
 	return nil
 }
 
-func (c *MigrationTargetController) hotplugCPU(vmi *v1.VirtualMachineInstance, client cmdclient.LauncherClient) error {
-	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
-
-	removeVMIVCPUChangeConditionAndLabel := func() {
-		delete(vmi.Labels, v1.VirtualMachinePodCPULimitsLabel)
-		vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceVCPUChange)
-	}
-	defer removeVMIVCPUChangeConditionAndLabel()
-
-	if !vmiConditions.HasCondition(vmi, v1.VirtualMachineInstanceVCPUChange) {
-		return nil
-	}
-
-	if vmi.IsCPUDedicated() {
-		cpuLimitStr, ok := vmi.Labels[v1.VirtualMachinePodCPULimitsLabel]
-		if !ok || len(cpuLimitStr) == 0 {
-			return fmt.Errorf("cannot read CPU limit from VMI annotation")
-		}
-
-		cpuLimit, err := strconv.Atoi(cpuLimitStr)
-		if err != nil {
-			return fmt.Errorf("cannot parse CPU limit from VMI annotation: %v", err)
-		}
-
-		vcpus := hardware.GetNumberOfVCPUs(vmi.Spec.Domain.CPU)
-		if vcpus > int64(cpuLimit) {
-			return fmt.Errorf("number of requested VCPUS (%d) exceeds the limit (%d)", vcpus, cpuLimit)
-		}
-	}
-
-	options := virtualMachineOptions(
-		vmi,
-		nil,
-		0,
-		nil,
-		c.capabilities,
-		c.clusterConfig)
-
-	if err := client.SyncVirtualMachineCPUs(vmi, options); err != nil {
-		return err
-	}
-
-	if vmi.Status.CurrentCPUTopology == nil {
-		vmi.Status.CurrentCPUTopology = &v1.CPUTopology{}
-	}
-
-	vmi.Status.CurrentCPUTopology.Sockets = vmi.Spec.Domain.CPU.Sockets
-	vmi.Status.CurrentCPUTopology.Cores = vmi.Spec.Domain.CPU.Cores
-	vmi.Status.CurrentCPUTopology.Threads = vmi.Spec.Domain.CPU.Threads
-
-	return nil
-}
-
-func (c *MigrationTargetController) hotplugMemory(vmi *v1.VirtualMachineInstance, client cmdclient.LauncherClient) error {
-	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
-
-	removeVMIMemoryChangeLabel := func() {
-		delete(vmi.Labels, v1.VirtualMachinePodMemoryRequestsLabel)
-		delete(vmi.Labels, v1.MemoryHotplugOverheadRatioLabel)
-	}
-	defer removeVMIMemoryChangeLabel()
-
-	if !vmiConditions.HasCondition(vmi, v1.VirtualMachineInstanceMemoryChange) {
-		return nil
-	}
-
-	podMemReqStr := vmi.Labels[v1.VirtualMachinePodMemoryRequestsLabel]
-	podMemReq, err := resource.ParseQuantity(podMemReqStr)
-	if err != nil {
-		vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceMemoryChange)
-		return fmt.Errorf("cannot parse Memory requests from VMI label: %v", err)
-	}
-
-	var requiredMemory resource.Quantity
-	if vmi.Status.MigrationState != nil && vmi.Status.MigrationState.TargetMemoryOverhead != nil {
-		requiredMemory = *vmi.Status.MigrationState.TargetMemoryOverhead
-	} else {
-		// TODO: Remove this fallback once VmiMemoryOverheadReport feature gate is GA
-		// and we are sure that all VMIs include the MemoryOverhead status field
-		overheadRatio := vmi.Labels[v1.MemoryHotplugOverheadRatioLabel]
-		requiredMemory = hypervisor.NewLauncherHypervisorResources(c.clusterConfig.GetHypervisor().Name).GetMemoryOverhead(vmi, runtime.GOARCH, &overheadRatio)
-		requiredMemory.Add(
-			c.netBindingPluginMemoryCalculator.Calculate(vmi, c.clusterConfig.GetNetworkBindings()),
-		)
-	}
-
-	requiredMemory.Add(*vmi.Spec.Domain.Resources.Requests.Memory())
-
-	if podMemReq.Cmp(requiredMemory) < 0 {
-		vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceMemoryChange)
-		return fmt.Errorf("amount of requested guest memory (%s) exceeds the launcher memory request (%s)", vmi.Spec.Domain.Memory.Guest.String(), podMemReqStr)
-	}
-
-	options := virtualMachineOptions(vmi, nil, 0, nil, c.capabilities, c.clusterConfig)
-
-	if err := client.SyncVirtualMachineMemory(vmi, options); err != nil {
-		// mark hotplug as failed
-		vmiConditions.UpdateCondition(vmi, &v1.VirtualMachineInstanceCondition{
-			Type:    v1.VirtualMachineInstanceMemoryChange,
-			Status:  k8sv1.ConditionFalse,
-			Reason:  memoryHotplugFailedReason,
-			Message: "memory hotplug failed, the VM configuration is not supported",
-		})
-		return err
-	}
-
-	vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceMemoryChange)
-	vmi.Status.Memory.GuestRequested = vmi.Spec.Domain.Memory.Guest
-	return nil
-}
-
 func removeMigratedVolumes(vmi *v1.VirtualMachineInstance) {
 	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
 	vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceVolumesChange)
@@ -1225,19 +1391,21 @@ func (c *MigrationTargetController) finalizeMigration(vmi *v1.VirtualMachineInst
 		return fmt.Errorf("%s: %v", errorMessage, err)
 	}
 
-	if err := c.hotplugCPU(vmi, client); err != nil {
+	if err := c.hotplugCPU(vmi, client, c.capabilities); err != nil {
 		c.logger.Object(vmi).Reason(err).Error(errorMessage)
 		c.recorder.Event(vmi, k8sv1.EventTypeWarning, err.Error(), "failed to change vCPUs")
 	}
 
-	if err := c.hotplugMemory(vmi, client); err != nil {
+	if err := c.hotplugMemory(vmi, client, c.netBindingPluginMemoryCalculator, c.capabilities); err != nil {
 		c.logger.Object(vmi).Reason(err).Error(errorMessage)
 		c.recorder.Event(vmi, k8sv1.EventTypeWarning, err.Error(), "failed to update guest memory")
 	}
 	removeMigratedVolumes(vmi)
+	finalizeNodePlacement(vmi)
 
 	options := &cmdv1.VirtualMachineOptions{}
 	options.InterfaceMigration = domainspec.BindingMigrationByInterfaceName(vmi.Spec.Domain.Devices.Interfaces, c.clusterConfig.GetNetworkBindings())
+	refreshInterfacesAfterCrossClusterMigration(vmi, options)
 	if err := client.FinalizeVirtualMachineMigration(vmi, options); err != nil {
 		c.logger.Object(vmi).Reason(err).Error(errorMessage)
 		return fmt.Errorf("%s: %v", errorMessage, err)
@@ -1256,4 +1424,28 @@ func (c *MigrationTargetController) finalizeMigration(vmi *v1.VirtualMachineInst
 
 	vmi.Status.MigrationState.Completed = true
 	return nil
+}
+
+// refreshInterfacesAfterCrossClusterMigration reconnects every interface of a VM received from another
+// cluster. The guest keeps the address, DNS server and MTU it got by DHCP in the source cluster, and they
+// may differ here; reconnecting makes it ask DHCP again. Within a cluster the binding decides, as before.
+func refreshInterfacesAfterCrossClusterMigration(vmi *v1.VirtualMachineInstance, options *cmdv1.VirtualMachineOptions) {
+	state := vmi.Status.MigrationState
+	if state == nil || state.SourceState == nil || state.SourceState.SyncAddress == nil {
+		return
+	}
+	if options.InterfaceMigration == nil {
+		options.InterfaceMigration = map[string]*cmdv1.InterfaceBindingMigration{}
+	}
+	for _, iface := range vmi.Spec.Domain.Devices.Interfaces {
+		options.InterfaceMigration[iface.Name] = &cmdv1.InterfaceBindingMigration{Method: string(v1.LinkRefresh)}
+	}
+}
+
+func finalizeNodePlacement(vmi *v1.VirtualMachineInstance) {
+	controller.NewVirtualMachineInstanceConditionManager().RemoveCondition(vmi, v1.VirtualMachineInstanceNodePlacementNotMatched)
+}
+
+func (d *MigrationTargetController) StartMigrationProxyInVirtLauncher(client cmdclient.LauncherClient) error {
+	return client.MigrationProxy(cmdclient.MigrationProxyActionStart)
 }

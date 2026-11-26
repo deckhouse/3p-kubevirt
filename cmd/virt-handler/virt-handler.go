@@ -32,6 +32,7 @@ import (
 
 	"github.com/emicklei/go-restful/v3"
 	flag "github.com/spf13/pflag"
+	k8sappsv1 "k8s.io/api/apps/v1"
 	k8sv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"libvirt.org/go/libvirtxml"
@@ -61,7 +62,11 @@ import (
 	"kubevirt.io/client-go/log"
 	clientutil "kubevirt.io/client-go/util"
 
+	"github.com/deckhouse/kube-api-rewriter/pkg/proxy"
+	kubevirtrules "github.com/deckhouse/virtualization/src/kubevirt-rules"
+
 	virtwait "kubevirt.io/kubevirt/pkg/apimachinery/wait"
+
 	"kubevirt.io/kubevirt/pkg/certificates/bootstrap"
 	containerdisk "kubevirt.io/kubevirt/pkg/container-disk"
 	"kubevirt.io/kubevirt/pkg/controller"
@@ -72,13 +77,16 @@ import (
 	"kubevirt.io/kubevirt/pkg/monitoring/profiler"
 	"kubevirt.io/kubevirt/pkg/network/passt"
 	netsetup "kubevirt.io/kubevirt/pkg/network/setup"
+	"kubevirt.io/kubevirt/pkg/rest/auth"
 	"kubevirt.io/kubevirt/pkg/service"
 	"kubevirt.io/kubevirt/pkg/util"
 	kvtls "kubevirt.io/kubevirt/pkg/util/tls"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	virthandler "kubevirt.io/kubevirt/pkg/virt-handler"
 	virtcache "kubevirt.io/kubevirt/pkg/virt-handler/cache"
+	checksum_controller "kubevirt.io/kubevirt/pkg/virt-handler/checksum-controller"
 	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
+	"kubevirt.io/kubevirt/pkg/virt-handler/conntrack"
 	dmetricsmanager "kubevirt.io/kubevirt/pkg/virt-handler/dmetrics-manager"
 	"kubevirt.io/kubevirt/pkg/virt-handler/isolation"
 	launcherclients "kubevirt.io/kubevirt/pkg/virt-handler/launcher-clients"
@@ -95,14 +103,10 @@ const (
 	defaultWatchdogTimeout = 30 * time.Second
 
 	// Default port that virt-handler listens on.
+	// virt-handler runs in the host network and listens on the pod IP (see MY_POD_IP).
 	defaultPort = 8185
 
-	// Default address that virt-handler listens on.
-	defaultHost = "0.0.0.0"
-
 	hostOverride = ""
-
-	podIpAddress = ""
 
 	// This value reflects in the max number of VMIs per node
 	maxDevices = 1000
@@ -132,6 +136,11 @@ const (
 	defaultTlsKeyFilePath          = "/etc/virt-handler/servercertificates/tls.key"
 	defaultMigrationCertFilePath   = "/etc/virt-handler/migrationservercertificates/tls.crt"
 	defaultMigrationKeyFilePath    = "/etc/virt-handler/migrationservercertificates/tls.key"
+
+	// Path pattern for accessing virt-launcher filesystem from virt-handler via /proc
+	virtLauncherFSRunDirPattern = "/proc/%d/root/var/run"
+
+	myPodIpEnvVar = "MY_POD_IP"
 )
 
 var (
@@ -152,6 +161,10 @@ type virtHandlerApp struct {
 	domainResyncPeriodSeconds int
 	gracefulShutdownSeconds   int
 	migrationCNTypes          []string
+
+	migrationPortRangeEnabled bool
+	migrationPortRangeFirst   int
+	migrationPortRangeLast    int
 
 	caConfigMapName         string
 	clientCertFilePath      string
@@ -231,6 +244,10 @@ func (app *virtHandlerApp) Run() {
 		panic(err)
 	}
 	clientConfig.RateLimiter = app.reloadableRateLimiter
+
+	rewriteRules := kubevirtrules.KubevirtRewriteRules
+	rewriteRules.Init()
+	proxy.WrapRESTConfig(clientConfig, proxy.NewProxyRoundTripper("virt-handler", proxy.ToRenamed, rewriteRules))
 	app.virtCli, err = kubecli.GetKubevirtClientFromRESTConfig(clientConfig)
 	if err != nil {
 		panic(err)
@@ -243,17 +260,6 @@ func (app *virtHandlerApp) Run() {
 		logger.Criticalf("Error searching for namespace: %v", err)
 		os.Exit(2)
 	}
-
-	go func() {
-		sigint := make(chan os.Signal, 1)
-
-		signal.Notify(sigint, syscall.SIGTERM)
-
-		<-sigint
-
-		app.markNodeAsUnschedulable(logger)
-		os.Exit(0)
-	}()
 
 	// Create event recorder
 	broadcaster := record.NewBroadcaster()
@@ -317,8 +323,6 @@ func (app *virtHandlerApp) Run() {
 
 	app.clusterConfig.SetConfigModifiedCallback(vsockConfigCallback)
 
-	migrationProxy := migrationproxy.NewMigrationProxyManager(app.migrationServerTLSConfig, app.migrationOldClientTLSConfig, app.migrationClientTLSConfig, app.clusterConfig)
-
 	stop := make(chan struct{})
 	defer close(stop)
 
@@ -367,17 +371,21 @@ func (app *virtHandlerApp) Run() {
 		go nodeLabellerController.Run(stop)
 	}
 
-	migrationIpAddress := app.PodIpAddress
-	migrationIpAddress, err = virthandler.FindMigrationIP(migrationIpAddress)
-	if err != nil {
-		panic(err)
+	var portRange *migrationproxy.PortRange
+	if app.migrationPortRangeEnabled {
+		portRange, err = migrationproxy.NewPortRange(app.migrationPortRangeFirst, app.migrationPortRangeLast)
+		if err != nil {
+			panic(err)
+		}
 	}
+
+	migrationProxy := migrationproxy.NewMigrationProxyManager(portRange, app.migrationServerTLSConfig, app.migrationOldClientTLSConfig, app.migrationClientTLSConfig, app.clusterConfig)
 
 	downwardMetricsManager := dmetricsmanager.NewDownwardMetricsManager(app.HostOverride)
 
 	launcherClientsManager := launcherclients.NewLauncherClientsManager(app.VirtShareDir, podIsolationDetector)
 
-	netConf := netsetup.NewNetConf(app.clusterConfig)
+	netConf := newNetConf(app)
 	netStat := netsetup.NewNetStat()
 	passtRepairHandler := passt.NewRepairManager()
 
@@ -404,6 +412,21 @@ func (app *virtHandlerApp) Run() {
 		panic(err)
 	}
 
+	// Initialize conntrack sync handlers for migration
+	var ctSourceHandler *conntrack.SourceHandler
+	var ctTargetHandler *conntrack.TargetHandler
+	ciliumClient := conntrack.NewCiliumClient()
+	if ciliumClient.IsAvailable() {
+		ctSourceHandler = conntrack.NewSourceHandler(ciliumClient)
+		ctTargetHandler = conntrack.NewTargetHandler(ciliumClient)
+		log.Log.Info("Conntrack sync: Cilium client available, CT sync enabled")
+	} else {
+		log.Log.Info("Conntrack sync: Cilium client not available, CT sync disabled")
+	}
+
+	checksumCtrl := checksum_controller.NewController(vmiSourceInformer, app.virtCli)
+	go checksumCtrl.Run(stop)
+
 	migrationSourceController, err := virthandler.NewMigrationSourceController(
 		recorder,
 		app.virtCli,
@@ -414,11 +437,13 @@ func (app *virtHandlerApp) Run() {
 		app.clusterConfig,
 		podIsolationDetector,
 		migrationProxy,
-		"/proc/%d/root/var/run",
+		virtLauncherFSRunDirPattern,
 		netStat,
 		passtRepairHandler,
 		pluginInformer.GetStore(),
 		nodeHookManager,
+		ctSourceHandler,
+		checksumCtrl,
 	)
 	if err != nil {
 		panic(err)
@@ -430,14 +455,14 @@ func (app *virtHandlerApp) Run() {
 		app.HostOverride,
 		app.VirtPrivateDir,
 		app.KubeletPodsDir,
-		migrationIpAddress,
+		app.PodIpAddress,
 		launcherClientsManager,
 		vmiTargetInformer,
 		domainSharedInformer,
 		app.clusterConfig,
 		podIsolationDetector,
 		migrationProxy,
-		"/proc/%d/root/var/run",
+		virtLauncherFSRunDirPattern,
 		&capabilities,
 		netConf,
 		netStat,
@@ -445,6 +470,8 @@ func (app *virtHandlerApp) Run() {
 		passtRepairHandler,
 		pluginInformer.GetStore(),
 		nodeHookManager,
+		ctTargetHandler,
+		checksumCtrl,
 	)
 	if err != nil {
 		panic(err)
@@ -475,6 +502,8 @@ func (app *virtHandlerApp) Run() {
 		cbtHandler,
 		pluginInformer.GetStore(),
 		nodeHookManager,
+		checksumCtrl,
+		netresources.MemoryCalculator{},
 	)
 	if err != nil {
 		panic(err)
@@ -567,7 +596,7 @@ func (app *virtHandlerApp) Run() {
 	)
 	// start graceful shutdown handler
 	go func() {
-		connectionInterval := 10 * time.Second
+		connectionInterval := 200 * time.Millisecond
 		connectionTimeout := time.Duration(app.gracefulShutdownSeconds) * time.Second
 
 		s := <-c
@@ -575,13 +604,24 @@ func (app *virtHandlerApp) Run() {
 
 		metrics.SetVirtHandlerNotReady()
 
+		app.markNodeAsUnschedulable(logger)
+
 		// This triggers the migration proxy to no longer accept new connections
 		migrationProxy.InitiateGracefulShutdown()
 
+		// The proxied migration connections die with this process. Abort the
+		// outgoing migrations first, so that none of them is cut at the switchover
+		// and leaves the source domain paused.
+		migrationSourceController.AbortMigrations()
+
+		lastCount := -1
 		err := virtwait.PollImmediately(connectionInterval, connectionTimeout, func(_ context.Context) (done bool, err error) {
 			count := migrationProxy.OpenListenerCount()
 			if count > 0 {
-				log.Log.Infof("waiting for %d migration listeners to terminate", count)
+				if count != lastCount {
+					log.Log.Infof("waiting for %d migration listeners to terminate", count)
+					lastCount = count
+				}
 				return false, nil
 			}
 			return true, nil
@@ -597,6 +637,9 @@ func (app *virtHandlerApp) Run() {
 	// wait exit condition
 	select {
 	case err := <-errCh:
+		log.Log.Reason(err).Errorf("exiting due to error")
+		panic(err)
+	case err := <-promErrCh:
 		log.Log.Reason(err).Errorf("exiting due to error")
 		panic(err)
 	case doneMsg := <-doneCh:
@@ -640,16 +683,37 @@ func (app *virtHandlerApp) runPrometheusServer(errCh chan error) {
 	mux := restful.NewContainer()
 	webService := new(restful.WebService)
 	webService.Path("/").Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON)
-	webService.Route(webService.GET("/healthz").To(healthz.KubeConnectionHealthzFuncFactory(app.clusterConfig, apiHealthVersion)).Doc("Health endpoint"))
 
 	componentProfiler := profiler.NewProfileManager(app.clusterConfig)
 	webService.Route(webService.GET("/start-profiler").To(componentProfiler.HandleStartProfiler).Doc("start profiler endpoint"))
 	webService.Route(webService.GET("/stop-profiler").To(componentProfiler.HandleStopProfiler).Doc("stop profiler endpoint"))
 	webService.Route(webService.GET("/dump-profiler").To(componentProfiler.HandleDumpProfiler).Doc("dump profiler results endpoint"))
 
-	mux.Add(webService)
+	webService.Route(webService.GET("/healthz").To(healthz.KubeConnectionHealthzFuncFactory(app.clusterConfig, apiHealthVersion)).Doc("Health endpoint"))
+
+	metricHandler := metricshandler.Handler(app.MaxRequestsInFlight)
 	log.Log.V(1).Infof("metrics: max concurrent requests=%d", app.MaxRequestsInFlight)
-	mux.Handle("/metrics", metricshandler.Handler(app.MaxRequestsInFlight))
+
+	if app.MetricsAuth {
+		log.Log.Infof("metrics: auth enabled")
+		if app.MetricsAuthOptions == nil {
+			errCh <- fmt.Errorf("metrics auth options are required")
+			return
+		}
+		if err := app.MetricsAuthOptions.Validate(); err != nil {
+			errCh <- fmt.Errorf("invalid metrics auth options: %v", err)
+			return
+		}
+		log.Log.Infof("metrics: auth options: %v", app.MetricsAuthOptions)
+
+		handler := auth.NewMiddlewareFromKubevirtClient(app.virtCli, *app.MetricsAuthOptions).RouteFunction(metricHandler)
+		webService.Route(webService.GET("/metrics").To(handler).Doc("metrics endpoint"))
+	} else {
+		log.Log.Infof("metrics: auth disabled")
+		mux.Handle("/metrics", metricHandler)
+	}
+
+	mux.Add(webService)
 	server := http.Server{
 		Addr:      app.ServiceListen.Address(),
 		Handler:   mux,
@@ -688,6 +752,7 @@ func (app *virtHandlerApp) runServer(errCh chan error, consoleHandler *rest.Cons
 	ws.Route(ws.GET("/v1/namespaces/{namespace}/virtualmachineinstances/{name}/vnc").To(consoleHandler.VNCHandler).
 		Param(restful.QueryParameter("preserveSession", "Connect only if ongoing session is not disturbed")))
 	ws.Route(ws.GET("/v1/namespaces/{namespace}/virtualmachineinstances/{name}/vnc/screenshot").To(lifecycleHandler.ScreenshotRequestHandler))
+	ws.Route(ws.GET("/v1/namespaces/{namespace}/virtualmachineinstances/{name}/spice").To(consoleHandler.SPICEHandler))
 	ws.Route(ws.GET("/v1/namespaces/{namespace}/virtualmachineinstances/{name}/usbredir").To(consoleHandler.USBRedirHandler))
 	ws.Route(ws.PUT("/v1/namespaces/{namespace}/virtualmachineinstances/{name}/backup").To(lifecycleHandler.BackupHandler))
 	ws.Route(ws.PUT("/v1/namespaces/{namespace}/virtualmachineinstances/{name}/redefine-checkpoint").To(lifecycleHandler.RedefineCheckpointHandler))
@@ -719,16 +784,31 @@ func (app *virtHandlerApp) runServer(errCh chan error, consoleHandler *rest.Cons
 func (app *virtHandlerApp) AddFlags() {
 	app.InitFlags()
 
-	app.BindAddress = defaultHost
+	podIP := os.Getenv(myPodIpEnvVar)
+
+	app.BindAddress = podIP
 	app.Port = defaultPort
+
+	app.MetricsAuth = true
+	app.MetricsAuthOptions = &auth.ResourceAttributes{
+		Group:       k8sappsv1.SchemeGroupVersion.Group,
+		Version:     k8sappsv1.SchemeGroupVersion.Version,
+		Resource:    "daemonsets",
+		Namespace:   "d8-virtualization",
+		Name:        "virt-handler",
+		Subresource: "prometheus-metrics",
+	}
 
 	app.AddCommonFlags()
 
 	flag.StringVar(&app.HostOverride, "hostname-override", hostOverride,
 		"Name under which the node is registered in Kubernetes, where this virt-handler instance is running on")
 
-	flag.StringVar(&app.PodIpAddress, "pod-ip-address", podIpAddress,
-		"The pod ip address")
+	flag.StringVar(&app.PodIpAddress, "pod-ip-address", os.Getenv(myPodIpEnvVar), "The pod ip address")
+
+	flag.BoolVar(&app.migrationPortRangeEnabled, "migration-port-range-enabled", false, "Enables allocation of ports for migration proxies")
+	flag.IntVar(&app.migrationPortRangeFirst, "migration-port-range-first", 0, "First port for migration proxies")
+	flag.IntVar(&app.migrationPortRangeLast, "migration-port-range-last", 0, "Last port for migration proxies")
 
 	flag.StringVar(&app.VirtShareDir, "kubevirt-share-dir", util.VirtShareDir,
 		"Shared directory between virt-handler and virt-launcher")
@@ -826,6 +906,10 @@ func getMachines(capabilities libvirtxml.Caps) []libvirtxml.CapsGuestMachine {
 		machines = append(machines, guest.Arch.Machines...)
 	}
 	return machines
+}
+
+func newNetConf(app *virtHandlerApp) *netsetup.NetConf {
+	return netsetup.NewNetConfExtended(app.clusterConfig, netsetup.PodTapProvisioningResolver(app.virtCli, app.HostOverride))
 }
 
 func main() {

@@ -32,6 +32,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	. "github.com/onsi/gomega/gstruct"
 
 	k8sv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -57,15 +58,18 @@ import (
 	"kubevirt.io/kubevirt/pkg/pointer"
 	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/testutils"
+	migrationsutil "kubevirt.io/kubevirt/pkg/util/migrations"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	"kubevirt.io/kubevirt/pkg/virt-config/featuregate"
 	virtcache "kubevirt.io/kubevirt/pkg/virt-handler/cache"
+	checksum_controller "kubevirt.io/kubevirt/pkg/virt-handler/checksum-controller"
 	cmdclient "kubevirt.io/kubevirt/pkg/virt-handler/cmd-client"
 	"kubevirt.io/kubevirt/pkg/virt-handler/isolation"
 	launcherclients "kubevirt.io/kubevirt/pkg/virt-handler/launcher-clients"
 	migrationproxy "kubevirt.io/kubevirt/pkg/virt-handler/migration-proxy"
 	notifyserver "kubevirt.io/kubevirt/pkg/virt-handler/notify-server"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
+	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/stats"
 )
 
 func parseDefaultStallDetectorFactor(value string) float64 {
@@ -186,7 +190,9 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		mockIsolationDetector := isolation.NewMockPodIsolationDetector(ctrl)
 		mockIsolationDetector.EXPECT().Detect(gomock.Any()).Return(mockIsolationResult, nil).AnyTimes()
 
-		migrationProxy := migrationproxy.NewMigrationProxyManager(tlsConfig, tlsConfig, tlsConfig, config)
+		portRange, err := migrationproxy.NewPortRange(49152, 49215)
+		Expect(err).ToNot(HaveOccurred())
+		migrationProxy := migrationproxy.NewMigrationProxyManager(portRange, tlsConfig, tlsConfig, tlsConfig, config)
 		launcherClientManager := &launcherclients.MockLauncherClientManager{
 			Initialized: true,
 		}
@@ -207,6 +213,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			migrationSourcePasstRepairHandler,
 			nil,
 			nil,
+			nil, // conntrack sync
+			checksum_controller.NewController(vmiInformer, virtClient),
 		)
 
 		vmiTestUUID = uuid.NewUUID()
@@ -252,6 +260,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 
 	Context("During upgrades, virt-handler", func() {
 		It("should be able to read migrationConfiguration from older controller and start the migration", func() {
+			// The source reads the migration progress from the domain stats.
+			client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
 			// NOTE! When a new field in the migration configuration is added,
 			// it is great to run this test without any change in the MigrationConfiguration below,
 			// but adjusting the expected cmdclient.MigrationOptions.
@@ -394,6 +404,117 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		})
 	})
 
+	Context("updateStatus of a migration to another cluster", func() {
+		newCrossClusterSource := func() *v1.VirtualMachineInstance {
+			return libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithPhase(v1.Running),
+				libvmistatus.WithNodeName(host),
+				libvmistatus.WithMigrationState(v1.VirtualMachineInstanceMigrationState{
+					MigrationUID:      "1234",
+					SourceNode:        host,
+					TargetNodeAddress: "10.0.0.2",
+					SourceState:       &v1.VirtualMachineInstanceMigrationSourceState{VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{SyncAddress: pointer.P("10.0.0.1:9185")}},
+					TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+						VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+							SyncAddress: pointer.P("10.0.0.2:9185"),
+						},
+						NodeAddress: pointer.P("10.0.0.2"),
+					},
+				}),
+			)))
+		}
+		BeforeEach(func() {
+			client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
+		})
+		newDomain := func(end *metav1.Time) *api.Domain {
+			d := api.NewMinimalDomainWithUUID("test", "1234")
+			d.Spec.Metadata.KubeVirt.Migration = &api.MigrationMetadata{UID: "1234", EndTimestamp: end}
+			if end != nil {
+				d.Status.Status = api.Shutoff
+				d.Status.Reason = api.ReasonMigrated
+			}
+
+			return d
+		}
+
+		It("does not fail the VMI while the target node is unknown and libvirt has not finished", func() {
+			vmi := newCrossClusterSource()
+			Expect(controller.updateStatus(vmi, newDomain(nil))).To(Succeed())
+			Expect(vmi.Status.Phase).To(Equal(v1.Running))
+			Expect(vmi.Status.MigrationState.Completed).To(BeFalse())
+		})
+
+		It("still fails the VMI that migrated to an unknown host", func() {
+			vmi := newCrossClusterSource()
+			Expect(controller.updateStatus(vmi, newDomain(pointer.P(metav1.Now())))).To(Succeed())
+			Expect(vmi.Status.Phase).To(Equal(v1.Failed))
+			Expect(vmi.Status.MigrationState.Completed).To(BeTrue())
+			testutils.ExpectEvent(recorder, v1.Migrated.String())
+		})
+	})
+
+	Context("setMigrationTransferStatus", func() {
+		It("should map transfer counters from domain job stats", func() {
+			vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithMigrationState(v1.VirtualMachineInstanceMigrationState{
+					MigrationUID:      "1234",
+					SourceNode:        host,
+					TargetNodeAddress: "othernode",
+				}),
+				libvmistatus.WithNodeName(host),
+			)))
+			client.EXPECT().GetDomainStats().Return(&stats.DomainStats{MigrateDomainJobInfo: &stats.DomainJobInfo{
+				DataTotalSet:            true,
+				DataTotal:               1024,
+				DataProcessedSet:        true,
+				DataProcessed:           768,
+				DataRemainingSet:        true,
+				DataRemaining:           256,
+				IterationSet:            true,
+				Iteration:               10,
+				AutoConvergeThrottleSet: true,
+				AutoConvergeThrottle:    50,
+			}}, true, nil)
+
+			controller.setMigrationTransferStatus(vmi, client)
+
+			Expect(vmi.Status.MigrationState.TransferStatus).ToNot(BeNil())
+			Expect(vmi.Status.MigrationState.TransferStatus.DataTotalBytes).To(PointTo(BeEquivalentTo(1024)))
+			Expect(vmi.Status.MigrationState.TransferStatus.DataProcessedBytes).To(PointTo(BeEquivalentTo(768)))
+			Expect(vmi.Status.MigrationState.TransferStatus.DataRemainingBytes).To(PointTo(BeEquivalentTo(256)))
+			Expect(vmi.Status.MigrationState.TransferStatus.Iteration).To(PointTo(BeEquivalentTo(10)))
+			Expect(vmi.Status.MigrationState.TransferStatus.AutoConvergeThrottle).To(PointTo(BeEquivalentTo(50)))
+		})
+
+		It("should preserve existing counters when job stats are absent", func() {
+			vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithMigrationState(v1.VirtualMachineInstanceMigrationState{
+					MigrationUID:      "1234",
+					SourceNode:        host,
+					TargetNodeAddress: "othernode",
+					TransferStatus: &v1.VirtualMachineInstanceMigrationTransferStatus{
+						DataTotalBytes:       pointer.P[uint64](1024),
+						DataProcessedBytes:   pointer.P[uint64](768),
+						DataRemainingBytes:   pointer.P[uint64](256),
+						Iteration:            pointer.P[uint32](10),
+						AutoConvergeThrottle: pointer.P[uint32](50),
+					},
+				}),
+				libvmistatus.WithNodeName(host),
+			)))
+			client.EXPECT().GetDomainStats().Return(&stats.DomainStats{MigrateDomainJobInfo: &stats.DomainJobInfo{}}, true, nil)
+
+			controller.setMigrationTransferStatus(vmi, client)
+
+			Expect(vmi.Status.MigrationState.TransferStatus).ToNot(BeNil())
+			Expect(vmi.Status.MigrationState.TransferStatus.DataTotalBytes).To(PointTo(BeEquivalentTo(1024)))
+			Expect(vmi.Status.MigrationState.TransferStatus.DataProcessedBytes).To(PointTo(BeEquivalentTo(768)))
+			Expect(vmi.Status.MigrationState.TransferStatus.DataRemainingBytes).To(PointTo(BeEquivalentTo(256)))
+			Expect(vmi.Status.MigrationState.TransferStatus.Iteration).To(PointTo(BeEquivalentTo(10)))
+			Expect(vmi.Status.MigrationState.TransferStatus.AutoConvergeThrottle).To(PointTo(BeEquivalentTo(50)))
+		})
+	})
+
 	Context("handleMigrationAbort", func() {
 		DescribeTable("should abort the migration with an abort request", func(vmi *v1.VirtualMachineInstance, domain *api.Domain) {
 			client.EXPECT().CancelVirtualMachineMigration(vmi)
@@ -476,6 +597,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		})
 
 		It("should abort vmi migration vmi when migration object indicates deletion", func() {
+			// The source reads the migration progress from the domain stats.
+			client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
 			vmi := api2.NewMinimalVMI("testvmi")
 			vmi.UID = vmiTestUUID
 			vmi.ObjectMeta.ResourceVersion = "1"
@@ -515,6 +638,56 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		})
 	})
 
+	Context("AbortMigrations", func() {
+		newSourceVMI := func(state v1.VirtualMachineInstanceMigrationState) *v1.VirtualMachineInstance {
+			vmi := api2.NewMinimalVMI("testvmi")
+			vmi.UID = vmiTestUUID
+			vmi.Status.Phase = v1.Running
+			vmi.Status.NodeName = host
+			state.SourceNode = host
+			state.TargetNode = "othernode"
+			state.TargetNodeAddress = "127.0.0.1:12345"
+			state.MigrationUID = "123"
+			vmi.Status.MigrationState = &state
+			return vmi
+		}
+
+		It("should abort an in-flight migration", func() {
+			vmi := newSourceVMI(v1.VirtualMachineInstanceMigrationState{StartTimestamp: pointer.P(metav1.Now())})
+			Expect(controller.vmiStore.Add(vmi)).To(Succeed())
+
+			client.EXPECT().CancelVirtualMachineMigration(vmi)
+			controller.AbortMigrations()
+			testutils.ExpectEvent(recorder, VMIAbortingMigration)
+		})
+
+		It("should not abort a migration the launcher has not started yet", func() {
+			vmi := newSourceVMI(v1.VirtualMachineInstanceMigrationState{})
+			Expect(controller.vmiStore.Add(vmi)).To(Succeed())
+
+			controller.AbortMigrations()
+		})
+
+		DescribeTable("should leave the migration alone", func(state v1.VirtualMachineInstanceMigrationState, sourceNode string) {
+			vmi := newSourceVMI(state)
+			vmi.Status.MigrationState.SourceNode = sourceNode
+			Expect(controller.vmiStore.Add(vmi)).To(Succeed())
+
+			controller.AbortMigrations()
+		},
+			Entry("when it is in post-copy", v1.VirtualMachineInstanceMigrationState{Mode: v1.MigrationPostCopy}, host),
+			Entry("when it has completed", v1.VirtualMachineInstanceMigrationState{
+				EndTimestamp: pointer.P(metav1.Now()),
+				Completed:    true,
+			}, host),
+			Entry("when it has failed", v1.VirtualMachineInstanceMigrationState{
+				EndTimestamp: pointer.P(metav1.Now()),
+				Failed:       true,
+			}, host),
+			Entry("when this node is not the source", v1.VirtualMachineInstanceMigrationState{}, "othernode"),
+		)
+	})
+
 	Context("Migration options", func() {
 		Context("multi-threaded qemu migrations", func() {
 
@@ -534,6 +707,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 					SourceNode:                     host,
 					MigrationUID:                   "123",
 					TargetDirectMigrationNodePorts: map[string]int{"49152": 12132},
+					// virt-controller resolves the options of the migration before the source starts it.
+					VMIMConfigurationOptions: migrationsutil.ToVMIMConfigurationOptions(controller.clusterConfig.GetMigrationConfiguration()),
 				}
 				vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{
 					{
@@ -550,6 +725,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			})
 
 			DescribeTable("should configure 8 threads when CPU is not limited", func(cpuQuantity *resource.Quantity) {
+				// The source reads the migration progress from the domain stats.
+				client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
 				if cpuQuantity == nil {
 					vmi.Spec.Domain.Resources.Limits = nil
 				} else {
@@ -570,6 +747,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			)
 
 			DescribeTable("should not configure multiple threads", func(vmiLimits k8sv1.ResourceList, cpu *v1.CPU) {
+				// The source reads the migration progress from the domain stats.
+				client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
 				vmi.Spec.Domain.Resources.Limits = vmiLimits
 				vmi.Spec.Domain.CPU = cpu
 
@@ -587,6 +766,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 	})
 
 	It("should put StallDetectorOptions on the wire when MigrationStallDetection feature gate is enabled", func() {
+		// The source reads the migration progress from the domain stats.
+		client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
 		kv := &v1.KubeVirtConfiguration{
 			DeveloperConfiguration: &v1.DeveloperConfiguration{
 				FeatureGates: []string{featuregate.PasstBinding, featuregate.MigrationStallDetection},
@@ -608,6 +789,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			SourceNode:                     host,
 			MigrationUID:                   "123",
 			TargetDirectMigrationNodePorts: map[string]int{"49152": 12132},
+			// virt-controller resolves the options of the migration before the source starts it.
+			VMIMConfigurationOptions: migrationsutil.ToVMIMConfigurationOptions(controller.clusterConfig.GetMigrationConfiguration()),
 		}
 		vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{
 			{
@@ -643,6 +826,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 	})
 
 	It("should migrate vmi once target address is known", func() {
+		// The source reads the migration progress from the domain stats.
+		client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
 		vmi := api2.NewMinimalVMI("testvmi")
 		vmi.UID = vmiTestUUID
 		vmi.ObjectMeta.ResourceVersion = "1"
@@ -657,6 +842,8 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 			SourceNode:                     host,
 			MigrationUID:                   "123",
 			TargetDirectMigrationNodePorts: map[string]int{"49152": 12132},
+			// virt-controller resolves the options of the migration before the source starts it.
+			VMIMConfigurationOptions: migrationsutil.ToVMIMConfigurationOptions(controller.clusterConfig.GetMigrationConfiguration()),
 		}
 		vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{
 			{
@@ -690,6 +877,97 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(updatedVMI.Status.Interfaces[0].InterfaceName).To(Equal(testIfaceName))
 	})
+
+	// The cancellation clears vmi.status.migratedVolumes. Starting now would copy no
+	// disk and hand the guest over to the destination PVCs, which hold no data.
+	It("should not migrate vmi once the volume migration was canceled", func() {
+		vmi := api2.NewMinimalVMI("testvmi")
+		vmi.UID = vmiTestUUID
+		vmi.ObjectMeta.ResourceVersion = "1"
+		vmi.Status.Phase = v1.Running
+		vmi.Labels = map[string]string{v1.MigrationTargetNodeNameLabel: "othernode"}
+		vmi.Status.NodeName = host
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			TargetNode:                     "othernode",
+			TargetNodeAddress:              "127.0.0.1:12345",
+			SourceNode:                     host,
+			MigrationUID:                   "123",
+			TargetDirectMigrationNodePorts: map[string]int{"49152": 12132},
+		}
+		vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{
+			{
+				Type:   v1.VirtualMachineInstanceIsMigratable,
+				Status: k8sv1.ConditionTrue,
+			},
+			{
+				Type:   v1.VirtualMachineInstanceVolumesChange,
+				Status: k8sv1.ConditionFalse,
+				Reason: v1.VirtualMachineInstanceReasonVolumesChangeCancellation,
+			},
+		}
+		vmi = addActivePods(vmi, podTestUUID, host)
+
+		domain := api.NewMinimalDomainWithUUID("testvmi", vmiTestUUID)
+		domain.Status.Status = api.Running
+		addVMI(vmi, domain)
+
+		client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
+		client.EXPECT().MigrateVirtualMachine(gomock.Any(), gomock.Any()).Times(0)
+
+		sanityExecute()
+	})
+
+	// The source follows the decision virt-controller took at the handoff, not its own copy
+	// of the limits: an older virt-controller never grants a permit, so a migration it handed
+	// off must not wait for one.
+	DescribeTable("should wait for virt-controller to permit the transfer only when the handoff requires it",
+		func(permitRequired, permitted bool, migrations int) {
+			config, _, _ := testutils.NewFakeClusterConfigUsingKVConfig(&v1.KubeVirtConfiguration{
+				MigrationConfiguration: &v1.MigrationConfiguration{ActiveOutboundMigrationsPerNode: pointer.P(uint32(1))},
+			})
+			controller.clusterConfig = config
+
+			vmi := api2.NewMinimalVMI("testvmi")
+			vmi.UID = vmiTestUUID
+			vmi.ObjectMeta.ResourceVersion = "1"
+			vmi.Status.Phase = v1.Running
+			vmi.Labels = map[string]string{v1.MigrationTargetNodeNameLabel: "othernode"}
+			vmi.Status.NodeName = host
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				TargetNode:                     "othernode",
+				TargetNodeAddress:              "127.0.0.1:12345",
+				SourceNode:                     host,
+				MigrationUID:                   "123",
+				TargetDirectMigrationNodePorts: map[string]int{"49152": 12132},
+				VMIMConfigurationOptions:       &v1.VMIMConfigurationOptions{AllowPostCopy: pointer.P(false)},
+				TransferPermitRequired:         permitRequired,
+				TransferPermitted:              permitted,
+			}
+			vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{
+				{
+					Type:   v1.VirtualMachineInstanceIsMigratable,
+					Status: k8sv1.ConditionTrue,
+				},
+			}
+			vmi = addActivePods(vmi, podTestUUID, host)
+
+			domain := api.NewMinimalDomainWithUUID("testvmi", vmiTestUUID)
+			domain.Status.Status = api.Running
+			addVMI(vmi, domain)
+
+			client.EXPECT().GetDomainStats().Return(nil, false, nil).AnyTimes()
+			client.EXPECT().MigrateVirtualMachine(gomock.Any(), gomock.Any()).Times(migrations)
+
+			sanityExecute()
+			if migrations > 0 {
+				testutils.ExpectEvent(recorder, VMIMigrating)
+			}
+		},
+		Entry("not yet permitted", true, false, 0),
+		Entry("permitted", true, true, 1),
+		Entry("handed off by a virt-controller that requires no permit", false, false, 1),
+	)
+
 })
 
 type stubSourcePasstRepairHandler struct {

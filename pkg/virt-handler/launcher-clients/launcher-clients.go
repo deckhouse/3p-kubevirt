@@ -78,6 +78,10 @@ func (l *launcherClientsManager) GetVerifiedLauncherClient(vmi *v1.VirtualMachin
 	return
 }
 
+func vmiIsFinished(vmi *v1.VirtualMachineInstance) bool {
+	return vmi.DeletionTimestamp != nil || vmi.Status.Phase == v1.Succeeded || vmi.Status.Phase == v1.Failed
+}
+
 func (l *launcherClientsManager) GetLauncherClient(vmi *v1.VirtualMachineInstance) (cmdclient.LauncherClient, error) {
 	// Fast path: return cached connection without any synchronization.
 	clientInfo, exists := l.launcherClients.Load(vmi.UID)
@@ -99,9 +103,12 @@ func (l *launcherClientsManager) GetLauncherClient(vmi *v1.VirtualMachineInstanc
 			return nil, err
 		}
 
-		err = virtcache.GhostRecordGlobalStore.Add(vmi.Namespace, vmi.Name, socketFile, vmi.UID)
-		if err != nil {
-			return nil, err
+		// Do not create a ghost record for a VMI that is being terminated or has already finished.
+		if !vmiIsFinished(vmi) {
+			err = virtcache.GhostRecordGlobalStore.Add(vmi.Namespace, vmi.Name, socketFile, vmi.UID)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		client, err := cmdclient.NewClient(socketFile)
@@ -161,6 +168,11 @@ func (l *launcherClientsManager) IsLauncherClientUnresponsive(vmi *v1.VirtualMac
 	var socketFile string
 
 	clientInfo, exists := l.launcherClients.Load(vmi.UID)
+	if exists && clientInfo.Ready && cmdclient.IsSocketUnresponsive(clientInfo.SocketFile) {
+		clientInfo.Close()
+		l.launcherClients.Delete(vmi.UID)
+		exists = false
+	}
 	if exists {
 		if clientInfo.Ready {
 			// use cached socket if we previously established a connection

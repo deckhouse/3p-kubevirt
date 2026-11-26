@@ -21,6 +21,7 @@ package rest
 
 import (
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/emicklei/go-restful/v3"
 	"github.com/mdlayher/vsock"
@@ -43,14 +45,18 @@ import (
 	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/util"
 	"kubevirt.io/kubevirt/pkg/virt-handler/isolation"
+
+	"github.com/gorilla/websocket"
 )
 
 type ConsoleHandler struct {
 	podIsolationDetector isolation.PodIsolationDetector
 	serialStopChans      map[types.UID]chan struct{}
 	vncStopChans         map[types.UID]chan struct{}
+	spiceSessions        map[types.UID]*spiceSession
 	serialLock           *sync.Mutex
 	vncLock              *sync.Mutex
+	spiceLock            *sync.Mutex
 	vmiStore             cache.Store
 	usbredir             map[types.UID]UsbredirHandlerVMI
 	usbredirLock         *sync.Mutex
@@ -61,13 +67,37 @@ type UsbredirHandlerVMI struct {
 	stopChans map[int]chan struct{}
 }
 
+// spiceSession is one SPICE client, not one connection. A client opens a channel per
+// function - main, display, inputs, cursor, playback, record and one per usbredir slot -
+// and every one of them is a separate connection to the same socket. They share a stop
+// channel so that evicting the client tears down the whole set at once, and refs counts
+// how many are still open: the session is gone when the last channel closes, not the first.
+type spiceSession struct {
+	stopCh chan struct{}
+	refs   int
+}
+
+const (
+	// SpiceLinkHeader: magic, major, minor, size. SpiceLinkMess follows, and its first
+	// field is the connection id, which is all this code needs.
+	spiceLinkMagic        = "REDQ"
+	spiceLinkHeaderSize   = 16
+	spiceConnectionIDSize = 4
+	spiceLinkPrefixSize   = spiceLinkHeaderSize + spiceConnectionIDSize
+
+	// closeFrameTimeout bounds how long an evicted session waits to tell its client goodbye.
+	closeFrameTimeout = time.Second
+)
+
 func NewConsoleHandler(podIsolationDetector isolation.PodIsolationDetector, vmiStore cache.Store, certManager certificate.Manager) *ConsoleHandler {
 	return &ConsoleHandler{
 		podIsolationDetector: podIsolationDetector,
 		serialStopChans:      make(map[types.UID]chan struct{}),
 		vncStopChans:         make(map[types.UID]chan struct{}),
+		spiceSessions:        make(map[types.UID]*spiceSession),
 		serialLock:           &sync.Mutex{},
 		vncLock:              &sync.Mutex{},
+		spiceLock:            &sync.Mutex{},
 		usbredirLock:         &sync.Mutex{},
 		vmiStore:             vmiStore,
 		usbredir:             make(map[types.UID]UsbredirHandlerVMI),
@@ -177,6 +207,148 @@ func (t *ConsoleHandler) VNCHandler(request *restful.Request, response *restful.
 	t.stream(vmi, request, response, unixSocketDialer(vmi, unixSocketPath), stopChn)
 }
 
+// spiceConnectionID reads the connection id out of the SPICE link message that opens
+// every channel. Zero means the client is starting a session and does not know its id
+// yet; the server assigns one on the main channel and the client repeats it on all the
+// others. That is the only thing in the protocol that tells a new client apart from
+// another channel of the client already connected.
+func spiceConnectionID(prefix []byte) (uint32, bool) {
+	if len(prefix) < spiceLinkPrefixSize || string(prefix[:len(spiceLinkMagic)]) != spiceLinkMagic {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(prefix[spiceLinkHeaderSize:spiceLinkPrefixSize]), true
+}
+
+// acquireSpiceSession hands out the stop channel this connection belongs to. A connection
+// id of zero starts a session and evicts the one before it, closing every channel that
+// client had open; any other id joins the session in progress. An unreadable link message
+// is treated as a new session: a client that does not speak SPICE gets no free pass.
+func (t *ConsoleHandler) acquireSpiceSession(uid types.UID, connectionID uint32, newSession bool) chan struct{} {
+	t.spiceLock.Lock()
+	defer t.spiceLock.Unlock()
+
+	current, ok := t.spiceSessions[uid]
+	if ok && !newSession && connectionID != 0 {
+		current.refs++
+		return current.stopCh
+	}
+
+	if ok {
+		close(current.stopCh)
+	}
+	session := &spiceSession{stopCh: make(chan struct{}), refs: 1}
+	t.spiceSessions[uid] = session
+	return session.stopCh
+}
+
+// releaseSpiceSession drops one channel. The session outlives its channels closing one by
+// one - a client reconnects usbredir slots while it works - so it is only forgotten once
+// nothing is left of it, and never when it has already been replaced by a newer one.
+func (t *ConsoleHandler) releaseSpiceSession(uid types.UID, stopCh chan struct{}) {
+	t.spiceLock.Lock()
+	defer t.spiceLock.Unlock()
+
+	current, ok := t.spiceSessions[uid]
+	if !ok || current.stopCh != stopCh {
+		return
+	}
+	current.refs--
+	if current.refs <= 0 {
+		delete(t.spiceSessions, uid)
+	}
+}
+
+func (t *ConsoleHandler) SPICEHandler(request *restful.Request, response *restful.Response) {
+	vmi, code, err := getVMI(request, t.vmiStore)
+	if err != nil || vmi == nil {
+		log.Log.Reason(err).Error(failedRetrieveVMI)
+		response.WriteError(code, err)
+		return
+	}
+	unixSocketPath, err := t.getUnixSocketPath(vmi, "virt-spice")
+	if err != nil {
+		log.Log.Object(vmi).Reason(err).Error("Failed finding unix socket for SPICE console")
+		response.WriteError(http.StatusBadRequest, err)
+		return
+	}
+	// The display is exclusive the way VNC is, but the unit of exclusivity is the client,
+	// not the connection: SPICE opens 4-11 of them per session. Evicting per connection,
+	// the way newStopChan does in VNCHandler, would tear down channels of the very same
+	// client. Which one it is, is read off the link message - see acquireSpiceSession.
+	t.streamSPICE(vmi, request, response, unixSocketDialer(vmi, unixSocketPath))
+}
+
+// streamSPICE proxies one SPICE channel. It does what stream does, with one thing in
+// between: the link message that opens the channel is read first, because the stop channel
+// this connection gets depends on whether it starts a session or joins one. The bytes are
+// handed over to the socket afterwards, so the server sees the stream it expects.
+func (t *ConsoleHandler) streamSPICE(vmi *v1.VirtualMachineInstance, request *restful.Request, response *restful.Response, dial func() (net.Conn, error)) {
+	var upgrader = kvcorev1.NewUpgrader()
+	clientSocket, err := upgrader.Upgrade(response.ResponseWriter, request.Request, nil)
+	if err != nil {
+		log.Log.Object(vmi).Reason(err).Error("Failed to upgrade client websocket connection")
+		response.WriteError(http.StatusInternalServerError, err)
+		return
+	}
+	defer clientSocket.Close()
+
+	conn, err := dial()
+	if err != nil {
+		response.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	defer conn.Close()
+
+	prefix, err := readSpiceLinkPrefix(clientSocket)
+	if err != nil {
+		log.Log.Object(vmi).Reason(err).Error("Failed reading the SPICE link message")
+		return
+	}
+	connectionID, parsed := spiceConnectionID(prefix)
+	stopCh := t.acquireSpiceSession(vmi.GetUID(), connectionID, !parsed)
+	defer t.releaseSpiceSession(vmi.GetUID(), stopCh)
+
+	if _, err := conn.Write(prefix); err != nil {
+		log.Log.Object(vmi).Reason(err).Error("Failed forwarding the SPICE link message")
+		return
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		_, err := kvcorev1.CopyTo(clientSocket, conn)
+		errCh <- err
+	}()
+	go func() {
+		_, err := kvcorev1.CopyFrom(conn, clientSocket)
+		errCh <- err
+	}()
+
+	select {
+	case <-stopCh:
+		closeByAnotherConnection(vmi, clientSocket)
+	case err := <-errCh:
+		if err != nil && err != io.EOF {
+			log.Log.Object(vmi).Reason(err).Error("Error in proxing websocket and unix socket")
+			response.WriteHeader(http.StatusInternalServerError)
+		}
+	}
+}
+
+// readSpiceLinkPrefix collects the first bytes of a channel up to the connection id.
+// A websocket frame boundary has nothing to do with the protocol's own framing, so the
+// message can arrive split; whatever is read is returned in full and forwarded as is.
+func readSpiceLinkPrefix(clientSocket *websocket.Conn) ([]byte, error) {
+	var prefix []byte
+	for len(prefix) < spiceLinkPrefixSize {
+		_, data, err := clientSocket.ReadMessage()
+		if err != nil {
+			return prefix, err
+		}
+		prefix = append(prefix, data...)
+	}
+	return prefix, nil
+}
+
 func (t *ConsoleHandler) SerialHandler(request *restful.Request, response *restful.Response) {
 	vmi, code, err := getVMI(request, t.vmiStore)
 	if err != nil || vmi == nil {
@@ -264,6 +436,17 @@ func (t *ConsoleHandler) VSOCKHandler(request *restful.Request, response *restfu
 	}, make(chan struct{})) // It is legitimate and up to the guest-application to accept multiple connections.
 }
 
+// closeByAnotherConnection tells the client its session was taken over by a newer
+// connection. The proxy goroutine is still pushing frames through the message writer at
+// this point, and gorilla allows exactly one of those at a time; a control frame is the
+// only write it permits alongside, so the close must go out as one or the process panics.
+func closeByAnotherConnection(vmi *v1.VirtualMachineInstance, clientSocket *websocket.Conn) {
+	reason := websocket.FormatCloseMessage(websocket.CloseGoingAway, "close by another connection")
+	if err := clientSocket.WriteControl(websocket.CloseMessage, reason, time.Now().Add(closeFrameTimeout)); err != nil {
+		log.Log.Object(vmi).Reason(err).Warning("Failed to send the close frame to the evicted client")
+	}
+}
+
 func newStopChan(uid types.UID, lock *sync.Mutex, stopChans map[types.UID]chan struct{}) chan struct{} {
 	lock.Lock()
 	defer lock.Unlock()
@@ -287,6 +470,14 @@ func deleteStopChan(uid types.UID, stopChn chan struct{}, lock *sync.Mutex, stop
 	}
 }
 
+// virtPrivateDirs are the locations of the private directory of virt-launcher inside its root.
+// The upstream image links /var/run to /run, the image of the virtualization platform links
+// /run to /var/run. The lookup does not follow links, so the directory is tried in both layouts.
+var virtPrivateDirs = []string{
+	filepath.Join("run", "kubevirt-private"),
+	filepath.Join("var", "run", "kubevirt-private"),
+}
+
 func (t *ConsoleHandler) getUnixSocketPath(vmi *v1.VirtualMachineInstance, socketName string) (*safepath.Path, error) {
 	result, err := t.podIsolationDetector.Detect(vmi)
 	if err != nil {
@@ -296,7 +487,15 @@ func (t *ConsoleHandler) getUnixSocketPath(vmi *v1.VirtualMachineInstance, socke
 	if err != nil {
 		return nil, err
 	}
-	return safepath.JoinNoFollow(root, filepath.Join("run", "kubevirt-private", string(vmi.GetUID()), socketName))
+	var errs []error
+	for _, dir := range virtPrivateDirs {
+		socketPath, err := safepath.JoinNoFollow(root, filepath.Join(dir, string(vmi.GetUID()), socketName))
+		if err == nil {
+			return socketPath, nil
+		}
+		errs = append(errs, err)
+	}
+	return nil, errors.Join(errs...)
 }
 
 func unixSocketDialer(vmi *v1.VirtualMachineInstance, socketPath *safepath.Path) func() (net.Conn, error) {
@@ -351,7 +550,7 @@ func (t *ConsoleHandler) stream(vmi *v1.VirtualMachineInstance, request *restful
 
 	select {
 	case <-stopCh:
-		break
+		closeByAnotherConnection(vmi, clientSocket)
 	case err := <-errCh:
 		if err != nil && err != io.EOF {
 			log.Log.Object(vmi).Reason(err).Error("Error in proxing websocket and unix socket")
