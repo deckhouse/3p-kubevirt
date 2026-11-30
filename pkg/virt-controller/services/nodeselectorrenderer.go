@@ -170,17 +170,17 @@ func cpuModelLabel(cpuModel string) string {
 }
 
 // CPUFeatureLabelsFromCPUFeatures returns the node labels that the required CPU features of the VMI need.
-// The arch-capabilities features of a VMI that runs with a machine type keeping them are left out: the nodes
-// do not advertise them on QEMU 10.1 and newer, while the migration target provides them through the machine type.
+// The arch-capabilities features are left out: the nodes do not advertise them on QEMU 10.1 and newer, so
+// requiring the labels would keep the VMI off every AMD node. The placement on Intel nodes is restricted by
+// the node affinity of the VMI.
 func CPUFeatureLabelsFromCPUFeatures(vmi *v1.VirtualMachineInstance) []string {
 	var labels []string
 	if vmi.Spec.Domain.CPU != nil && vmi.Spec.Domain.CPU.Features != nil {
-		skipArchCapabilities := vmi.Status.Machine != nil && util.MachineTypeKeepsArchCapabilities(vmi.Status.Machine.Type)
 		for _, feature := range vmi.Spec.Domain.CPU.Features {
 			if feature.Policy != "" && feature.Policy != "require" {
 				continue
 			}
-			if skipArchCapabilities && util.IsArchCapabilitiesCPUFeature(feature.Name) {
+			if util.IsArchCapabilitiesCPUFeature(feature.Name) {
 				continue
 			}
 			labels = append(labels, v1.CPUFeatureLabel+feature.Name)
