@@ -21,9 +21,12 @@ package isolation
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -38,6 +41,38 @@ import (
 )
 
 var _ = Describe("Isolation Detector", func() {
+	It("closes the launcher socket after detecting its owner", func() {
+		// Disable GC so a connection finalizer cannot hide a missing Close.
+		gcPercent := debug.SetGCPercent(-1)
+		defer debug.SetGCPercent(gcPercent)
+
+		socketPath := filepath.Join(GinkgoT().TempDir(), "launcher.sock")
+		listener, err := net.Listen("unix", socketPath)
+		Expect(err).ToNot(HaveOccurred(), "create the launcher socket")
+		defer listener.Close()
+
+		peerClosed := make(chan error, 1)
+		go func() {
+			defer GinkgoRecover()
+			conn, err := listener.Accept()
+			if err != nil {
+				peerClosed <- err
+				return
+			}
+			defer conn.Close()
+			if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				peerClosed <- err
+				return
+			}
+			_, err = conn.Read(make([]byte, 1))
+			peerClosed <- err
+		}()
+
+		result, err := NewSocketBasedIsolationDetector().DetectForSocket(socketPath)
+		Expect(err).ToNot(HaveOccurred(), "detect the launcher socket owner")
+		Expect(result.Pid()).To(Equal(os.Getpid()), "read the socket owner's credentials")
+		Expect(<-peerClosed).To(MatchError(io.EOF), "close the original socket without waiting for GC")
+	})
 
 	Context("With an existing socket", func() {
 
