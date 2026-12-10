@@ -576,15 +576,16 @@ var _ = Describe("Snapshot controlleer", func() {
 				Expect(*updateStatusCalls).To(Equal(1))
 			})
 
-			It("should unlock source VirtualMachine", func() {
+			DescribeTable("should unlock source VirtualMachine", func(finalizers ...string) {
 				vmSnapshot := createVMSnapshotSuccess()
 				vm := createLockedVM()
+				vm.Finalizers = append(finalizers, "example.com/unrelated")
 				updatedVM := vm.DeepCopy()
-				updatedVM.Finalizers = []string{}
+				updatedVM.Finalizers = []string{"example.com/unrelated"}
 				updatedVM.ResourceVersion = "1"
 				vmSource.Add(vm)
 
-				patchBytes, err := patch.GenerateTestReplacePatch("/metadata/finalizers", []string{"snapshot.kubevirt.io/snapshot-source-protection"}, []string{})
+				patchBytes, err := patch.GenerateTestReplacePatch("/metadata/finalizers", vm.Finalizers, updatedVM.Finalizers)
 				Expect(err).ToNot(HaveOccurred())
 				vmInterface.EXPECT().Patch(context.Background(), updatedVM.Name, types.JSONPatchType, patchBytes, metav1.PatchOptions{}).Return(updatedVM, nil).Times(1)
 
@@ -593,7 +594,11 @@ var _ = Describe("Snapshot controlleer", func() {
 				vmInterface.EXPECT().UpdateStatus(context.Background(), statusUpdate, metav1.UpdateOptions{}).Return(statusUpdate, nil).Times(1)
 				addVirtualMachineSnapshot(vmSnapshot)
 				controller.processVMSnapshotWorkItem()
-			})
+			},
+				Entry("with the current finalizer", sourceFinalizer),
+				Entry("with the preserved finalizer", "preserved-original-"+sourceFinalizer),
+				Entry("with both finalizers", sourceFinalizer, "preserved-original-"+sourceFinalizer),
+			)
 
 			It("shouldn't unlock if snapshot deleting before completed and content not deleted", func() {
 				vmSnapshot := createVMSnapshotInProgress()
@@ -630,8 +635,9 @@ var _ = Describe("Snapshot controlleer", func() {
 				controller.processVMSnapshotWorkItem()
 			})
 
-			It("cleanup when VirtualMachineSnapshot is deleted", func() {
+			DescribeTable("cleanup when VirtualMachineSnapshot is deleted", func(finalizers ...string) {
 				vmSnapshot := createVMSnapshotSuccess()
+				vmSnapshot.Finalizers = append(finalizers, "example.com/unrelated")
 				vmSnapshot.DeletionTimestamp = timeFunc()
 				updatedSnapshot := vmSnapshot.DeepCopy()
 				updatedSnapshot.ResourceVersion = "1"
@@ -640,7 +646,7 @@ var _ = Describe("Snapshot controlleer", func() {
 				}
 				updateStatusCalls := expectVMSnapshotUpdateStatus(vmSnapshotClient, updatedSnapshot)
 				updatedSnapshot2 := updatedSnapshot.DeepCopy()
-				updatedSnapshot2.Finalizers = []string{}
+				updatedSnapshot2.Finalizers = []string{"example.com/unrelated"}
 
 				content := createVMSnapshotContent()
 
@@ -652,7 +658,11 @@ var _ = Describe("Snapshot controlleer", func() {
 				Expect(*patchCalls).To(Equal(1))
 				Expect(*updateStatusCalls).To(Equal(1))
 				Expect(*contentDeletes).To(Equal(1))
-			})
+			},
+				Entry("with the current finalizer", vmSnapshotFinalizer),
+				Entry("with the preserved finalizer", "preserved-original-"+vmSnapshotFinalizer),
+				Entry("with both finalizers", vmSnapshotFinalizer, "preserved-original-"+vmSnapshotFinalizer),
+			)
 
 			It("should not delete content when VirtualMachineSnapshot is deleted, content ready and retain policy", func() {
 				vmSnapshot := createVMSnapshotSuccess()
@@ -2172,7 +2182,7 @@ var _ = Describe("Snapshot controlleer", func() {
 				Entry("created and ready", timeFunc(), true),
 			)
 
-			DescribeTable("should attempt to unfreeze vm and remove content finalizer if vmsnapshot deleting", func(unfreezeError error) {
+			DescribeTable("should attempt to unfreeze vm and remove content finalizer if vmsnapshot deleting", func(unfreezeError error, finalizers ...string) {
 				vm := createLockedVM()
 				vmSource.Add(vm)
 				vmi := createVMI(vm)
@@ -2187,6 +2197,7 @@ var _ = Describe("Snapshot controlleer", func() {
 				vmSnapshot := createVMSnapshotInProgress()
 				vmSnapshot.DeletionTimestamp = timeFunc()
 				vmSnapshotContent := createVMSnapshotContent()
+				vmSnapshotContent.Finalizers = append(finalizers, "example.com/unrelated")
 				vmSnapshotContent.UID = contentUID
 				vmSnapshotContent.Status = &snapshotv1.VirtualMachineSnapshotContentStatus{
 					ReadyToUse: pointer.P(false),
@@ -2196,7 +2207,7 @@ var _ = Describe("Snapshot controlleer", func() {
 
 				updatedContent := vmSnapshotContent.DeepCopy()
 				updatedContent.ResourceVersion = "1"
-				updatedContent.Finalizers = []string{}
+				updatedContent.Finalizers = []string{"example.com/unrelated"}
 
 				vmiInterface.EXPECT().Unfreeze(context.Background(), vm.Name).Return(unfreezeError).Times(1)
 				patchCalls := expectVMSnapshotContentPatch(vmSnapshotClient, vmSnapshotContent, updatedContent)
@@ -2204,8 +2215,10 @@ var _ = Describe("Snapshot controlleer", func() {
 				controller.processVMSnapshotContentWorkItem()
 				Expect(*patchCalls).To(Equal(1))
 			},
-				Entry("UnFreeze success", nil),
-				Entry("UnFreeze error", fmt.Errorf("error")),
+				Entry("UnFreeze success", nil, vmSnapshotContentFinalizer),
+				Entry("UnFreeze error", fmt.Errorf("error"), vmSnapshotContentFinalizer),
+				Entry("with the preserved finalizer", nil, "preserved-original-"+vmSnapshotContentFinalizer),
+				Entry("with both finalizers", nil, vmSnapshotContentFinalizer, "preserved-original-"+vmSnapshotContentFinalizer),
 			)
 
 			DescribeTable("should delete informer", func(crdName string) {

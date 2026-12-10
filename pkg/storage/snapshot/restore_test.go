@@ -1472,8 +1472,9 @@ var _ = Describe("Restore controller", func() {
 				Expect(*updateStatusCalls).To(Equal(1))
 			})
 
-			It("should remove finalizer if restore deleted after completion", func() {
+			DescribeTable("should remove finalizer if restore deleted after completion", func(finalizers ...string) {
 				r := createRestoreWithOwner()
+				r.Finalizers = append(finalizers, "example.com/unrelated")
 				r.DeletionTimestamp = timeFunc()
 				r.Status = &snapshotv1.VirtualMachineRestoreStatus{
 					Complete:           pointer.P(true),
@@ -1492,12 +1493,16 @@ var _ = Describe("Restore controller", func() {
 				Expect(controller.VMInformer.GetStore().Add(vm)).To(Succeed())
 
 				updatedVMRestore := r.DeepCopy()
-				updatedVMRestore.Finalizers = []string{}
+				updatedVMRestore.Finalizers = []string{"example.com/unrelated"}
 
 				patchCount := expectVMRestorePatch(kubevirtClient, r, updatedVMRestore)
 				controller.processVMRestoreWorkItem()
 				Expect(*patchCount).To(Equal(1))
-			})
+			},
+				Entry("with the current finalizer", vmRestoreFinalizer),
+				Entry("with the preserved finalizer", "preserved-original-"+vmRestoreFinalizer),
+				Entry("with both finalizers", vmRestoreFinalizer, "preserved-original-"+vmRestoreFinalizer),
+			)
 
 			It("should clean existing vm and then remove restore status if restore deleted before completion", func() {
 				r := createRestoreWithOwner()

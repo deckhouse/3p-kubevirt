@@ -22,9 +22,11 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/deckhouse/kube-api-rewriter/pkg/rewriter"
 	vsv1 "github.com/kubernetes-csi/external-snapshotter/client/v4/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -288,8 +290,20 @@ func generateFinalizerPatch(test, replace []string) ([]byte, error) {
 	).GeneratePayload()
 }
 
+// The rewriter prefixes finalizers stored before metadata isolation with PreservedPrefix.
+func hasSnapshotFinalizer(obj metav1.Object, finalizer string) bool {
+	return controller.HasFinalizer(obj, finalizer) || controller.HasFinalizer(obj, rewriter.PreservedPrefix+finalizer)
+}
+
+func removeSnapshotFinalizers(obj metav1.Object, finalizer string) {
+	preservedFinalizer := rewriter.PreservedPrefix + finalizer
+	obj.SetFinalizers(slices.DeleteFunc(obj.GetFinalizers(), func(name string) bool {
+		return name == finalizer || name == preservedFinalizer
+	}))
+}
+
 func (ctrl *VMSnapshotController) addSnapshotFinalizer(snapshot *snapshotv1.VirtualMachineSnapshot) (*snapshotv1.VirtualMachineSnapshot, error) {
-	if controller.HasFinalizer(snapshot, vmSnapshotFinalizer) {
+	if hasSnapshotFinalizer(snapshot, vmSnapshotFinalizer) {
 		return snapshot, nil
 	}
 
@@ -305,12 +319,12 @@ func (ctrl *VMSnapshotController) addSnapshotFinalizer(snapshot *snapshotv1.Virt
 }
 
 func (ctrl *VMSnapshotController) removeSnapshotFinalizer(snapshot *snapshotv1.VirtualMachineSnapshot) (*snapshotv1.VirtualMachineSnapshot, error) {
-	if !controller.HasFinalizer(snapshot, vmSnapshotFinalizer) {
+	if !hasSnapshotFinalizer(snapshot, vmSnapshotFinalizer) {
 		return snapshot, nil
 	}
 
 	cpy := snapshot.DeepCopy()
-	controller.RemoveFinalizer(cpy, vmSnapshotFinalizer)
+	removeSnapshotFinalizers(cpy, vmSnapshotFinalizer)
 
 	patch, err := generateFinalizerPatch(snapshot.Finalizers, cpy.Finalizers)
 	if err != nil {
@@ -321,12 +335,12 @@ func (ctrl *VMSnapshotController) removeSnapshotFinalizer(snapshot *snapshotv1.V
 }
 
 func (ctrl *VMSnapshotController) removeContentFinalizer(content *snapshotv1.VirtualMachineSnapshotContent) (*snapshotv1.VirtualMachineSnapshotContent, error) {
-	if !controller.HasFinalizer(content, vmSnapshotContentFinalizer) {
+	if !hasSnapshotFinalizer(content, vmSnapshotContentFinalizer) {
 		return content, nil
 	}
 
 	cpy := content.DeepCopy()
-	controller.RemoveFinalizer(cpy, vmSnapshotContentFinalizer)
+	removeSnapshotFinalizers(cpy, vmSnapshotContentFinalizer)
 
 	patch, err := generateFinalizerPatch(content.Finalizers, cpy.Finalizers)
 	if err != nil {

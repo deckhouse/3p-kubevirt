@@ -111,7 +111,7 @@ func (s *vmSnapshotSource) UpdateSourceState() error {
 
 	locked := s.vm.Status.SnapshotInProgress != nil &&
 		*s.vm.Status.SnapshotInProgress == s.snapshot.Name &&
-		controller.HasFinalizer(s.vm, sourceFinalizer)
+		hasSnapshotFinalizer(s.vm, sourceFinalizer)
 	lockMsg := "Source not locked"
 	if locked {
 		lockMsg = "Source locked and operation in progress"
@@ -198,7 +198,7 @@ func (s *vmSnapshotSource) Lock() (bool, error) {
 		}
 	}
 
-	if !controller.HasFinalizer(vmCopy, sourceFinalizer) {
+	if !hasSnapshotFinalizer(vmCopy, sourceFinalizer) {
 		log.Log.Infof("Adding VM snapshot finalizer to %s", s.vm.Name)
 		controller.AddFinalizer(vmCopy, sourceFinalizer)
 		patch, err := generateFinalizerPatch(s.vm.Finalizers, vmCopy.Finalizers)
@@ -227,8 +227,8 @@ func (s *vmSnapshotSource) Unlock() (bool, error) {
 	var err error
 	vmCopy := s.vm.DeepCopy()
 
-	if controller.HasFinalizer(vmCopy, sourceFinalizer) {
-		controller.RemoveFinalizer(vmCopy, sourceFinalizer)
+	if hasSnapshotFinalizer(vmCopy, sourceFinalizer) {
+		removeSnapshotFinalizers(vmCopy, sourceFinalizer)
 		patch, err := generateFinalizerPatch(s.vm.Finalizers, vmCopy.Finalizers)
 		if err != nil {
 			return false, err

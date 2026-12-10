@@ -233,7 +233,9 @@ func (ctrl *VMRestoreController) updateVMRestore(vmRestoreIn *snapshotv1.Virtual
 	if len(vmRestoreOut.OwnerReferences) == 0 {
 		target.Own(vmRestoreOut)
 	}
-	controller.AddFinalizer(vmRestoreOut, vmRestoreFinalizer)
+	if !hasSnapshotFinalizer(vmRestoreOut, vmRestoreFinalizer) {
+		controller.AddFinalizer(vmRestoreOut, vmRestoreFinalizer)
+	}
 
 	if !equality.Semantic.DeepEqual(vmRestoreIn.ObjectMeta, vmRestoreOut.ObjectMeta) {
 		vmRestoreOut, err = ctrl.Client.VirtualMachineRestore(vmRestoreOut.Namespace).Update(context.Background(), vmRestoreOut, metav1.UpdateOptions{})
@@ -367,7 +369,7 @@ func (ctrl *VMRestoreController) handleVMRestoreDeletion(vmRestore *snapshotv1.V
 	logger := log.Log.Object(vmRestore)
 	logger.V(3).Infof("Handling deleted VirtualMachineRestore")
 
-	if !controller.HasFinalizer(vmRestore, vmRestoreFinalizer) {
+	if !hasSnapshotFinalizer(vmRestore, vmRestoreFinalizer) {
 		return nil
 	}
 
@@ -386,7 +388,7 @@ func (ctrl *VMRestoreController) handleVMRestoreDeletion(vmRestore *snapshotv1.V
 		return ctrl.doUpdateStatus(vmRestore, vmRestoreCpy)
 	}
 
-	controller.RemoveFinalizer(vmRestoreCpy, vmRestoreFinalizer)
+	removeSnapshotFinalizers(vmRestoreCpy, vmRestoreFinalizer)
 	patch, err := generateFinalizerPatch(vmRestore.Finalizers, vmRestoreCpy.Finalizers)
 	if err != nil {
 		return err
