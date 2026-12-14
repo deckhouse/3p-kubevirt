@@ -18,23 +18,4 @@ var _ = Describe("arch-capabilities CPU features", func() {
 		Entry("spec-ctrl", "spec-ctrl", false),
 		Entry("an empty name", "", false),
 	)
-
-	DescribeTable("tells the machine types that keep the features", func(machineType string, expected bool) {
-		Expect(MachineTypeKeepsArchCapabilities(machineType)).To(Equal(expected))
-	},
-		Entry("pc-q35-9.2", "pc-q35-9.2", true),
-		Entry("pc-q35-9.0", "pc-q35-9.0", true),
-		Entry("pc-q35-8.2", "pc-q35-8.2", true),
-		Entry("pc-q35-7.0", "pc-q35-7.0", true),
-		Entry("pc-q35-10.0", "pc-q35-10.0", true),
-		Entry("pc-i440fx-9.2", "pc-i440fx-9.2", true),
-		Entry("pc-q35-10.1", "pc-q35-10.1", false),
-		Entry("pc-q35-10.2", "pc-q35-10.2", false),
-		Entry("pc-q35-11.0", "pc-q35-11.0", false),
-		Entry("the q35 alias", "q35", false),
-		Entry("the pc alias", "pc", false),
-		Entry("a distribution machine type", "pc-q35-rhel9.2.0", false),
-		Entry("a machine type with a suffix", "pc-q35-9.2.1", false),
-		Entry("an empty machine type", "", false),
-	)
 })

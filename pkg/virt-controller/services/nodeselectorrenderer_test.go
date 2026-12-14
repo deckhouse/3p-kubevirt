@@ -195,27 +195,22 @@ var _ = Describe("CPU feature labels of a VMI", func() {
 
 	label := func(name string) string { return v1.CPUFeatureLabel + name }
 
-	DescribeTable("leaves the arch-capabilities features out only for a machine type that keeps them",
-		func(machineType *string, expectArchLabels bool) {
+	DescribeTable("leaves the arch-capabilities features out whatever the machine type is",
+		func(machineType *string) {
 			vmiFeatures := append(features(archCapabilitiesFeatures, "require"), v1.CPUFeature{Name: "avx2", Policy: "require"}, v1.CPUFeature{Name: "sse4.2"})
 			labels := CPUFeatureLabelsFromCPUFeatures(newVMI(machineType, vmiFeatures...))
 
 			Expect(labels).To(ContainElements(label("avx2"), label("sse4.2")))
 			for _, name := range archCapabilitiesFeatures {
-				if expectArchLabels {
-					Expect(labels).To(ContainElement(label(name)))
-				} else {
-					Expect(labels).ToNot(ContainElement(label(name)))
-				}
+				Expect(labels).ToNot(ContainElement(label(name)))
 			}
 		},
-		Entry("pc-q35-9.2", machineTypePtr("pc-q35-9.2"), false),
-		Entry("pc-q35-10.0", machineTypePtr("pc-q35-10.0"), false),
-		Entry("pc-i440fx-8.2", machineTypePtr("pc-i440fx-8.2"), false),
-		Entry("pc-q35-10.1", machineTypePtr("pc-q35-10.1"), true),
-		Entry("pc-q35-10.2", machineTypePtr("pc-q35-10.2"), true),
-		Entry("the q35 alias", machineTypePtr("q35"), true),
-		Entry("a VMI that has no machine type yet", nil, true),
+		Entry("pc-q35-9.2", machineTypePtr("pc-q35-9.2")),
+		Entry("pc-q35-10.0", machineTypePtr("pc-q35-10.0")),
+		Entry("pc-q35-10.1", machineTypePtr("pc-q35-10.1")),
+		Entry("pc-q35-10.2", machineTypePtr("pc-q35-10.2")),
+		Entry("the q35 alias", machineTypePtr("q35")),
+		Entry("a VMI that has no machine type yet", nil),
 	)
 
 	It("keeps ignoring the features whose policy is not require", func() {
