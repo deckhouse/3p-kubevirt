@@ -35,6 +35,7 @@ go_library(
         "option_remoteid.go",
         "option_requestedoption.go",
         "option_serverid.go",
+        "option_sntp_servers.go",
         "option_statuscode.go",
         "option_temporaryaddress.go",
         "option_userclass.go",

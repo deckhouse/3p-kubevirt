@@ -6,6 +6,7 @@ go_library(
         "bindtointerface.go",
         "defaults.go",
         "dhcpv4.go",
+        "dhcpv4packet.go",
         "modifiers.go",
         "option_autoconfigure.go",
         "option_duration.go",

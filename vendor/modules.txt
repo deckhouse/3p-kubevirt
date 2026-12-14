@@ -171,8 +171,8 @@ github.com/go-openapi/swag
 # github.com/go-openapi/swag/cmdutils v0.25.4
 ## explicit; go 1.24.0
 github.com/go-openapi/swag/cmdutils
-# github.com/go-openapi/swag/conv v0.25.4
-## explicit; go 1.24.0
+# github.com/go-openapi/swag/conv v0.27.1
+## explicit; go 1.25.0
 github.com/go-openapi/swag/conv
 # github.com/go-openapi/swag/fileutils v0.25.4
 ## explicit; go 1.24.0
@@ -180,8 +180,8 @@ github.com/go-openapi/swag/fileutils
 # github.com/go-openapi/swag/jsonname v0.25.4
 ## explicit; go 1.24.0
 github.com/go-openapi/swag/jsonname
-# github.com/go-openapi/swag/jsonutils v0.25.4
-## explicit; go 1.24.0
+# github.com/go-openapi/swag/jsonutils v0.27.1
+## explicit; go 1.25.0
 github.com/go-openapi/swag/jsonutils
 github.com/go-openapi/swag/jsonutils/adapters
 github.com/go-openapi/swag/jsonutils/adapters/ifaces
@@ -195,14 +195,17 @@ github.com/go-openapi/swag/mangling
 # github.com/go-openapi/swag/netutils v0.25.4
 ## explicit; go 1.24.0
 github.com/go-openapi/swag/netutils
+# github.com/go-openapi/swag/pools v0.27.1
+## explicit; go 1.25.0
+github.com/go-openapi/swag/pools
 # github.com/go-openapi/swag/stringutils v0.25.4
 ## explicit; go 1.24.0
 github.com/go-openapi/swag/stringutils
-# github.com/go-openapi/swag/typeutils v0.25.4
-## explicit; go 1.24.0
+# github.com/go-openapi/swag/typeutils v0.27.1
+## explicit; go 1.25.0
 github.com/go-openapi/swag/typeutils
-# github.com/go-openapi/swag/yamlutils v0.25.4
-## explicit; go 1.24.0
+# github.com/go-openapi/swag/yamlutils v0.27.1
+## explicit; go 1.25.0
 github.com/go-openapi/swag/yamlutils
 # github.com/go-openapi/validate v0.24.0
 ## explicit; go 1.20
@@ -304,13 +307,14 @@ github.com/grafana/regexp
 # github.com/inconshreveable/mousetrap v1.1.0
 ## explicit; go 1.18
 github.com/inconshreveable/mousetrap
-# github.com/insomniacslk/dhcp v0.0.0-20240829085014-a3a4c1f04475
-## explicit; go 1.20
+# github.com/insomniacslk/dhcp v0.0.0-20260719225207-c76316d4aa82
+## explicit; go 1.23.0
 github.com/insomniacslk/dhcp/dhcpv4
 github.com/insomniacslk/dhcp/dhcpv6
 github.com/insomniacslk/dhcp/dhcpv6/server6
 github.com/insomniacslk/dhcp/iana
 github.com/insomniacslk/dhcp/interfaces
+github.com/insomniacslk/dhcp/internal/xsocket
 github.com/insomniacslk/dhcp/rfc1035label
 # github.com/josephburnett/jd v1.9.2
 ## explicit; go 1.18
@@ -648,7 +652,7 @@ go.yaml.in/yaml/v2
 # go.yaml.in/yaml/v3 v3.0.4
 ## explicit; go 1.16
 go.yaml.in/yaml/v3
-# golang.org/x/crypto v0.58.0 => golang.org/x/crypto v0.58.0
+# golang.org/x/crypto v0.60.0 => golang.org/x/crypto v0.60.0
 ## explicit; go 1.26.0
 golang.org/x/crypto/blowfish
 golang.org/x/crypto/chacha20
@@ -666,10 +670,12 @@ golang.org/x/exp/slices
 # golang.org/x/exp/typeparams v0.0.0-20260209203927-2842357ff358
 ## explicit; go 1.24.0
 golang.org/x/exp/typeparams
-# golang.org/x/mod v0.41.0
+# golang.org/x/mod v0.42.0
 ## explicit; go 1.26.0
 golang.org/x/mod/semver
-# golang.org/x/net v0.62.0 => golang.org/x/net v0.62.0
+# golang.org/x/net v0.62.0 => golang.org/x/net v0.64.0
+## explicit; go 1.26.0
+# golang.org/x/net v0.64.0 => golang.org/x/net v0.64.0
 ## explicit; go 1.26.0
 golang.org/x/net/bpf
 golang.org/x/net/context
@@ -697,11 +703,13 @@ golang.org/x/net/websocket
 ## explicit; go 1.24.0
 golang.org/x/oauth2
 golang.org/x/oauth2/internal
-# golang.org/x/sync v0.24.0
+# golang.org/x/sync v0.25.0
 ## explicit; go 1.26.0
 golang.org/x/sync/errgroup
 golang.org/x/sync/singleflight
-# golang.org/x/sys v0.49.0 => golang.org/x/sys v0.49.0
+# golang.org/x/sys v0.49.0 => golang.org/x/sys v0.50.0
+## explicit; go 1.26.0
+# golang.org/x/sys v0.50.0 => golang.org/x/sys v0.50.0
 ## explicit; go 1.26.0
 golang.org/x/sys/cpu
 golang.org/x/sys/plan9
@@ -709,8 +717,12 @@ golang.org/x/sys/unix
 golang.org/x/sys/windows
 # golang.org/x/term v0.47.0
 ## explicit; go 1.26.0
+# golang.org/x/term v0.48.0
+## explicit; go 1.26.0
 golang.org/x/term
-# golang.org/x/text v0.43.0 => golang.org/x/text v0.43.0
+# golang.org/x/text v0.43.0 => golang.org/x/text v0.44.0
+## explicit; go 1.26.0
+# golang.org/x/text v0.44.0 => golang.org/x/text v0.44.0
 ## explicit; go 1.26.0
 golang.org/x/text/encoding
 golang.org/x/text/encoding/charmap
@@ -746,6 +758,8 @@ golang.org/x/text/unicode/norm
 ## explicit; go 1.24.0
 golang.org/x/time/rate
 # golang.org/x/tools v0.51.0
+## explicit; go 1.26.0
+# golang.org/x/tools v0.52.0
 ## explicit; go 1.26.0
 golang.org/x/tools/cover
 golang.org/x/tools/go/analysis
@@ -1562,11 +1576,11 @@ sigs.k8s.io/yaml
 # k8s.io/kube-openapi => k8s.io/kube-openapi v0.0.0-20250710124328-f3f2b991d03b
 # github.com/deckhouse/kube-api-rewriter => github.com/deckhouse/kube-api-rewriter v0.2.1
 # github.com/deckhouse/virtualization/src/kubevirt-rules => github.com/deckhouse/virtualization/src/kubevirt-rules v1.9.0
-# golang.org/x/crypto => golang.org/x/crypto v0.58.0
-# golang.org/x/net => golang.org/x/net v0.62.0
+# golang.org/x/crypto => golang.org/x/crypto v0.60.0
+# golang.org/x/net => golang.org/x/net v0.64.0
 # golang.org/x/oauth2 => golang.org/x/oauth2 v0.34.0
-# golang.org/x/sys => golang.org/x/sys v0.49.0
-# golang.org/x/text => golang.org/x/text v0.43.0
+# golang.org/x/sys => golang.org/x/sys v0.50.0
+# golang.org/x/text => golang.org/x/text v0.44.0
 # google.golang.org/grpc => google.golang.org/grpc v1.83.2
 # github.com/nxadm/tail => github.com/nxadm/tail v0.0.0-20211216163028-4472660a31a6
 # github.com/openshift/api => github.com/openshift/api v0.0.0-20210105115604-44119421ec6b
