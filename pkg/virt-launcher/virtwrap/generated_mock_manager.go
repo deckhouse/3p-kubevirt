@@ -117,17 +117,18 @@ func (mr *MockDomainManagerMockRecorder) FinalizeVirtualMachineMigration(arg0, a
 }
 
 // FreezeVMI mocks base method.
-func (m *MockDomainManager) FreezeVMI(arg0 *v1.VirtualMachineInstance, arg1 int32) error {
+func (m *MockDomainManager) FreezeVMI(arg0 *v1.VirtualMachineInstance, arg1 int32, arg2 []string) (*v1.FreezeResult, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "FreezeVMI", arg0, arg1)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret := m.ctrl.Call(m, "FreezeVMI", arg0, arg1, arg2)
+	ret0, _ := ret[0].(*v1.FreezeResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // FreezeVMI indicates an expected call of FreezeVMI.
-func (mr *MockDomainManagerMockRecorder) FreezeVMI(arg0, arg1 any) *gomock.Call {
+func (mr *MockDomainManagerMockRecorder) FreezeVMI(arg0, arg1, arg2 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FreezeVMI", reflect.TypeOf((*MockDomainManager)(nil).FreezeVMI), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FreezeVMI", reflect.TypeOf((*MockDomainManager)(nil).FreezeVMI), arg0, arg1, arg2)
 }
 
 // GetAgentData mocks base method.

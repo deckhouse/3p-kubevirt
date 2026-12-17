@@ -337,6 +337,21 @@ func (mr *MockConnectionMockRecorder) QemuAgentCommand(command, domainName any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QemuAgentCommand", reflect.TypeOf((*MockConnection)(nil).QemuAgentCommand), command, domainName)
 }
 
+// QemuAgentCommandBlock mocks base method.
+func (m *MockConnection) QemuAgentCommandBlock(command, domainName string) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "QemuAgentCommandBlock", command, domainName)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// QemuAgentCommandBlock indicates an expected call of QemuAgentCommandBlock.
+func (mr *MockConnectionMockRecorder) QemuAgentCommandBlock(command, domainName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QemuAgentCommandBlock", reflect.TypeOf((*MockConnection)(nil).QemuAgentCommandBlock), command, domainName)
+}
+
 // QemuMonitorCommand mocks base method.
 func (m *MockConnection) QemuMonitorCommand(command, domainName string) (string, error) {
 	m.ctrl.T.Helper()

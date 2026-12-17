@@ -127,7 +127,7 @@ func (lh *LifecycleHandler) FreezeHandler(request *restful.Request, response *re
 	}
 
 	unfreezeTimeoutSeconds := int32(unfreezeTimeout.UnfreezeTimeout.Seconds())
-	err = client.FreezeVirtualMachine(vmi, unfreezeTimeoutSeconds)
+	result, err := client.FreezeVirtualMachine(vmi, unfreezeTimeoutSeconds, unfreezeTimeout.Disks)
 	if err != nil {
 		log.Log.Object(vmi).Reason(err).Error(failedFreezeVMI)
 		response.WriteError(http.StatusBadRequest, err)
@@ -135,7 +135,14 @@ func (lh *LifecycleHandler) FreezeHandler(request *restful.Request, response *re
 		return
 	}
 
-	response.WriteHeader(http.StatusAccepted)
+	// An older launcher reports no result.
+	if result == nil {
+		response.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if err := response.WriteHeaderAndJson(http.StatusAccepted, result, restful.MIME_JSON); err != nil {
+		log.Log.Object(vmi).Reason(err).Error("Failed to write the freeze result")
+	}
 }
 
 func (lh *LifecycleHandler) UnfreezeHandler(request *restful.Request, response *restful.Response) {

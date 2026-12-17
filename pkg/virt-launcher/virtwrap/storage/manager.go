@@ -24,6 +24,8 @@ import (
 
 	"google.golang.org/grpc"
 
+	v1 "kubevirt.io/api/core/v1"
+
 	"kubevirt.io/kubevirt/pkg/virt-launcher/metadata"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/cli"
 )
@@ -44,6 +46,11 @@ type StorageManager struct {
 	memoryDumpInProgress     chan struct{}
 	cancelSafetyUnfreezeChan chan struct{}
 	registerNBD              RegisterNBDFunc
+
+	// freezeResult is the result of the freeze that holds the guest frozen. A freeze request for a guest
+	// already frozen returns it, so a client that lost the first response still learns what was frozen.
+	freezeResult     *v1.FreezeResult
+	freezeResultLock sync.Mutex
 
 	activeBackupTunnel *backupTunnelManager
 	backupTunnelMu     sync.Mutex

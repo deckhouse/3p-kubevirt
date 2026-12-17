@@ -313,11 +313,12 @@ func (app *virtAPIApp) composeSubresources() {
 		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmiGVR)+definitions.SubResourcePath("freeze")).
 			To(subresourceApp.FreezeVMIRequestHandler).
 			Consumes(mime.MIME_ANY).
+			Produces(restful.MIME_JSON).
 			Reads(v1.FreezeUnfreezeTimeout{}).
 			Param(definitions.NamespaceParam(subws)).Param(definitions.NameParam(subws)).
 			Operation(version.Version+"Freeze").
 			Doc("Freeze a VirtualMachineInstance object.").
-			Returns(http.StatusOK, "OK", "").
+			Returns(http.StatusOK, "OK", v1.FreezeResult{}).
 			Returns(http.StatusInternalServerError, httpStatusInternalServerError, ""))
 
 		subws.Route(subws.PUT(definitions.NamespacedResourcePath(subresourcesvmiGVR)+definitions.SubResourcePath("unfreeze")).

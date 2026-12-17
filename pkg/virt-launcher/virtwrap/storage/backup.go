@@ -178,7 +178,7 @@ func (m *StorageManager) backup(vmi *v1.VirtualMachineInstance, backupOptions *b
 
 	if !backupOptions.SkipQuiesce {
 		logger.Info("Freezing VMI to capture backup state")
-		if err := m.FreezeVMI(vmi, 0); err != nil {
+		if _, err := m.FreezeVMI(vmi, 0, nil); err != nil {
 			logger.Warningf(freezeFailedMsg, err)
 			m.metadataCache.Backup.WithSafeBlock(func(backupMetadata *api.BackupMetadata, _ bool) {
 				backupMetadata.QuiesceStatus = string(backupv1.QuiesceFailed)

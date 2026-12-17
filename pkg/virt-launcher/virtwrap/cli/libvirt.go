@@ -62,6 +62,7 @@ type Connection interface {
 	NewStream(flags libvirt.StreamFlags) (Stream, error)
 	SetReconnectChan(reconnect chan bool)
 	QemuAgentCommand(command string, domainName string) (string, error)
+	QemuAgentCommandBlock(command string, domainName string) (string, error)
 	GetAllDomainStats(statsTypes libvirt.DomainStatsTypes, flags libvirt.ConnectGetAllDomainStatsFlags) ([]libvirt.DomainStats, error)
 	// helper method, not found in libvirt
 	// We add this helper to
@@ -317,6 +318,21 @@ func (l *LibvirtConnection) QemuAgentCommand(command string, domainName string) 
 	defer domain.Free()
 	result, err := domain.QemuAgentCommand(command, libvirt.DOMAIN_QEMU_AGENT_COMMAND_DEFAULT, uint32(0))
 	return result, err
+}
+
+// QemuAgentCommandBlock execute a command on the Qemu guest agent with no timeout.
+// command - the qemu command, for example this gets the interfaces: {"execute":"guest-network-get-interfaces"}
+// domainName -  the qemu domain name
+func (l *LibvirtConnection) QemuAgentCommandBlock(command string, domainName string) (string, error) {
+	if err := l.reconnectIfNecessary(); err != nil {
+		return "", err
+	}
+	domain, err := l.Connect.LookupDomainByName(domainName)
+	if err != nil {
+		return "", err
+	}
+	defer domain.Free()
+	return domain.QemuAgentCommand(command, libvirt.DOMAIN_QEMU_AGENT_COMMAND_BLOCK, uint32(0))
 }
 
 func (l *LibvirtConnection) QemuMonitorCommand(command string, domainName string) (string, error) {

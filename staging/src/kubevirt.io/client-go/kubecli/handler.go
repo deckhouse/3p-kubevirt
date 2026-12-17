@@ -77,6 +77,7 @@ type VirtHandlerConn interface {
 	SEVInjectLaunchSecretURI(vmi *virtv1.VirtualMachineInstance) (string, error)
 	Pod() (pod *v1.Pod, err error)
 	Put(url string, body io.ReadCloser) error
+	PutWithResponse(url string, body io.ReadCloser) (string, error)
 	Get(url, contentType string) (string, error)
 	GuestInfoURI(vmi *virtv1.VirtualMachineInstance) (string, error)
 	UserListURI(vmi *virtv1.VirtualMachineInstance) (string, error)
@@ -299,6 +300,15 @@ func (v *virtHandlerConn) Put(url string, body io.ReadCloser) error {
 	}
 
 	return nil
+}
+
+func (v *virtHandlerConn) PutWithResponse(url string, body io.ReadCloser) (string, error) {
+	req, err := http.NewRequest(http.MethodPut, url, body)
+	if err != nil {
+		return "", err
+	}
+
+	return v.doRequest(req)
 }
 
 func (v *virtHandlerConn) Get(url, contentType string) (string, error) {

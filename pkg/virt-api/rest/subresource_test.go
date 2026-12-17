@@ -1193,6 +1193,25 @@ var _ = Describe("VirtualMachineInstance Subresources", func() {
 			Expect(response.StatusCode()).To(Equal(http.StatusOK))
 		})
 
+		It("Should return which filesystems the freeze froze", func() {
+
+			backend.AppendHandlers(
+				ghttp.CombineHandlers(
+					ghttp.VerifyRequest("PUT", "/v1/namespaces/default/virtualmachineinstances/testvmi/freeze"),
+					ghttp.RespondWithJSONEncoded(http.StatusAccepted, v1.FreezeResult{Scope: v1.FreezeScopeAll, Reason: v1.FreezeScopeReasonFilesystemNotFound}),
+				),
+			)
+
+			expectVMI(Running, UnPaused)
+
+			app.FreezeVMIRequestHandler(request, response)
+
+			Expect(response.StatusCode()).To(Equal(http.StatusOK))
+			result := &v1.FreezeResult{}
+			Expect(json.Unmarshal(recorder.Body.Bytes(), result)).To(Succeed())
+			Expect(result).To(Equal(&v1.FreezeResult{Scope: v1.FreezeScopeAll, Reason: v1.FreezeScopeReasonFilesystemNotFound}))
+		})
+
 		It("Should fail freezing a not running VMI", func() {
 
 			expectVMI(NotRunning, UnPaused)

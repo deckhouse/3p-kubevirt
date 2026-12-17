@@ -8987,6 +8987,9 @@
      "consumes": [
       "*/*"
      ],
+     "produces": [
+      "application/json"
+     ],
      "operationId": "v1Freeze",
      "parameters": [
       {
@@ -9002,7 +9005,7 @@
       "200": {
        "description": "OK",
        "schema": {
-        "type": "string"
+        "$ref": "#/definitions/v1.FreezeResult"
        }
       },
       "401": {
@@ -11038,6 +11041,9 @@
      "consumes": [
       "*/*"
      ],
+     "produces": [
+      "application/json"
+     ],
      "operationId": "v1alpha3Freeze",
      "parameters": [
       {
@@ -11053,7 +11059,7 @@
       "200": {
        "description": "OK",
        "schema": {
-        "type": "string"
+        "$ref": "#/definitions/v1.FreezeResult"
        }
       },
       "401": {
@@ -15945,6 +15951,23 @@
      }
     }
    },
+   "v1.FreezeResult": {
+    "description": "FreezeResult is the response to a freeze request: which guest filesystems were frozen.",
+    "type": "object",
+    "required": [
+     "scope"
+    ],
+    "properties": {
+     "reason": {
+      "description": "Reason explains why the freeze disks request fall back to freeze all filesystems.",
+      "type": "string"
+     },
+     "scope": {
+      "type": "string",
+      "default": ""
+     }
+    }
+   },
    "v1.FreezeUnfreezeTimeout": {
     "description": "FreezeUnfreezeTimeout represent the time unfreeze will be triggered if guest was not unfrozen by unfreeze command",
     "type": "object",
@@ -15952,6 +15975,15 @@
      "unfreezeTimeout"
     ],
     "properties": {
+     "disks": {
+      "description": "Disks are the names of the VMI disks whose filesystems are frozen. All filesystems are frozen when it is empty, or when the filesystems of these disks cannot be frozen apart from the others.",
+      "type": "array",
+      "items": {
+       "type": "string",
+       "default": ""
+      },
+      "x-kubernetes-list-type": "atomic"
+     },
      "unfreezeTimeout": {
       "$ref": "#/definitions/k8s.io.apimachinery.pkg.apis.meta.v1.Duration"
      }

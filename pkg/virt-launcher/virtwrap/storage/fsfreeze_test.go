@@ -26,6 +26,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
+	"libvirt.org/go/libvirt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -85,7 +86,97 @@ var _ = Describe("FSFreeze", func() {
 		mockDomain.EXPECT().Free().Times(1)
 		mockDomain.EXPECT().FSFreeze(nil, uint32(0)).Times(1)
 
-		Expect(manager.FreezeVMI(vmi, 0)).To(Succeed())
+		Expect(manager.FreezeVMI(vmi, 0, nil)).To(Equal(&v1.FreezeResult{Scope: v1.FreezeScopeAll}))
+	})
+
+	It("should return the result of the freeze that holds a frozen VirtualMachineInstance", func() {
+		vmi := newVMI(testNamespace, testVmName)
+
+		mockConn.EXPECT().QemuAgentCommand(`{"execute":"`+string(agentpoller.GetFSFreezeStatus)+`"}`, testDomainName).Return(expectedThawedOutput, nil)
+		mockConn.EXPECT().QemuAgentCommand(`{"execute":"`+string(agentpoller.GetFSFreezeStatus)+`"}`, testDomainName).Return(expectedFrozenOutput, nil).Times(2)
+		mockConn.EXPECT().LookupDomainByName(testDomainName).Return(mockDomain, nil).Times(2)
+		mockDomain.EXPECT().Free().Times(2)
+		mockDomain.EXPECT().FSFreeze(nil, uint32(0)).Times(1)
+		mockDomain.EXPECT().FSThaw(nil, uint32(0)).Times(1)
+		mockConn.EXPECT().QemuAgentCommand(`{"execute":"`+string(agentpoller.GetFSFreezeStatus)+`"}`, testDomainName).Return(expectedFrozenOutput, nil)
+
+		Expect(manager.FreezeVMI(vmi, 0, nil)).To(Equal(&v1.FreezeResult{Scope: v1.FreezeScopeAll}))
+		Expect(manager.FreezeVMI(vmi, 0, nil)).To(Equal(&v1.FreezeResult{Scope: v1.FreezeScopeAll}))
+
+		Expect(manager.UnfreezeVMI(vmi)).To(Succeed())
+		Expect(manager.FreezeVMI(vmi, 0, nil)).To(BeNil())
+	})
+
+	It("should fail a freeze of disks when the guest is frozen by a freeze whose result is unknown", func() {
+		vmi := newVMI(testNamespace, testVmName)
+
+		mockConn.EXPECT().QemuAgentCommand(`{"execute":"`+string(agentpoller.GetFSFreezeStatus)+`"}`, testDomainName).Return(expectedFrozenOutput, nil).Times(2)
+
+		_, err := manager.FreezeVMI(vmi, 0, []string{"data"})
+		Expect(err).To(MatchError(ContainSubstring("already frozen by a freeze whose result is unknown")))
+		Expect(manager.FreezeVMI(vmi, 0, nil)).To(BeNil())
+	})
+
+	Context("freezing the filesystems of disks", func() {
+		var (
+			domainXML = `<domain type="kvm"><name>` + testDomainName + `</name><devices>` +
+				`<disk type="block" device="disk"><target dev="sda" bus="scsi"/><alias name="ua-root"/></disk>` +
+				`<disk type="block" device="disk"><target dev="sdb" bus="scsi"/><alias name="ua-data"/></disk>` +
+				`<disk type="block" device="disk"><target dev="sdc" bus="scsi"/><alias name="ua-extra"/></disk>` +
+				`</devices></domain>`
+			freezeList = `{"arguments":{"mountpoints":["/data","/logs"]},"execute":"guest-fsfreeze-freeze-list"}`
+		)
+
+		expectGuestFilesystems := func(filesystems ...libvirt.DomainGuestInfoFileSystem) {
+			mockConn.EXPECT().QemuAgentCommand(`{"execute":"`+string(agentpoller.GetFSFreezeStatus)+`"}`, testDomainName).Return(expectedThawedOutput, nil)
+			mockConn.EXPECT().LookupDomainByName(testDomainName).Return(mockDomain, nil)
+			mockDomain.EXPECT().Free()
+			mockDomain.EXPECT().GetXMLDesc(libvirt.DomainXMLFlags(0)).Return(domainXML, nil)
+			mockDomain.EXPECT().GetGuestInfo(libvirt.DOMAIN_GUEST_INFO_FILESYSTEM, uint32(0)).Return(&libvirt.DomainGuestInfo{FileSystems: filesystems}, nil)
+		}
+
+		It("should freeze only the filesystems of the disk", func() {
+			vmi := newVMI(testNamespace, testVmName)
+			expectGuestFilesystems(guestFS("/", "sda1", "sda"), guestFS("/data", "sdb1", "sdb"), guestFS("/logs", "sdb2", "sdb"))
+			mockConn.EXPECT().QemuAgentCommandBlock(freezeList, testDomainName).Return(`{"return":2}`, nil)
+
+			Expect(manager.FreezeVMI(vmi, 0, []string{"data"})).To(Equal(&v1.FreezeResult{Scope: v1.FreezeScopeDisks}))
+		})
+
+		It("should freeze all filesystems when a filesystem of the disk also uses another disk", func() {
+			vmi := newVMI(testNamespace, testVmName)
+			expectGuestFilesystems(guestFS("/", "sda1", "sda"), guestFS("/data", "md0", "sdb", "sdc"))
+			mockDomain.EXPECT().FSFreeze(nil, uint32(0))
+
+			Expect(manager.FreezeVMI(vmi, 0, []string{"data"})).To(Equal(&v1.FreezeResult{
+				Scope:  v1.FreezeScopeAll,
+				Reason: v1.FreezeScopeReasonFilesystemSpansOtherDisks,
+			}))
+		})
+
+		It("should freeze all filesystems when the guest agent froze fewer than chosen", func() {
+			vmi := newVMI(testNamespace, testVmName)
+			expectGuestFilesystems(guestFS("/", "sda1", "sda"), guestFS("/data", "sdb1", "sdb"), guestFS("/logs", "sdb2", "sdb"))
+			mockConn.EXPECT().QemuAgentCommandBlock(freezeList, testDomainName).Return(`{"return":1}`, nil)
+			mockDomain.EXPECT().FSThaw(nil, uint32(0))
+			mockDomain.EXPECT().FSFreeze(nil, uint32(0))
+
+			Expect(manager.FreezeVMI(vmi, 0, []string{"data"})).To(Equal(&v1.FreezeResult{
+				Scope:  v1.FreezeScopeAll,
+				Reason: v1.FreezeScopeReasonFilesystemsChanged,
+			}))
+		})
+
+		It("should fail to freeze a disk that is not attached", func() {
+			vmi := newVMI(testNamespace, testVmName)
+			mockConn.EXPECT().QemuAgentCommand(`{"execute":"`+string(agentpoller.GetFSFreezeStatus)+`"}`, testDomainName).Return(expectedThawedOutput, nil)
+			mockConn.EXPECT().LookupDomainByName(testDomainName).Return(mockDomain, nil)
+			mockDomain.EXPECT().Free()
+			mockDomain.EXPECT().GetXMLDesc(libvirt.DomainXMLFlags(0)).Return(domainXML, nil)
+
+			_, err := manager.FreezeVMI(vmi, 0, []string{"gone"})
+			Expect(err).To(MatchError(ContainSubstring(`disk "gone" is not attached`)))
+		})
 	})
 
 	It("should fail freeze a VirtualMachineInstance during migration", func() {
@@ -95,7 +186,8 @@ var _ = Describe("FSFreeze", func() {
 		migrationMetadata.StartTimestamp = &now
 		metadataCache.Migration.Store(migrationMetadata)
 
-		Expect(manager.FreezeVMI(vmi, 0)).To(MatchError(ContainSubstring("VMI is currently during migration")))
+		_, err := manager.FreezeVMI(vmi, 0, nil)
+		Expect(err).To(MatchError(ContainSubstring("VMI is currently during migration")))
 	})
 
 	It("should unfreeze a VirtualMachineInstance", func() {
@@ -120,7 +212,8 @@ var _ = Describe("FSFreeze", func() {
 		mockDomain.EXPECT().FSThaw(nil, uint32(0)).Times(1)
 
 		var unfreezeTimeout time.Duration = 3 * time.Second
-		Expect(manager.FreezeVMI(vmi, int32(unfreezeTimeout.Seconds()))).To(Succeed())
+		_, err := manager.FreezeVMI(vmi, int32(unfreezeTimeout.Seconds()), nil)
+		Expect(err).ToNot(HaveOccurred())
 		// wait for the unfreeze timeout
 		time.Sleep(unfreezeTimeout + 2*time.Second)
 	})
@@ -136,7 +229,8 @@ var _ = Describe("FSFreeze", func() {
 		mockDomain.EXPECT().FSThaw(nil, uint32(0)).Times(1)
 
 		var unfreezeTimeout time.Duration = 3 * time.Second
-		Expect(manager.FreezeVMI(vmi, int32(unfreezeTimeout.Seconds()))).To(Succeed())
+		_, err := manager.FreezeVMI(vmi, int32(unfreezeTimeout.Seconds()), nil)
+		Expect(err).ToNot(HaveOccurred())
 		time.Sleep(time.Second)
 		Expect(manager.UnfreezeVMI(vmi)).To(Succeed())
 		// wait for the unfreeze timeout
@@ -154,7 +248,8 @@ var _ = Describe("FSFreeze", func() {
 		mockDomain.EXPECT().FSThaw(nil, uint32(0)).Return(nil)
 
 		var unfreezeTimeout time.Duration = 3 * time.Second
-		Expect(manager.FreezeVMI(vmi, int32(unfreezeTimeout.Seconds()))).To(Succeed())
+		_, err := manager.FreezeVMI(vmi, int32(unfreezeTimeout.Seconds()), nil)
+		Expect(err).ToNot(HaveOccurred())
 		time.Sleep(time.Second)
 		Expect(manager.UnfreezeVMI(vmi)).NotTo(Succeed())
 		// wait for the unfreeze timeout

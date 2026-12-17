@@ -174,7 +174,7 @@ type DomainManager interface {
 	SyncVMI(*v1.VirtualMachineInstance, bool, *cmdv1.VirtualMachineOptions) (*api.DomainSpec, error)
 	PauseVMI(*v1.VirtualMachineInstance) error
 	UnpauseVMI(*v1.VirtualMachineInstance) error
-	FreezeVMI(*v1.VirtualMachineInstance, int32) error
+	FreezeVMI(*v1.VirtualMachineInstance, int32, []string) (*v1.FreezeResult, error)
 	UnfreezeVMI(*v1.VirtualMachineInstance) error
 	ResetVMI(*v1.VirtualMachineInstance) error
 	SoftRebootVMI(*v1.VirtualMachineInstance) error
@@ -2290,8 +2290,8 @@ func (l *LibvirtDomainManager) UnpauseVMI(vmi *v1.VirtualMachineInstance) error 
 	return nil
 }
 
-func (l *LibvirtDomainManager) FreezeVMI(vmi *v1.VirtualMachineInstance, unfreezeTimeoutSeconds int32) error {
-	return l.storageManager.FreezeVMI(vmi, unfreezeTimeoutSeconds)
+func (l *LibvirtDomainManager) FreezeVMI(vmi *v1.VirtualMachineInstance, unfreezeTimeoutSeconds int32, disks []string) (*v1.FreezeResult, error) {
+	return l.storageManager.FreezeVMI(vmi, unfreezeTimeoutSeconds, disks)
 }
 
 func (l *LibvirtDomainManager) UnfreezeVMI(vmi *v1.VirtualMachineInstance) error {

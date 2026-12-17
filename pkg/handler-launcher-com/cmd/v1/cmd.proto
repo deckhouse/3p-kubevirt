@@ -155,6 +155,8 @@ message EmptyRequest {}
 message Response {
   bool success = 1;
   string message = 2;
+  // freezeResult is set by FreezeVirtualMachine: which guest filesystems were frozen.
+  FreezeResult freezeResult = 3;
 }
 
 message DomainResponse {
@@ -210,6 +212,8 @@ message GuestPingResponse {
 message FreezeRequest {
   VMI vmi = 1;
   int32 unfreezeTimeoutSeconds = 2;
+  // disks are the names of the VMI disks whose filesystems to freeze; empty freezes all filesystems.
+  repeated string disks = 3;
 }
 
 message MemoryDumpRequest {
@@ -328,4 +332,9 @@ enum MigrationProxyAction {
 
 message MigrationProxyRequest {
   MigrationProxyAction action = 1;
+}
+
+message FreezeResult {
+  string scope = 1;
+  string reason = 2;
 }

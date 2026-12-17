@@ -104,7 +104,7 @@ type LauncherClient interface {
 	SyncVirtualMachine(vmi *v1.VirtualMachineInstance, options *cmdv1.VirtualMachineOptions) error
 	PauseVirtualMachine(vmi *v1.VirtualMachineInstance) error
 	UnpauseVirtualMachine(vmi *v1.VirtualMachineInstance) error
-	FreezeVirtualMachine(vmi *v1.VirtualMachineInstance, unfreezeTimeoutSeconds int32) error
+	FreezeVirtualMachine(vmi *v1.VirtualMachineInstance, unfreezeTimeoutSeconds int32, disks []string) (*v1.FreezeResult, error)
 	UnfreezeVirtualMachine(vmi *v1.VirtualMachineInstance) error
 	SyncMigrationTarget(vmi *v1.VirtualMachineInstance, options *cmdv1.VirtualMachineOptions) error
 	ResetVirtualMachine(vmi *v1.VirtualMachineInstance) error
@@ -381,10 +381,12 @@ func (c *VirtLauncherClient) UnpauseVirtualMachine(vmi *v1.VirtualMachineInstanc
 	return c.genericSendVMICmd("Unpause", c.v1client.UnpauseVirtualMachine, vmi, &cmdv1.VirtualMachineOptions{})
 }
 
-func (c *VirtLauncherClient) FreezeVirtualMachine(vmi *v1.VirtualMachineInstance, unfreezeTimeoutSeconds int32) error {
+// FreezeVirtualMachine freezes the guest filesystems of the named disks, or all of them when disks is
+// empty. The result is nil when the launcher does not report it.
+func (c *VirtLauncherClient) FreezeVirtualMachine(vmi *v1.VirtualMachineInstance, unfreezeTimeoutSeconds int32, disks []string) (*v1.FreezeResult, error) {
 	vmiJson, err := json.Marshal(vmi)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	request := &cmdv1.FreezeRequest{
@@ -392,6 +394,7 @@ func (c *VirtLauncherClient) FreezeVirtualMachine(vmi *v1.VirtualMachineInstance
 			VmiJson: vmiJson,
 		},
 		UnfreezeTimeoutSeconds: unfreezeTimeoutSeconds,
+		Disks:                  disks,
 	}
 
 	// Use extended timeout as Windows VSS can take up to 60 seconds
@@ -399,8 +402,17 @@ func (c *VirtLauncherClient) FreezeVirtualMachine(vmi *v1.VirtualMachineInstance
 	defer cancel()
 	response, err := c.v1client.FreezeVirtualMachine(ctx, request)
 
-	err = handleError(err, "Freeze", response)
-	return err
+	if err := handleError(err, "Freeze", response); err != nil {
+		return nil, err
+	}
+	if response.GetFreezeResult() == nil {
+		return nil, nil
+	}
+
+	return &v1.FreezeResult{
+		Scope:  v1.FreezeScope(response.FreezeResult.Scope),
+		Reason: v1.FreezeScopeReason(response.FreezeResult.Reason),
+	}, nil
 }
 
 func (c *VirtLauncherClient) UnfreezeVirtualMachine(vmi *v1.VirtualMachineInstance) error {

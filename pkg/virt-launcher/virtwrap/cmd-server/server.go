@@ -321,11 +321,15 @@ func (l *Launcher) FreezeVirtualMachine(_ context.Context, request *cmdv1.Freeze
 		return response, nil
 	}
 
-	if err := l.domainManager.FreezeVMI(vmi, request.UnfreezeTimeoutSeconds); err != nil {
+	result, err := l.domainManager.FreezeVMI(vmi, request.UnfreezeTimeoutSeconds, request.Disks)
+	if err != nil {
 		log.Log.Object(vmi).Reason(err).Errorf("Failed to freeze vmi")
 		response.Success = false
 		response.Message = getErrorMessage(err)
 		return response, nil
+	}
+	if result != nil {
+		response.FreezeResult = &cmdv1.FreezeResult{Scope: string(result.Scope), Reason: string(result.Reason)}
 	}
 
 	log.Log.Object(vmi).Info("Freezed vmi")

@@ -886,7 +886,15 @@ func (VirtualMachineInstanceFileSystem) SwaggerDoc() map[string]string {
 
 func (FreezeUnfreezeTimeout) SwaggerDoc() map[string]string {
 	return map[string]string{
-		"": "FreezeUnfreezeTimeout represent the time unfreeze will be triggered if guest was not unfrozen by unfreeze command",
+		"":      "FreezeUnfreezeTimeout represent the time unfreeze will be triggered if guest was not unfrozen by unfreeze command",
+		"disks": "Disks are the names of the VMI disks whose filesystems are frozen. All filesystems are frozen when\nit is empty, or when the filesystems of these disks cannot be frozen apart from the others.\n+optional\n+listType=atomic",
+	}
+}
+
+func (FreezeResult) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"":       "FreezeResult is the response to a freeze request: which guest filesystems were frozen.",
+		"reason": "Reason explains why the freeze disks request fall back to freeze all filesystems.\n+optional",
 	}
 }
 

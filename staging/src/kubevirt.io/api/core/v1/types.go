@@ -3274,6 +3274,43 @@ type VirtualMachineInstanceFileSystem struct {
 // FreezeUnfreezeTimeout represent the time unfreeze will be triggered if guest was not unfrozen by unfreeze command
 type FreezeUnfreezeTimeout struct {
 	UnfreezeTimeout *metav1.Duration `json:"unfreezeTimeout"`
+	// Disks are the names of the VMI disks whose filesystems are frozen. All filesystems are frozen when
+	// it is empty, or when the filesystems of these disks cannot be frozen apart from the others.
+	// +optional
+	// +listType=atomic
+	Disks []string `json:"disks,omitempty"`
+}
+
+// FreezeScope tells which guest filesystems a freeze froze.
+type FreezeScope string
+
+const (
+	// FreezeScopeDisks means only the filesystems of the requested disks were frozen.
+	FreezeScopeDisks FreezeScope = "Disks"
+	// FreezeScopeAll means all guest filesystems were frozen.
+	FreezeScopeAll FreezeScope = "All"
+)
+
+// FreezeScopeReason tells why a freeze of the requested disks froze all guest filesystems.
+type FreezeScopeReason string
+
+const (
+	// FreezeScopeReasonFilesystemSpansOtherDisks means a filesystem of the requested disks also uses another disk.
+	FreezeScopeReasonFilesystemSpansOtherDisks FreezeScopeReason = "FilesystemSpansOtherDisks"
+	// FreezeScopeReasonFilesystemNotFound means no filesystem is mounted on the requested disks.
+	FreezeScopeReasonFilesystemNotFound FreezeScopeReason = "FilesystemNotFound"
+	// FreezeScopeReasonFilesystemDisksUnknown means the guest agent does not report which disks the filesystems use.
+	FreezeScopeReasonFilesystemDisksUnknown FreezeScopeReason = "FilesystemDisksUnknown"
+	// FreezeScopeReasonFilesystemsChanged means the guest filesystems changed between the lookup and the freeze.
+	FreezeScopeReasonFilesystemsChanged FreezeScopeReason = "FilesystemsChanged"
+)
+
+// FreezeResult is the response to a freeze request: which guest filesystems were frozen.
+type FreezeResult struct {
+	Scope FreezeScope `json:"scope"`
+	// Reason explains why the freeze disks request fall back to freeze all filesystems.
+	// +optional
+	Reason FreezeScopeReason `json:"reason,omitempty"`
 }
 
 // VirtualMachineMemoryDumpRequest represent the memory dump request phase and info

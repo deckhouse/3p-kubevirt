@@ -116,8 +116,19 @@ var _ = Describe("Virt remote commands", func() {
 
 		It("should freeze a vmi", func() {
 			vmi := v1.NewVMIReferenceFromName("testvmi")
-			domainManager.EXPECT().FreezeVMI(vmi, int32(0))
-			Expect(client.FreezeVirtualMachine(vmi, int32(0))).To(Succeed())
+			domainManager.EXPECT().FreezeVMI(vmi, int32(0), nil)
+			result, err := client.FreezeVirtualMachine(vmi, int32(0), nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result).To(BeNil())
+		})
+
+		It("should freeze the disks of a vmi and return the result", func() {
+			vmi := v1.NewVMIReferenceFromName("testvmi")
+			frozen := &v1.FreezeResult{Scope: v1.FreezeScopeAll, Reason: v1.FreezeScopeReasonFilesystemSpansOtherDisks}
+			domainManager.EXPECT().FreezeVMI(vmi, int32(60), []string{"data"}).Return(frozen, nil)
+			result, err := client.FreezeVirtualMachine(vmi, int32(60), []string{"data"})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result).To(Equal(frozen))
 		})
 
 		It("should unfreeze a vmi", func() {

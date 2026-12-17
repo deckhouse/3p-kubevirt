@@ -21,6 +21,7 @@ package rest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -354,7 +355,31 @@ func (app *SubresourceAPIApp) FreezeVMIRequestHandler(request *restful.Request, 
 		return conn.FreezeURI(vmi)
 	}
 
-	app.putRequestHandler(request, response, validate, getURL, false)
+	_, url, conn, statusErr := app.prepareConnection(request, validate, getURL)
+	if statusErr != nil {
+		writeError(statusErr, response)
+		return
+	}
+
+	body, err := conn.PutWithResponse(url, request.Request.Body)
+	if err != nil {
+		writeError(errors.NewInternalError(err), response)
+		return
+	}
+
+	// virt-handler reports which filesystems were frozen; an older one sends no body.
+	if body == "" {
+		return
+	}
+	result := &v1.FreezeResult{}
+	if err := json.Unmarshal([]byte(body), result); err != nil {
+		writeError(errors.NewInternalError(fmt.Errorf("failed to parse the freeze result: %w", err)), response)
+		return
+	}
+
+	if err := response.WriteAsJson(result); err != nil {
+		log.Log.Reason(err).Error("Failed to write the freeze result")
+	}
 }
 
 func (app *SubresourceAPIApp) UnfreezeVMIRequestHandler(request *restful.Request, response *restful.Response) {

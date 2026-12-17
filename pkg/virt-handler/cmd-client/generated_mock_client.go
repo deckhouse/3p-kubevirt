@@ -116,17 +116,18 @@ func (mr *MockLauncherClientMockRecorder) FinalizeVirtualMachineMigration(vmi, o
 }
 
 // FreezeVirtualMachine mocks base method.
-func (m *MockLauncherClient) FreezeVirtualMachine(vmi *v1.VirtualMachineInstance, unfreezeTimeoutSeconds int32) error {
+func (m *MockLauncherClient) FreezeVirtualMachine(vmi *v1.VirtualMachineInstance, unfreezeTimeoutSeconds int32, disks []string) (*v1.FreezeResult, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "FreezeVirtualMachine", vmi, unfreezeTimeoutSeconds)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret := m.ctrl.Call(m, "FreezeVirtualMachine", vmi, unfreezeTimeoutSeconds, disks)
+	ret0, _ := ret[0].(*v1.FreezeResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // FreezeVirtualMachine indicates an expected call of FreezeVirtualMachine.
-func (mr *MockLauncherClientMockRecorder) FreezeVirtualMachine(vmi, unfreezeTimeoutSeconds any) *gomock.Call {
+func (mr *MockLauncherClientMockRecorder) FreezeVirtualMachine(vmi, unfreezeTimeoutSeconds, disks any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FreezeVirtualMachine", reflect.TypeOf((*MockLauncherClient)(nil).FreezeVirtualMachine), vmi, unfreezeTimeoutSeconds)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FreezeVirtualMachine", reflect.TypeOf((*MockLauncherClient)(nil).FreezeVirtualMachine), vmi, unfreezeTimeoutSeconds, disks)
 }
 
 // GetAppliedVMIChecksum mocks base method.
